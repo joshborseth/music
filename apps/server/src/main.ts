@@ -23,7 +23,9 @@ import { AudioRoutes, AudioSourceLive } from './audio.ts'
 import { AudioStoreLive } from './audioStore.ts'
 import { DepthRoutes } from './depth/routes.ts'
 import { CoverDepthLive } from './depth/service.ts'
+import { MicRelayLive, MicRoutes } from './karaoke/mic.ts'
 import { KaraokeChartRoute, KaraokeRoutes } from './karaoke/routes.ts'
+import { KaraokeScoresLive, ScoreRoute } from './karaoke/scores.ts'
 import { KaraokeLive } from './karaoke/service.ts'
 import { CertificateRoute, LanTlsConfig, lanHttpsServer } from './lanHttps.ts'
 import { TimedLyricsLive } from './lyrics/service.ts'
@@ -122,6 +124,10 @@ const PlaybackRoutes = Layer.mergeAll(
   TvUpdatingRoute,
   DepthRoutes,
   KaraokeRoutes,
+  MicRoutes.pipe(Layer.provide(MicRelayLive)),
+  ScoreRoute.pipe(
+    Layer.provide(KaraokeScoresLive.pipe(Layer.provide(BunServices.layer))),
+  ),
 ).pipe(
   Layer.provide(HubLive),
   Layer.provide(TvWakerLive),

@@ -136,6 +136,10 @@ pub enum Effect {
     FinishVoice,
     /// Stop listening without searching.
     CancelVoice,
+    /// Turn Karaoke mode on or off ([`Nav::karaoke`] says which it is now).
+    SetKaraoke(bool),
+    /// Set the guide vocal to one of `karaoke::GUIDE_LEVELS`.
+    SetGuide(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +197,10 @@ pub enum MenuAction {
     ShowScanCode,
     /// Turn Sound Check on (`true`) or off, for the whole session.
     SetSoundCheck(bool),
+    /// Turn Karaoke mode on (`true`) or off, on this TV.
+    SetKaraoke(bool),
+    /// Set the guide vocal to this one of `karaoke::GUIDE_LEVELS`.
+    SetGuide(usize),
     /// Close the menu.
     Close,
     /// Close the menu, declining what it offers.
@@ -201,6 +209,12 @@ pub enum MenuAction {
 
 impl MenuAction {
     pub fn label(&self) -> Cow<'_, str> {
+        if let MenuAction::SetGuide(level) = self {
+            let name = crate::karaoke::GUIDE_LEVELS
+                .get(*level)
+                .map_or("off", |(_, name)| *name);
+            return Cow::Owned(format!("Guide vocal: make it {name}"));
+        }
         Cow::Borrowed(match self {
             MenuAction::Play(_) => "Play now",
             MenuAction::Shuffle(_) => "Shuffle",
@@ -246,6 +260,9 @@ impl MenuAction {
             MenuAction::ShowScanCode => "Show code to add songs",
             MenuAction::SetSoundCheck(true) => "Turn on Sound Check",
             MenuAction::SetSoundCheck(false) => "Turn off Sound Check",
+            MenuAction::SetKaraoke(true) => "Turn on Karaoke mode",
+            MenuAction::SetKaraoke(false) => "Turn off Karaoke mode",
+            MenuAction::SetGuide(_) => "Guide vocal",
             MenuAction::Close => "Cancel",
             MenuAction::Decline => "Not now",
         })
@@ -285,6 +302,8 @@ impl MenuAction {
             },
             MenuAction::ShowScanCode => "qr",
             MenuAction::SetSoundCheck(_) => "now",
+            MenuAction::SetKaraoke(_) => "mic",
+            MenuAction::SetGuide(_) => "lyrics",
             MenuAction::Close | MenuAction::Decline => "close",
         }
     }
@@ -959,6 +978,11 @@ pub struct Nav {
     song_started: Option<Instant>,
     /// The scan code shows large, from the settings menu.
     pub scan_card: bool,
+    /// Karaoke mode is on: the screen keeps it (`karaoke.rs`), this only
+    /// labels the menus.
+    pub karaoke: bool,
+    /// The guide vocal's level, an index into `karaoke::GUIDE_LEVELS`.
+    pub guide: usize,
 }
 
 impl Default for Nav {
@@ -998,6 +1022,8 @@ impl Nav {
             first_session: true,
             song_started: None,
             scan_card: false,
+            karaoke: false,
+            guide: 0,
         }
     }
 
@@ -1536,6 +1562,7 @@ impl Nav {
         if self.session.connected {
             items.push(MenuAction::SetSoundCheck(!self.session.sound_check));
         }
+        items.push(MenuAction::SetKaraoke(!self.karaoke));
         items.push(MenuAction::Close);
         self.menu = Some(Menu {
             title: "Joshify".into(),
@@ -1814,6 +1841,11 @@ impl Nav {
                 items.push(from);
             }
         }
+        if self.karaoke {
+            let levels = crate::karaoke::GUIDE_LEVELS.len();
+            items.push(MenuAction::SetGuide((self.guide + 1) % levels));
+        }
+        items.push(MenuAction::SetKaraoke(!self.karaoke));
         items.push(MenuAction::Close);
         items
     }
@@ -2810,6 +2842,26 @@ impl Nav {
                     now,
                 );
             }
+            MenuAction::SetKaraoke(enabled) => {
+                self.karaoke = enabled;
+                effects.push(Effect::SetKaraoke(enabled));
+                self.say(
+                    if enabled {
+                        "Karaoke mode is on: songs play without their vocals"
+                    } else {
+                        "Karaoke mode is off"
+                    },
+                    now,
+                );
+            }
+            MenuAction::SetGuide(level) => {
+                self.guide = level;
+                effects.push(Effect::SetGuide(level));
+                let name = crate::karaoke::GUIDE_LEVELS
+                    .get(level)
+                    .map_or("off", |(_, name)| *name);
+                self.say(&format!("Guide vocal: {name}"), now);
+            }
             MenuAction::Close | MenuAction::Decline => {}
         }
     }
@@ -3375,6 +3427,7 @@ mod tests {
                 "Add to a playlist",
                 "Start radio",
                 "Go to mix",
+                "Turn on Karaoke mode",
                 "Cancel"
             ]
         );
@@ -3394,6 +3447,7 @@ mod tests {
                 "Go to album",
                 "Go to artist",
                 "Go to mix",
+                "Turn on Karaoke mode",
                 "Cancel"
             ]
         );
@@ -3805,13 +3859,58 @@ mod tests {
     }
 
     #[test]
+    fn karaoke_mode_turns_on_from_settings_and_the_song_menu_sets_the_guide() {
+        let mut nav = Nav::new();
+        nav.on_session(playing_view());
+        nav.show_settings(String::new(), false);
+        let at = nav
+            .menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|item| *item == MenuAction::SetKaraoke(true))
+            .expect("the settings offer Karaoke mode");
+        let downs = vec![Key::Down; at];
+        press(&mut nav, &downs);
+        let effects = press(&mut nav, &[Key::Ok]);
+        assert_eq!(effects, vec![Effect::SetKaraoke(true)]);
+        assert!(nav.karaoke && nav.menu.is_none());
+        // On, the song menu offers the guide vocal and turning it off.
+        nav.show_now_playing();
+        press(&mut nav, &[Key::Right, Key::Hold]);
+        let items = nav.menu.as_ref().unwrap().items.clone();
+        assert!(items.contains(&MenuAction::SetGuide(1)));
+        assert!(items.contains(&MenuAction::SetKaraoke(false)));
+        assert_eq!(
+            MenuAction::SetGuide(1).label(),
+            "Guide vocal: make it quiet"
+        );
+        let at = items
+            .iter()
+            .position(|item| *item == MenuAction::SetGuide(1))
+            .unwrap();
+        let selected = nav.menu.as_ref().unwrap().selected;
+        let moves = vec![Key::Down; at - selected];
+        press(&mut nav, &moves);
+        let effects = press(&mut nav, &[Key::Ok]);
+        assert_eq!(effects, vec![Effect::SetGuide(1)]);
+        assert_eq!(nav.guide, 1);
+    }
+
+    #[test]
     fn the_settings_menu_shows_the_scan_code_large() {
         let mut nav = Nav::new();
         nav.show_settings("Version f3a82b03 (12 Nov 2026)".into(), false);
         let menu = nav.menu.clone().unwrap();
         assert_eq!(
             menu.items.iter().map(MenuAction::label).collect::<Vec<_>>(),
-            ["Check for updates", "Show code to add songs", "Cancel"]
+            [
+                "Check for updates",
+                "Show code to add songs",
+                "Turn on Karaoke mode",
+                "Cancel"
+            ]
         );
         press(&mut nav, &[Key::Down, Key::Ok]);
         assert!(nav.scan_card && nav.menu.is_none());
