@@ -2,7 +2,8 @@ import { Array, Effect, FileSystem, Option, Order, Path, Schema } from 'effect'
 
 /*
  * Karaoke tracks on disk: a folder per song, `<videoId>/`, holding
- * `instrumental.m4a`, `vocals.m4a`, and `track.json`, written last, so a
+ * `instrumental.m4a`, `vocals.m4a`, the vocals' pitch track (`pitch.json`),
+ * and `track.json`, written last, so a
  * folder is a track only once it has it. A track being made goes in
  * `<videoId>.part/` and becomes `<videoId>/` in one rename. The folders are
  * kept under a size cap, the least recently used dropped first (`track.json`'s
@@ -10,7 +11,7 @@ import { Array, Effect, FileSystem, Option, Order, Path, Schema } from 'effect'
  */
 
 /** Changes when tracks come out differently, so old ones are made again. */
-export const KARAOKE_VERSION = 1
+export const KARAOKE_VERSION = 2
 
 export const PARTS = ['instrumental', 'vocals'] as const
 export type KaraokePart = (typeof PARTS)[number]
@@ -71,6 +72,8 @@ export interface KaraokeCache {
   readonly folder: (videoId: string) => string
   readonly partFolder: (videoId: string) => string
   readonly file: (videoId: string, part: KaraokePart) => string
+  /** The track's `pitch.json`. */
+  readonly pitchFile: (videoId: string) => string
   /** Whether the song's track is made, by this version. */
   readonly isReady: (videoId: string) => Effect.Effect<boolean>
   /** Marks the song's track used, for eviction. */
@@ -101,6 +104,8 @@ export const makeKaraokeCache = (
   const file = (videoId: string, part: KaraokePart) =>
     path.join(folder(videoId), `${part}.m4a`)
   const trackFile = (videoId: string) => path.join(folder(videoId), TRACK_FILE)
+  const pitchFile = (videoId: string) =>
+    path.join(folder(videoId), 'pitch.json')
 
   const isReady = (videoId: string) =>
     fs.readFileString(trackFile(videoId)).pipe(
@@ -174,5 +179,15 @@ export const makeKaraokeCache = (
       yield* fs.rename(partFolder(videoId), folder(videoId))
     }).pipe(Effect.mapError(error => error.message))
 
-  return { folder, partFolder, file, isReady, touch, keep, dropPart, evict }
+  return {
+    folder,
+    partFolder,
+    file,
+    pitchFile,
+    isReady,
+    touch,
+    keep,
+    dropPart,
+    evict,
+  }
 }

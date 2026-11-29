@@ -23,7 +23,7 @@ import { AudioRoutes, AudioSourceLive } from './audio.ts'
 import { AudioStoreLive } from './audioStore.ts'
 import { DepthRoutes } from './depth/routes.ts'
 import { CoverDepthLive } from './depth/service.ts'
-import { KaraokeRoutes } from './karaoke/routes.ts'
+import { KaraokeChartRoute, KaraokeRoutes } from './karaoke/routes.ts'
 import { KaraokeLive } from './karaoke/service.ts'
 import { CertificateRoute, LanTlsConfig, lanHttpsServer } from './lanHttps.ts'
 import { TimedLyricsLive } from './lyrics/service.ts'
@@ -106,6 +106,7 @@ const CatalogRoutes = Layer.mergeAll(
   RpcRoutes,
   TvCatalogRoutes,
   MontageRoutes,
+  KaraokeChartRoute,
 ).pipe(
   Layer.provide(YouTubeMusicLive),
   Layer.provide(ArtworkPaletteLive),

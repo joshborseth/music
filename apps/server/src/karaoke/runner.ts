@@ -2,6 +2,7 @@ import * as ort from 'onnxruntime-node'
 
 import { SAMPLE_RATE, separateVocals } from './separate.ts'
 import { BINS, makeStft } from './stft.ts'
+import { pitchTrack, pitchTrackText } from './track.ts'
 
 /*
  * Separates one song's vocals, in a process of its own: the server starts
@@ -14,7 +15,8 @@ import { BINS, makeStft } from './stft.ts'
  * ffmpeg decodes the song; the model takes its vocals out, chunk by chunk;
  * the instrumental is the song minus the vocals. Both are written to the
  * out dir as AAC (`instrumental.m4a`, `vocals.m4a`), which the TV plays
- * like any song. Each chunk done prints `progress <done> <total>` on
+ * like any song, with the vocals' pitch track (`pitch.json`, `track.ts`)
+ * for the chart. Each chunk done prints `progress <done> <total>` on
  * stderr, for the TV's progress bar.
  */
 
@@ -158,6 +160,10 @@ const vocals = await separateVocals(
   (done, total) => console.error(`progress ${done} ${total}`),
 )
 await session.release()
+await Bun.write(
+  `${outDir}/pitch.json`,
+  pitchTrackText(pitchTrack(vocals.left, vocals.right, SAMPLE_RATE)),
+)
 
 // The song minus its vocals, written over the song's own buffers.
 for (let i = 0; i < length; i++) {

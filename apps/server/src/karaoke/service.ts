@@ -23,6 +23,7 @@ import { AudioStore } from '../audioStore.ts'
 import { makeFailureMemory } from '../background.ts'
 import { type KaraokePart, makeKaraokeCache } from './cache.ts'
 import { KARAOKE_MODEL, checkKaraokeModel } from './model.ts'
+import { type PitchTrack, pitchTrackOf } from './track.ts'
 
 /*
  * Karaoke tracks: each song's instrumental and its vocals, separated by
@@ -88,6 +89,10 @@ export class Karaoke extends Context.Service<
       videoId: string,
       part: KaraokePart,
     ) => Effect.Effect<Option.Option<{ path: string; size: number }>>
+    /** A made track's vocal pitch track, for its chart. */
+    readonly pitchTrack: (
+      videoId: string,
+    ) => Effect.Effect<Option.Option<PitchTrack>>
   }
 >()('music/Karaoke') {}
 
@@ -486,6 +491,17 @@ export const KaraokeLive = Layer.effect(Karaoke)(
         )
       })
 
-    return Karaoke.of({ prepare, file })
+    const pitchTrack = (videoId: string) =>
+      Effect.gen(function* () {
+        if (!VIDEO_ID.test(videoId) || !(yield* cache.isReady(videoId))) {
+          return Option.none<PitchTrack>()
+        }
+        return yield* fs.readFileString(cache.pitchFile(videoId)).pipe(
+          Effect.map(text => Option.fromNullishOr(pitchTrackOf(text))),
+          Effect.orElseSucceed(() => Option.none<PitchTrack>()),
+        )
+      })
+
+    return Karaoke.of({ prepare, file, pitchTrack })
   }),
 )
