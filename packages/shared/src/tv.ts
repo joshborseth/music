@@ -38,6 +38,14 @@ import { QueueTrack } from './session.ts'
  *   GET  /tv/song?videoId=…                TvSong     the album and the artists a song links to
  *   POST /tv/playlist-add (TvAddToPlaylistRequest)
  *                                          TvAddedToPlaylist  add a song to a playlist you made
+ *   POST /tv/karaoke/prepare (TvKaraokePrepare)
+ *                                          TvKaraokeTracks  get these songs ready for karaoke, the one
+ *                                                    playing first, and how far each is; replaces
+ *                                                    the last list, which lapses after a few
+ *                                                    minutes without another (the TV asks again
+ *                                                    every few seconds while in Karaoke mode)
+ *   GET  /tv/karaoke/instrumental.m4a?videoId=…   the song without its vocals (AAC, byte ranges)
+ *   GET  /tv/karaoke/vocals.m4a?videoId=…         the vocals alone, for the guide vocal
  *   GET  /tv/version                       TvVersion
  *   POST /tv/updating                      204: the TV is installing an update; reopen it after
  *
@@ -472,3 +480,38 @@ export const TvMontage = Schema.Struct({
   atlasPath: Schema.String,
 })
 export type TvMontage = typeof TvMontage.Type
+
+/**
+ * How far a song's karaoke track is: `Ready` (its instrumental and vocals
+ * can be fetched), `Separating` (the model is working on it; `progress`
+ * runs 0 to 1), `Queued` (waiting its turn), `Failed` (it will be tried
+ * again later; `message` says why), or `Unavailable` (this server has no
+ * separation model, so there is no karaoke at all).
+ */
+export const TvKaraokeState = Schema.Literals([
+  'Ready',
+  'Separating',
+  'Queued',
+  'Failed',
+  'Unavailable',
+])
+export type TvKaraokeState = typeof TvKaraokeState.Type
+
+export const TvKaraokeTrack = Schema.Struct({
+  videoId: Schema.String,
+  state: TvKaraokeState,
+  progress: Schema.Number,
+  message: Schema.NullOr(Schema.String),
+})
+export type TvKaraokeTrack = typeof TvKaraokeTrack.Type
+
+export const TvKaraokeTracks = Schema.Struct({
+  tracks: Schema.Array(TvKaraokeTrack),
+})
+export type TvKaraokeTracks = typeof TvKaraokeTracks.Type
+
+/** The songs to get ready for karaoke, the one playing first. */
+export const TvKaraokePrepare = Schema.Struct({
+  videoIds: Schema.Array(Schema.String),
+})
+export type TvKaraokePrepare = typeof TvKaraokePrepare.Type

@@ -23,6 +23,8 @@ import { AudioRoutes, AudioSourceLive } from './audio.ts'
 import { AudioStoreLive } from './audioStore.ts'
 import { DepthRoutes } from './depth/routes.ts'
 import { CoverDepthLive } from './depth/service.ts'
+import { KaraokeRoutes } from './karaoke/routes.ts'
+import { KaraokeLive } from './karaoke/service.ts'
 import { CertificateRoute, LanTlsConfig, lanHttpsServer } from './lanHttps.ts'
 import { TimedLyricsLive } from './lyrics/service.ts'
 import { MontageRoutes } from './montage/routes.ts'
@@ -64,12 +66,14 @@ const LibrariesShared = LibrariesLive.pipe(
 /**
  * Songs on disk, downloaded through yt-dlp, the prefetcher that gets them
  * ready early, and each song's analysis, its cover's depth, and its montage
- * for the TV's visuals: shared by the RPCs and playback.
+ * for the TV's visuals, and its karaoke track: shared by the RPCs and
+ * playback.
  */
 const AudioLive = PrefetcherLive.pipe(
   Layer.provideMerge(SongMontageLive.pipe(Layer.provide(YouTubeMusicLive))),
   Layer.provideMerge(SongAnalysisLive),
   Layer.provideMerge(CoverDepthLive),
+  Layer.provideMerge(KaraokeLive),
   Layer.provideMerge(AudioStoreLive),
   Layer.provideMerge(AudioSourceLive),
   Layer.provide(BunServices.layer),
@@ -116,6 +120,7 @@ const PlaybackRoutes = Layer.mergeAll(
   SessionRoutes,
   TvUpdatingRoute,
   DepthRoutes,
+  KaraokeRoutes,
 ).pipe(
   Layer.provide(HubLive),
   Layer.provide(TvWakerLive),
