@@ -120,6 +120,24 @@ export struct LyricRowData {
     lit: int,
 }
 
+// A note of the karaoke chart in view: when it is sung (song seconds), its
+// lane (0 top to 1 bottom), whether it is golden, and how much of it the
+// singer hit (0 to 1).
+export struct KaraokeNoteData {
+    start: float,
+    end: float,
+    lane: float,
+    golden: bool,
+    hit: float,
+}
+
+// A word of the karaoke line being sung, lit from `start` to `end`.
+export struct KaraokeWordData {
+    text: string,
+    start: float,
+    end: float,
+}
+
 export struct HintData {
     key: string,
     label: string,
@@ -744,6 +762,400 @@ component Spinner inherits Rectangle {
 
 // THE WINDOW
 
+// KARAOKE: the stage drawn over now playing while Karaoke mode is on. The
+// notes the singer sang scroll right to left past the line where they are
+// sung, each on its pitch's lane; the line being sung lights word by word,
+// with the next line under it, and a count-in before a line that comes
+// after a long gap. Song seconds run on from the last reading the screen
+// set, at the frame's own time, so the notes and the wipe move every frame.
+component KaraokeStage inherits Rectangle {
+    in property <string> title;
+    in property <string> artist;
+    // 0 singing, 1 getting the track ready, 2 playing as it is (with why).
+    in property <int> state;
+    in property <string> status;
+    in property <float> progress;
+    in property <float> seconds;
+    in property <bool> playing;
+    in property <[KaraokeNoteData]> notes;
+    in property <[KaraokeWordData]> words;
+    in property <string> next-line;
+    in property <float> count-in;
+    in property <float> scale;
+    in property <int> lanes;
+    in property <bool> controls-shown;
+    // Who holds the mic ("" for nobody), their score so far, and the pitch
+    // they sing now: its place among the lanes, 0 top to 1 bottom.
+    in property <string> singer;
+    in property <string> score;
+    in property <bool> sung-visible;
+    in property <float> sung-lane;
+    // The rating of the line just sung, while it shows ("" for none).
+    in property <string> rating;
+    // The code that opens the Sing page, and its address.
+    in property <image> sing-qr;
+    in property <string> sing-url;
+    // The last song's results, while they show.
+    in property <bool> results-open;
+    in property <string> results-singer;
+    in property <string> results-title;
+    in property <string> results-score;
+    in property <string> results-word;
+    in property <string> results-detail;
+
+    property <duration> base-tick;
+    changed seconds => { self.base-tick = animation-tick(); }
+    property <float> now: root.playing ? root.seconds + (animation-tick() - root.base-tick) / 1s : root.seconds;
+
+    // THE SONG, top left.
+    VerticalLayout {
+        x: Metrics.safe-x;
+        // Under the tab bar while the controls are up.
+        y: root.controls-shown ? Metrics.u * 6.4 : Metrics.u * 2.2;
+        animate y { duration: 320ms; easing: ease-out; }
+        width: root.width * 0.6;
+        height: self.preferred-height;
+        spacing: Metrics.u * 0.2;
+        Text {
+            text: "KARAOKE";
+            color: Theme.green;
+            font-size: Metrics.u * 1;
+            font-weight: 700;
+            letter-spacing: Metrics.u * 0.15;
+        }
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-family: "Inter Display";
+            font-weight: 800;
+            font-size: Metrics.u * 2.1;
+            overflow: elide;
+        }
+        Text {
+            text: root.artist;
+            color: Theme.text-3;
+            font-size: Metrics.u * 1.3;
+            overflow: elide;
+        }
+    }
+
+    // THE MIC, top right: who sings and their score, or how to sing.
+    if root.singer != "": Rectangle {
+        x: root.width - self.width - Metrics.safe-x;
+        y: root.controls-shown ? Metrics.u * 6.4 : Metrics.u * 2.2;
+        animate y { duration: 320ms; easing: ease-out; }
+        width: singer-row.preferred-width + Metrics.u * 3;
+        height: Metrics.u * 5.4;
+        border-radius: Metrics.u * 1.2;
+        background: #07080bc7;
+        singer-row := HorizontalLayout {
+            x: Metrics.u * 1.5;
+            spacing: Metrics.u * 1.4;
+            alignment: center;
+            VerticalLayout {
+                alignment: center;
+                spacing: Metrics.u * 0.1;
+                Text {
+                    text: "SINGING";
+                    color: Theme.green;
+                    font-size: Metrics.u * 0.85;
+                    font-weight: 700;
+                    letter-spacing: Metrics.u * 0.12;
+                }
+                Text {
+                    text: root.singer;
+                    color: Theme.text;
+                    font-size: Metrics.u * 1.5;
+                    font-weight: 700;
+                }
+            }
+            Text {
+                text: root.score;
+                color: Theme.text;
+                font-family: "Inter Display";
+                font-weight: 800;
+                font-size: Metrics.u * 2.8;
+                vertical-alignment: center;
+            }
+        }
+    }
+    if root.singer == "" && root.state != 1: QrCard {
+        x: root.width - self.width - Metrics.safe-x;
+        y: root.controls-shown ? Metrics.u * 6.4 : Metrics.u * 1.8;
+        animate y { duration: 320ms; easing: ease-out; }
+        background: #07080bc7;
+        code: root.sing-qr;
+        size: Metrics.u * 4.6;
+        title: "Sing with your phone";
+        subtitle: "Scan, then tap Start singing:\nthe TV scores your notes";
+    }
+
+    // GETTING READY: a card in the middle while the vocals come out.
+    if root.state == 1: Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: Metrics.u * 44;
+        height: Metrics.u * 13;
+        border-radius: Metrics.u * 1.4;
+        background: #0b0d12e6;
+        VerticalLayout {
+            padding: Metrics.u * 2.4;
+            spacing: Metrics.u * 1.1;
+            alignment: center;
+            Text {
+                text: "Getting it ready to sing";
+                color: Theme.text;
+                font-family: "Inter Display";
+                font-weight: 800;
+                font-size: Metrics.u * 2.2;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.status;
+                color: Theme.text-2;
+                font-size: Metrics.u * 1.3;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                height: Metrics.u * 0.6;
+                border-radius: self.height / 2;
+                background: Theme.surface-strong;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * max(0.02, min(1, root.progress));
+                    border-radius: parent.border-radius;
+                    background: Theme.green-deep;
+                    animate width { duration: 900ms; easing: ease-out; }
+                }
+            }
+            Text {
+                text: "The next songs get ready while this one plays.";
+                color: Theme.text-3;
+                font-size: Metrics.u * 1.05;
+                horizontal-alignment: center;
+            }
+        }
+    }
+
+    // PLAYING AS IT IS: why, in a line under the song.
+    if root.state == 2: Rectangle {
+        x: Metrics.safe-x;
+        y: Metrics.u * 8.6;
+        width: why.preferred-width + Metrics.u * 2.4;
+        height: Metrics.u * 2.6;
+        border-radius: self.height / 2;
+        background: #0b0d12d9;
+        why := Text {
+            text: root.status;
+            color: Theme.text-2;
+            font-size: Metrics.u * 1.15;
+            vertical-alignment: center;
+        }
+    }
+
+    // THE LANES: the song's notes, now at the green line.
+    if root.state == 0: lanes := Rectangle {
+        property <float> past: 1.5;
+        property <float> ahead: 5;
+        property <length> per-second: self.width / (self.past + self.ahead);
+        property <length> now-x: self.per-second * self.past;
+        property <length> pad: Metrics.u * 1;
+        property <length> lane-height: (self.height - self.pad * 2) / max(1, root.lanes);
+        x: Metrics.safe-x;
+        y: root.controls-shown ? Metrics.u * 13.2 : Metrics.u * 9.4;
+        width: root.width - Metrics.safe-x * 2;
+        height: root.controls-shown ? Metrics.u * 12.4 : Metrics.u * 19;
+        animate y, height { duration: 320ms; easing: ease-out; }
+        border-radius: Metrics.u * 1.2;
+        background: #07080bc7;
+        clip: true;
+
+        // A faint guide every other lane.
+        for index in root.lanes: Rectangle {
+            visible: Math.mod(index, 2) == 0;
+            x: 0;
+            y: lanes.pad + lanes.lane-height * (index + 0.5);
+            width: parent.width;
+            height: 1px;
+            background: #ffffff0d;
+        }
+
+        for note in root.notes: Rectangle {
+            property <bool> sung: note.end < root.now;
+            property <bool> singing: note.start <= root.now && !self.sung;
+            x: lanes.now-x + (note.start - root.now) * lanes.per-second;
+            y: lanes.pad + note.lane * (lanes.height - lanes.pad * 2 - lanes.lane-height);
+            width: max(Metrics.u * 0.6, (note.end - note.start) * lanes.per-second - 2px);
+            height: lanes.lane-height;
+            border-radius: self.height / 2;
+            background: note.golden
+                ? (self.sung ? #f5c54259 : #f5c542d9)
+                : (self.sung ? #ffffff1f : self.singing ? #ffffffe6 : #ffffff59);
+            // How much of it the singer hit, filling from its start.
+            if note.hit > 0: Rectangle {
+                x: 0;
+                width: parent.width * min(1, note.hit);
+                border-radius: parent.border-radius;
+                background: note.golden ? #ffd84d : Theme.green-deep;
+            }
+        }
+
+        // Now: where notes are sung.
+        Rectangle {
+            x: lanes.now-x - 1.5px;
+            width: 3px;
+            background: Theme.green;
+        }
+
+        // The singer's pitch, on the line.
+        if root.sung-visible: Rectangle {
+            property <length> size: max(Metrics.u * 1.2, lanes.lane-height * 1.4);
+            x: lanes.now-x - self.size / 2;
+            y: lanes.pad + root.sung-lane * (lanes.height - lanes.pad * 2 - lanes.lane-height) + lanes.lane-height / 2 - self.size / 2;
+            animate y { duration: 60ms; }
+            width: self.size;
+            height: self.size;
+            border-radius: self.size / 2;
+            background: Theme.green;
+            border-width: 3px;
+            border-color: #ffffff;
+        }
+    }
+
+    // THE LINES: the one being sung, lit word by word, and the next.
+    if root.state == 0: Rectangle {
+        y: root.controls-shown ? root.height - Metrics.u * 24.5 : root.height - Metrics.u * 17.5;
+        animate y { duration: 320ms; easing: ease-out; }
+        height: Metrics.u * 12;
+        // The count-in: a dot for each second left, the last three.
+        if root.count-in >= 0 && root.now < root.count-in && root.count-in - root.now <= 3.2: HorizontalLayout {
+            property <int> left: Math.ceil(root.count-in - root.now);
+            x: (root.width - self.preferred-width) / 2;
+            y: 0;
+            height: Metrics.u * 1.6;
+            spacing: Metrics.u * 1.2;
+            for index in 3: Rectangle {
+                width: Metrics.u * 1.4;
+                height: Metrics.u * 1.4;
+                border-radius: self.width / 2;
+                background: index < parent.left ? Theme.green : #ffffff26;
+            }
+        }
+        if root.rating != "": Text {
+            x: (root.width - self.width) / 2;
+            y: -Metrics.u * 1.6;
+            text: root.rating;
+            color: root.rating == "Perfect!" ? #ffd84d : Theme.green;
+            font-family: "Inter Display";
+            font-weight: 800;
+            font-size: Metrics.u * 2;
+        }
+        line := HorizontalLayout {
+            x: (root.width - self.preferred-width) / 2;
+            y: Metrics.u * 2.6;
+            height: Metrics.u * 4.6 * root.scale;
+            spacing: Metrics.u * 1 * root.scale;
+            for word in root.words: Rectangle {
+                property <float> lit: word.end <= word.start ? (root.now >= word.start ? 1 : 0)
+                    : max(0, min(1, (root.now - word.start) / (word.end - word.start)));
+                width: plain.preferred-width;
+                plain := Text {
+                    x: 0;
+                    text: word.text;
+                    color: #ffffff;
+                    font-family: "Inter Display";
+                    font-weight: 800;
+                    font-size: Metrics.u * 3.6 * root.scale;
+                    vertical-alignment: center;
+                }
+                // The part sung so far, in green over the white.
+                Rectangle {
+                    x: 0;
+                    width: parent.width * parent.lit;
+                    clip: true;
+                    Text {
+                        x: 0;
+                        width: plain.preferred-width;
+                        text: word.text;
+                        color: Theme.green;
+                        font-family: "Inter Display";
+                        font-weight: 800;
+                        font-size: Metrics.u * 3.6 * root.scale;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        Text {
+            x: Metrics.safe-x;
+            y: Metrics.u * 7.9;
+            width: root.width - Metrics.safe-x * 2;
+            text: root.next-line;
+            color: Theme.lyric-next;
+            font-family: "Inter Display";
+            font-weight: 800;
+            font-size: Metrics.u * 2.1;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // RESULTS: how the last song went, for a while after it ends.
+    if root.results-open: Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: Metrics.u * 46;
+        height: results-column.preferred-height + Metrics.u * 5;
+        border-radius: Metrics.u * 1.6;
+        background: #0b0d12f2;
+        border-width: 1px;
+        border-color: #ffffff1a;
+        results-column := VerticalLayout {
+            y: Metrics.u * 2.5;
+            height: self.preferred-height;
+            spacing: Metrics.u * 0.6;
+            alignment: center;
+            Text {
+                text: root.results-singer;
+                color: Theme.green;
+                font-size: Metrics.u * 1.4;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.results-score;
+                color: Theme.text;
+                font-family: "Inter Display";
+                font-weight: 800;
+                font-size: Metrics.u * 7;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.results-word;
+                color: Theme.text;
+                font-family: "Inter Display";
+                font-weight: 800;
+                font-size: Metrics.u * 2.6;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.results-title;
+                color: Theme.text-3;
+                font-size: Metrics.u * 1.3;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: root.results-detail;
+                color: Theme.text-2;
+                font-size: Metrics.u * 1.2;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
 export component App inherits Window {
     // Chrome
     in property <int> tab;
@@ -804,6 +1216,35 @@ export component App inherits Window {
     // The plain lyrics, line by line, so the column can end at a whole line.
     in property <[string]> lyric-lines;
     in property <[LyricRowData]> lyric-rows;
+    // Karaoke mode's stage over now playing (`KaraokeStage`).
+    in property <bool> karaoke-open;
+    in property <string> karaoke-title;
+    in property <string> karaoke-artist;
+    in property <int> karaoke-state;
+    in property <string> karaoke-status;
+    in property <float> karaoke-progress;
+    in property <float> karaoke-seconds;
+    in property <bool> karaoke-playing;
+    in property <[KaraokeNoteData]> karaoke-notes;
+    in property <[KaraokeWordData]> karaoke-words;
+    in property <string> karaoke-next;
+    in property <float> karaoke-count-in: -1;
+    in property <float> karaoke-scale: 1;
+    in property <int> karaoke-lanes: 19;
+    in property <string> karaoke-singer;
+    in property <string> karaoke-score;
+    in property <bool> karaoke-sung-visible;
+    in property <float> karaoke-sung-lane;
+    in property <string> karaoke-rating;
+    in property <bool> karaoke-results-open;
+    in property <string> karaoke-results-singer;
+    in property <string> karaoke-results-title;
+    in property <string> karaoke-results-score;
+    in property <string> karaoke-results-word;
+    in property <string> karaoke-results-detail;
+    // The Sing page's code and address, for the stage.
+    in property <image> sing-qr;
+    in property <string> sing-url;
     // A small shift, each -1 to 1, that moves now and then so nothing burns in.
     in property <float> drift-x;
     in property <float> drift-y;
@@ -946,6 +1387,7 @@ export component App inherits Window {
         // tab bar and the buttons, shrinking its cover to fit, and with the
         // queue open it moves into the space left of it.
         song := VerticalLayout {
+            visible: !root.karaoke-open;
             // Everything but the cover and the title: the gaps, what the
             // queue plays from, the line above the title, the artists, the
             // seek bar, and the times.
@@ -1130,7 +1572,8 @@ export component App inherits Window {
             color: #ffffffb0;
             font-size: Metrics.u * 1.3;
             font-weight: 600;
-            opacity: root.controls-shown ? 0 : 1;
+            // Karaoke's stage keeps that corner for the mic.
+            opacity: root.controls-shown || root.karaoke-open ? 0 : 1;
             visible: self.opacity > 0;
             animate opacity { duration: 300ms; }
         }
@@ -1250,6 +1693,36 @@ export component App inherits Window {
             }
         }
 
+        if root.karaoke-open: KaraokeStage {
+            title: root.karaoke-title;
+            artist: root.karaoke-artist;
+            state: root.karaoke-state;
+            status: root.karaoke-status;
+            progress: root.karaoke-progress;
+            seconds: root.karaoke-seconds;
+            playing: root.karaoke-playing;
+            notes: root.karaoke-notes;
+            words: root.karaoke-words;
+            next-line: root.karaoke-next;
+            count-in: root.karaoke-count-in;
+            scale: root.karaoke-scale;
+            lanes: root.karaoke-lanes;
+            controls-shown: root.controls-shown;
+            singer: root.karaoke-singer;
+            score: root.karaoke-score;
+            sung-visible: root.karaoke-sung-visible;
+            sung-lane: root.karaoke-sung-lane;
+            rating: root.karaoke-rating;
+            sing-qr: root.sing-qr;
+            sing-url: root.sing-url;
+            results-open: root.karaoke-results-open;
+            results-singer: root.karaoke-results-singer;
+            results-title: root.karaoke-results-title;
+            results-score: root.karaoke-results-score;
+            results-word: root.karaoke-results-word;
+            results-detail: root.karaoke-results-detail;
+        }
+
         // CONTROLS: up along the bottom while the remote is in use.
         Rectangle {
             y: root.height - self.height;
@@ -1335,7 +1808,8 @@ export component App inherits Window {
         scan := QrCard {
             x: root.width - self.width - Metrics.safe-x + stage.shift-x;
             y: root.height - self.height - Metrics.u * 2.2 + stage.shift-y;
-            opacity: root.scan-code-shown ? 1 : 0;
+            // Karaoke's stage shows its own code, to sing.
+            opacity: root.scan-code-shown && !root.karaoke-open ? 1 : 0;
             visible: self.opacity > 0;
             animate opacity { duration: 400ms; }
             code: root.qr;

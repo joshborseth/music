@@ -46,6 +46,7 @@ import { QueueTrack } from './session.ts'
  *                                                    every few seconds while in Karaoke mode)
  *   GET  /tv/karaoke/chart?videoId=…       TvKaraokeChart  a made track's sung notes and its lyrics
  *                                                    timed word by word, for the stage and scoring
+ *   POST /tv/karaoke/score (TvKaraokeScore)  TvKaraokeBest  keep a singer's score, and their best
  *   GET  /tv/karaoke/instrumental.m4a?videoId=…   the song without its vocals (AAC, byte ranges)
  *   GET  /tv/karaoke/vocals.m4a?videoId=…         the vocals alone, for the guide vocal
  *   GET  /tv/version                       TvVersion
@@ -559,3 +560,19 @@ export const TvKaraokeChart = Schema.Struct({
   lines: Schema.Array(TvKaraokeLine),
 })
 export type TvKaraokeChart = typeof TvKaraokeChart.Type
+
+/** A singer's score for a song, sent when the song ends. */
+export const TvKaraokeScore = Schema.Struct({
+  videoId: Schema.String,
+  singer: Schema.String,
+  /** 0 to 10 000. */
+  score: Schema.Number,
+})
+export type TvKaraokeScore = typeof TvKaraokeScore.Type
+
+/** The singer's best for the song now, and before this one (null: first time). */
+export const TvKaraokeBest = Schema.Struct({
+  best: Schema.Number,
+  previousBest: Schema.NullOr(Schema.Number),
+})
+export type TvKaraokeBest = typeof TvKaraokeBest.Type

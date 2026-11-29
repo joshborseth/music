@@ -27,6 +27,7 @@ use slint::platform::{EventLoopProxy, Platform, WindowAdapter};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel};
 
 use crate::catalog::Shelf;
+use crate::karaoke::{Chart, KaraokeTrack};
 use crate::protocol::{PlayingFrom, PlayingFromKind, QueueEntry, QueueTrack};
 use crate::view::View;
 use crate::voice::VoiceEvent;
@@ -82,6 +83,12 @@ pub enum Step {
     Voice(VoiceEvent),
     /// Home as if the server had sent these shelves.
     Home(Vec<Shelf>),
+    /// Karaoke mode on, as if the server had sent these tracks and this
+    /// chart, with this guide vocal level.
+    Karaoke(Vec<KaraokeTrack>, Option<Chart>, usize),
+    /// A singer with the mic, who sang the song so far this many semitones
+    /// off; with `true`, its results show too.
+    Singer(&'static str, f64, bool),
     Shot(&'static str),
 }
 
@@ -252,6 +259,14 @@ pub fn run(server: &str, out: &std::path::Path, steps: Vec<Step>) {
             }
             Step::Home(shelves) => {
                 ui::with(|ui| ui.show_home(shelves));
+                runner.pump(Duration::from_millis(60));
+            }
+            Step::Karaoke(tracks, chart, guide) => {
+                ui::with(|ui| ui.show_karaoke(tracks, chart, guide));
+                runner.pump(Duration::from_millis(60));
+            }
+            Step::Singer(name, off, finish) => {
+                ui::with(|ui| ui.show_singer(name, off, finish));
                 runner.pump(Duration::from_millis(60));
             }
             Step::Shot(name) => {

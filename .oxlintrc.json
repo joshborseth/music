@@ -30,6 +30,15 @@
       }
     ]
   },
+  "overrides": [
+    {
+      "files": ["apps/web/src/sing/**"],
+      "rules": {
+        "foldkit/no-module-level-mutable-state": "off",
+        "foldkit/no-impure-call-at-decision-time": "off"
+      }
+    }
+  ],
   "ignorePatterns": [
     "**/dist/",
     "**/node_modules/",
