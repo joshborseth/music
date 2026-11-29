@@ -44,6 +44,8 @@ import { QueueTrack } from './session.ts'
  *                                                    the last list, which lapses after a few
  *                                                    minutes without another (the TV asks again
  *                                                    every few seconds while in Karaoke mode)
+ *   GET  /tv/karaoke/chart?videoId=…       TvKaraokeChart  a made track's sung notes and its lyrics
+ *                                                    timed word by word, for the stage and scoring
  *   GET  /tv/karaoke/instrumental.m4a?videoId=…   the song without its vocals (AAC, byte ranges)
  *   GET  /tv/karaoke/vocals.m4a?videoId=…         the vocals alone, for the guide vocal
  *   GET  /tv/version                       TvVersion
@@ -515,3 +517,45 @@ export const TvKaraokePrepare = Schema.Struct({
   videoIds: Schema.Array(Schema.String),
 })
 export type TvKaraokePrepare = typeof TvKaraokePrepare.Type
+
+/** One note the singer sang, from the separated vocals: `midi` is fractional. */
+export const TvKaraokeNote = Schema.Struct({
+  startSeconds: Schema.Number,
+  endSeconds: Schema.Number,
+  midi: Schema.Number,
+})
+export type TvKaraokeNote = typeof TvKaraokeNote.Type
+
+/** One word of a line, sung from `startSeconds` to `endSeconds`; no spaces. */
+export const TvKaraokeWord = Schema.Struct({
+  startSeconds: Schema.Number,
+  endSeconds: Schema.Number,
+  text: Schema.String,
+})
+export type TvKaraokeWord = typeof TvKaraokeWord.Type
+
+/** One line of the lyrics, from its first word's start to its last word's end. */
+export const TvKaraokeLine = Schema.Struct({
+  startSeconds: Schema.Number,
+  endSeconds: Schema.Number,
+  words: Schema.Array(TvKaraokeWord),
+})
+export type TvKaraokeLine = typeof TvKaraokeLine.Type
+
+/**
+ * What the TV's stage draws and scores against: the notes of the song's
+ * vocals, and its lines timed word by word (empty when the song has no
+ * timed lyrics). `tuning` is how far the recording sits from concert pitch,
+ * in semitones (-0.5 to 0.5), so notes can be drawn on their lanes
+ * (`round(midi - tuning)`); `low` and `high` are the range most notes lie
+ * in, for sizing the lanes.
+ */
+export const TvKaraokeChart = Schema.Struct({
+  videoId: Schema.String,
+  tuning: Schema.Number,
+  low: Schema.Number,
+  high: Schema.Number,
+  notes: Schema.Array(TvKaraokeNote),
+  lines: Schema.Array(TvKaraokeLine),
+})
+export type TvKaraokeChart = typeof TvKaraokeChart.Type
