@@ -1586,8 +1586,8 @@ impl Nav {
             self.controls = Some(now);
         }
         let used = match self.focus {
-            Focus::Tabs => self.tabs_key(key, now, &mut effects),
-            Focus::Settings => self.settings_key(key, now, &mut effects),
+            Focus::Tabs => self.tabs_key(key, &mut effects),
+            Focus::Settings => self.settings_key(key, &mut effects),
             Focus::Content => match self.tab {
                 Tab::NowPlaying => self.player_key(key, now, &mut effects),
                 Tab::Home | Tab::Library | Tab::Search if self.collection().is_some() => {
@@ -1626,7 +1626,7 @@ impl Nav {
         }
     }
 
-    fn tabs_key(&mut self, key: Key, now: Instant, effects: &mut Vec<Effect>) -> bool {
+    fn tabs_key(&mut self, key: Key, effects: &mut Vec<Effect>) -> bool {
         let index = self.tab.index();
         match key {
             Key::Left if index > 0 => self.switch_tab(Tab::ALL[index - 1], effects),
@@ -1657,14 +1657,14 @@ impl Nav {
     }
 
     /// The settings button: the tab bar's last stop.
-    fn settings_key(&mut self, key: Key, now: Instant, effects: &mut Vec<Effect>) -> bool {
+    fn settings_key(&mut self, key: Key, effects: &mut Vec<Effect>) -> bool {
         match key {
             Key::Ok => effects.push(Effect::OpenSettings),
             Key::Left => self.focus = Focus::Tabs,
             Key::Down => self.enter_content(),
             Key::Back => {
                 self.focus = Focus::Tabs;
-                return self.tabs_key(key, now, effects);
+                return self.tabs_key(key, effects);
             }
             _ => {}
         }
@@ -1675,7 +1675,7 @@ impl Nav {
 
     fn player_key(&mut self, key: Key, now: Instant, effects: &mut Vec<Effect>) -> bool {
         if self.session.is_idle() {
-            return self.idle_key(key, now, effects);
+            return self.idle_key(key, effects);
         }
         if self.panel == Panel::Queue {
             return self.queue_key(key, effects);
@@ -2065,7 +2065,7 @@ impl Nav {
         true
     }
 
-    fn idle_key(&mut self, key: Key, now: Instant, effects: &mut Vec<Effect>) -> bool {
+    fn idle_key(&mut self, key: Key, effects: &mut Vec<Effect>) -> bool {
         match key {
             Key::Left => self.idle_button = self.idle_button.saturating_sub(1),
             Key::Right => self.idle_button = (self.idle_button + 1).min(IDLE_BUTTONS.len() - 1),
@@ -3957,8 +3957,7 @@ mod tests {
         assert_eq!(nav.focus, Focus::Tabs);
         assert!(nav.key(Key::Back, now).0);
         assert!(!nav.controls_shown());
-        assert!(nav.key(Key::Back, now).0);
-        assert!(!nav.key(Key::Back, now + Duration::from_millis(300)).0);
+        assert!(!nav.key(Key::Back, now).0);
     }
 
     #[test]
