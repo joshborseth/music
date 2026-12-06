@@ -899,7 +899,6 @@ pub const SEARCH_CARDS_VISIBLE: usize = 5;
 pub const COLLECTION_ROWS_VISIBLE: usize = 9;
 pub const QUEUE_ROWS_VISIBLE: usize = 8;
 
-const BACK_TO_LEAVE: Duration = Duration::from_millis(2500);
 /// The now-playing controls hide after this long without a key.
 pub const CONTROLS_LINGER: Duration = Duration::from_secs(6);
 /// An open queue closes after this long without a key.
@@ -950,7 +949,6 @@ pub struct Nav {
     /// Lyrics for the song with this videoId.
     pub lyrics: Option<(String, Load<Option<SongLyrics>>)>,
     notice: Option<(String, Instant)>,
-    back_pressed: Option<Instant>,
     /// The entry the queue panel last followed, to keep it on the current song.
     queue_followed: Option<String>,
     /// No session state has arrived yet.
@@ -993,7 +991,6 @@ impl Nav {
             saved: HashMap::new(),
             lyrics: None,
             notice: None,
-            back_pressed: None,
             queue_followed: None,
             first_session: true,
             song_started: None,
@@ -1551,9 +1548,6 @@ impl Nav {
     /// the app) and what the caller should do.
     pub fn key(&mut self, key: Key, now: Instant) -> (bool, Vec<Effect>) {
         let mut effects = Vec::new();
-        if key != Key::Back {
-            self.back_pressed = None;
-        }
         if let Some(used) = self.media_key(key, now, &mut effects) {
             return (used, effects);
         }
@@ -1583,7 +1577,7 @@ impl Nav {
                 // The first key only brings the controls back; Back still
                 // leaves, the way it does from any top-level screen.
                 if key == Key::Back {
-                    return (self.back_to_leave(now), effects);
+                    return (false, effects);
                 }
                 self.controls = Some(now);
                 self.focus = Focus::Content;
@@ -1608,21 +1602,6 @@ impl Nav {
             self.controls = Some(now);
         }
         (used, effects)
-    }
-
-    /// Back where nothing else uses it: the second press leaves the app.
-    fn back_to_leave(&mut self, now: Instant) -> bool {
-        match self.back_pressed {
-            Some(at) if now.duration_since(at) < BACK_TO_LEAVE => {
-                self.back_pressed = None;
-                false
-            }
-            _ => {
-                self.back_pressed = Some(now);
-                self.say("Press Back again to leave Joshify", now);
-                true
-            }
-        }
     }
 
     pub fn switch_tab(&mut self, tab: Tab, effects: &mut Vec<Effect>) {
@@ -1662,7 +1641,8 @@ impl Nav {
             Key::Back if self.tab == Tab::NowPlaying && !self.session.is_idle() => {
                 self.hide_controls();
             }
-            Key::Back => return self.back_to_leave(now),
+            // Back from the top level leaves the app.
+            Key::Back => return false,
             _ => {}
         }
         true
@@ -2094,7 +2074,8 @@ impl Nav {
                 IdleButton::Browse => self.switch_tab(Tab::Home, effects),
                 IdleButton::Search => self.switch_tab(Tab::Search, effects),
             },
-            Key::Back => return self.back_to_leave(now),
+            // Back from the top level leaves the app.
+            Key::Back => return false,
             _ => {}
         }
         true
@@ -4095,14 +4076,17 @@ mod tests {
     }
 
     #[test]
-    fn back_twice_leaves() {
+    fn back_on_the_top_level_leaves_at_once() {
+        let now = Instant::now();
         let mut nav = Nav::new();
         nav.tab = Tab::NowPlaying;
         nav.on_session(playing_view());
-        let now = Instant::now();
-        assert!(nav.key(Key::Back, now).0);
-        assert_eq!(nav.notice(now), Some("Press Back again to leave Joshify"));
-        assert!(!nav.key(Key::Back, now + Duration::from_millis(500)).0);
+        assert!(!nav.key(Key::Back, now).0);
+        assert_eq!(nav.notice(now), None);
+
+        let mut idle = Nav::new();
+        idle.focus = Focus::Tabs;
+        assert!(!idle.key(Key::Back, now).0);
     }
 
     #[test]
