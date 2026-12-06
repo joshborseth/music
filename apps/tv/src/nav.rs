@@ -899,7 +899,6 @@ pub const SEARCH_CARDS_VISIBLE: usize = 5;
 pub const COLLECTION_ROWS_VISIBLE: usize = 9;
 pub const QUEUE_ROWS_VISIBLE: usize = 8;
 
-const BACK_TO_LEAVE: Duration = Duration::from_millis(2500);
 /// The now-playing controls hide after this long without a key.
 pub const CONTROLS_LINGER: Duration = Duration::from_secs(6);
 /// An open queue closes after this long without a key.
@@ -950,7 +949,6 @@ pub struct Nav {
     /// Lyrics for the song with this videoId.
     pub lyrics: Option<(String, Load<Option<SongLyrics>>)>,
     notice: Option<(String, Instant)>,
-    back_pressed: Option<Instant>,
     /// The entry the queue panel last followed, to keep it on the current song.
     queue_followed: Option<String>,
     /// No session state has arrived yet.
@@ -993,7 +991,6 @@ impl Nav {
             saved: HashMap::new(),
             lyrics: None,
             notice: None,
-            back_pressed: None,
             queue_followed: None,
             first_session: true,
             song_started: None,
@@ -1551,9 +1548,6 @@ impl Nav {
     /// the app) and what the caller should do.
     pub fn key(&mut self, key: Key, now: Instant) -> (bool, Vec<Effect>) {
         let mut effects = Vec::new();
-        if key != Key::Back {
-            self.back_pressed = None;
-        }
         if let Some(used) = self.media_key(key, now, &mut effects) {
             return (used, effects);
         }
@@ -1583,7 +1577,7 @@ impl Nav {
                 // The first key only brings the controls back; Back still
                 // leaves, the way it does from any top-level screen.
                 if key == Key::Back {
-                    return (self.back_to_leave(now), effects);
+                    return (false, effects);
                 }
                 self.controls = Some(now);
                 self.focus = Focus::Content;
@@ -1592,8 +1586,8 @@ impl Nav {
             self.controls = Some(now);
         }
         let used = match self.focus {
-            Focus::Tabs => self.tabs_key(key, now, &mut effects),
-            Focus::Settings => self.settings_key(key, now, &mut effects),
+            Focus::Tabs => self.tabs_key(key, &mut effects),
+            Focus::Settings => self.settings_key(key, &mut effects),
             Focus::Content => match self.tab {
                 Tab::NowPlaying => self.player_key(key, now, &mut effects),
                 Tab::Home | Tab::Library | Tab::Search if self.collection().is_some() => {
@@ -1608,21 +1602,6 @@ impl Nav {
             self.controls = Some(now);
         }
         (used, effects)
-    }
-
-    /// Back where nothing else uses it: the second press leaves the app.
-    fn back_to_leave(&mut self, now: Instant) -> bool {
-        match self.back_pressed {
-            Some(at) if now.duration_since(at) < BACK_TO_LEAVE => {
-                self.back_pressed = None;
-                false
-            }
-            _ => {
-                self.back_pressed = Some(now);
-                self.say("Press Back again to leave Joshify", now);
-                true
-            }
-        }
     }
 
     pub fn switch_tab(&mut self, tab: Tab, effects: &mut Vec<Effect>) {
@@ -1647,7 +1626,7 @@ impl Nav {
         }
     }
 
-    fn tabs_key(&mut self, key: Key, now: Instant, effects: &mut Vec<Effect>) -> bool {
+    fn tabs_key(&mut self, key: Key, effects: &mut Vec<Effect>) -> bool {
         let index = self.tab.index();
         match key {
             Key::Left if index > 0 => self.switch_tab(Tab::ALL[index - 1], effects),
@@ -1662,7 +1641,8 @@ impl Nav {
             Key::Back if self.tab == Tab::NowPlaying && !self.session.is_idle() => {
                 self.hide_controls();
             }
-            Key::Back => return self.back_to_leave(now),
+            // Back from the top level leaves the app.
+            Key::Back => return false,
             _ => {}
         }
         true
@@ -1677,14 +1657,14 @@ impl Nav {
     }
 
     /// The settings button: the tab bar's last stop.
-    fn settings_key(&mut self, key: Key, now: Instant, effects: &mut Vec<Effect>) -> bool {
+    fn settings_key(&mut self, key: Key, effects: &mut Vec<Effect>) -> bool {
         match key {
             Key::Ok => effects.push(Effect::OpenSettings),
             Key::Left => self.focus = Focus::Tabs,
             Key::Down => self.enter_content(),
             Key::Back => {
                 self.focus = Focus::Tabs;
-                return self.tabs_key(key, now, effects);
+                return self.tabs_key(key, effects);
             }
             _ => {}
         }
@@ -1695,7 +1675,7 @@ impl Nav {
 
     fn player_key(&mut self, key: Key, now: Instant, effects: &mut Vec<Effect>) -> bool {
         if self.session.is_idle() {
-            return self.idle_key(key, now, effects);
+            return self.idle_key(key, effects);
         }
         if self.panel == Panel::Queue {
             return self.queue_key(key, effects);
@@ -2085,7 +2065,7 @@ impl Nav {
         true
     }
 
-    fn idle_key(&mut self, key: Key, now: Instant, effects: &mut Vec<Effect>) -> bool {
+    fn idle_key(&mut self, key: Key, effects: &mut Vec<Effect>) -> bool {
         match key {
             Key::Left => self.idle_button = self.idle_button.saturating_sub(1),
             Key::Right => self.idle_button = (self.idle_button + 1).min(IDLE_BUTTONS.len() - 1),
@@ -2094,7 +2074,8 @@ impl Nav {
                 IdleButton::Browse => self.switch_tab(Tab::Home, effects),
                 IdleButton::Search => self.switch_tab(Tab::Search, effects),
             },
-            Key::Back => return self.back_to_leave(now),
+            // Back from the top level leaves the app.
+            Key::Back => return false,
             _ => {}
         }
         true
@@ -3976,8 +3957,7 @@ mod tests {
         assert_eq!(nav.focus, Focus::Tabs);
         assert!(nav.key(Key::Back, now).0);
         assert!(!nav.controls_shown());
-        assert!(nav.key(Key::Back, now).0);
-        assert!(!nav.key(Key::Back, now + Duration::from_millis(300)).0);
+        assert!(!nav.key(Key::Back, now).0);
     }
 
     #[test]
@@ -4095,14 +4075,17 @@ mod tests {
     }
 
     #[test]
-    fn back_twice_leaves() {
+    fn back_on_the_top_level_leaves_at_once() {
+        let now = Instant::now();
         let mut nav = Nav::new();
         nav.tab = Tab::NowPlaying;
         nav.on_session(playing_view());
-        let now = Instant::now();
-        assert!(nav.key(Key::Back, now).0);
-        assert_eq!(nav.notice(now), Some("Press Back again to leave Joshify"));
-        assert!(!nav.key(Key::Back, now + Duration::from_millis(500)).0);
+        assert!(!nav.key(Key::Back, now).0);
+        assert_eq!(nav.notice(now), None);
+
+        let mut idle = Nav::new();
+        idle.focus = Focus::Tabs;
+        assert!(!idle.key(Key::Back, now).0);
     }
 
     #[test]
