@@ -58,10 +58,6 @@ screenshots = ["slint/renderer-software", "slint/software-renderer-systemfonts"]
 name = "screens"
 required-features = ["screenshots"]
 
-[[example]]
-name = "karaoke_screens"
-required-features = ["screenshots"]
-
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
 cpal = "0.18.2"

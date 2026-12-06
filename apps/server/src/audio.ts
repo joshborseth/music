@@ -165,7 +165,7 @@ type ByteRange = Readonly<{ start: number; end: number }>
  * The bytes a Range header asks for, clamped to the file. `None` means no
  * usable range (send the whole file); `Some(None)` means it cannot be met.
  */
-export const requestedBytes = (
+const requestedBytes = (
   header: string | undefined,
   size: number,
 ): Option.Option<Option.Option<ByteRange>> => {
@@ -184,51 +184,6 @@ export const requestedBytes = (
   return Option.some(
     start <= end && start < size ? Option.some({ start, end }) : Option.none(),
   )
-}
-
-/**
- * A whole file on disk as an HTTP answer, with byte ranges: what a player
- * seeking through it needs. `range` is the request's Range header. A file
- * that can't be read answers 500.
- */
-export const fileWithRanges = (
-  filePath: string,
-  size: number,
-  range: string | undefined,
-  contentType: string,
-) => {
-  const headers = { 'accept-ranges': 'bytes', 'cache-control': CACHE_CONTROL }
-  const unreadable = Effect.orElseSucceed(() =>
-    HttpServerResponse.text('Could not read the file', { status: 500 }),
-  )
-  return Option.match(requestedBytes(range, size), {
-    onNone: () =>
-      HttpServerResponse.file(filePath, {
-        status: 200,
-        headers,
-        contentType,
-      }).pipe(unreadable),
-    onSome: Option.match({
-      onNone: () =>
-        Effect.succeed(
-          HttpServerResponse.empty({
-            status: 416,
-            headers: { 'content-range': `bytes */${size}` },
-          }),
-        ),
-      onSome: ({ start, end }) =>
-        HttpServerResponse.file(filePath, {
-          status: 206,
-          headers: {
-            ...headers,
-            'content-range': `bytes ${start}-${end}/${size}`,
-          },
-          contentType,
-          offset: start,
-          bytesToRead: end - start + 1,
-        }).pipe(unreadable),
-    }),
-  })
 }
 
 /** `GET /audio/:videoId`: the song's AAC audio from the disk cache, with byte ranges. */

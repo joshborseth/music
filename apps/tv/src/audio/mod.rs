@@ -5,12 +5,10 @@
 //! decoder opened ahead of time, so when the current one runs out the next
 //! one's samples follow in the same ring buffer with no gap. With Sound
 //! Check on, each song's samples are scaled by its gain from the server as
-//! they are decoded ([`gain`]). A song played as karaoke is its instrumental
-//! with the vocals mixed back in at the guide level ([`mix`]).
+//! they are decoded ([`gain`]).
 
 mod decode;
 pub mod gain;
-mod mix;
 mod output;
 pub mod scope;
 pub mod source;
@@ -22,8 +20,6 @@ use std::time::{Duration, Instant};
 
 use decode::{CHANNELS, TrackDecoder};
 use gain::{Leveller, SongGain};
-pub use mix::GuideLevel;
-use mix::{KaraokeDecoder, SongDecoder};
 use output::Output;
 use source::TrackData;
 
@@ -33,28 +29,16 @@ pub enum Command {
     Load {
         entry_id: String,
         video_id: String,
-        /// Play its karaoke track: the instrumental, with the guide vocal.
-        karaoke: bool,
         start_seconds: f64,
         playing: bool,
     },
     /// What to play when the current song ends, if anything.
-    SetNext(Option<Next>),
-    /// How loud the singer is in a karaoke track, 0 to 1.
-    SetGuide(f32),
+    SetNext(Option<(String, String)>),
     SetPlaying(bool),
     /// Level songs to the same loudness, or play them as they are.
     SetSoundCheck(bool),
     /// Stop and release the audio device.
     Stop,
-}
-
-/// The song to follow the current one without a gap.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Next {
-    pub entry_id: String,
-    pub video_id: String,
-    pub karaoke: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,9 +86,8 @@ impl Engine {
     }
 }
 
-/// Files kept in memory: the current song and the next (two files each as
-/// karaoke), and a couple of recent ones.
-const CACHE_SIZE: usize = 6;
+/// Songs kept in memory: the current one, the next one, and a couple of recent ones.
+const CACHE_SIZE: usize = 4;
 /// Room to leave in the ring before decoding another packet (one AAC frame is 1024).
 const DECODE_HEADROOM: usize = 4096 * CHANNELS;
 const IDLE_WAIT: Duration = Duration::from_millis(20);
@@ -121,7 +104,7 @@ struct Segment {
 
 struct Decoding {
     entry_id: String,
-    decoder: SongDecoder,
+    decoder: TrackDecoder,
     gain: Arc<SongGain>,
     /// Reached the end of the file and is waiting for the next song to open.
     awaiting_next: bool,
@@ -137,13 +120,11 @@ struct Opened {
     generation: u64,
     entry_id: String,
     gain: Arc<SongGain>,
-    result: Result<SongDecoder, String>,
+    result: Result<TrackDecoder, String>,
 }
 
-/// A song (or one part of its karaoke track) in memory, with the song's
-/// gain as the server knows it.
+/// A song in memory, with its gain as the server knows it.
 struct Cached {
-    url: String,
     video_id: String,
     data: Arc<TrackData>,
     gain: Arc<SongGain>,
@@ -166,14 +147,13 @@ struct EngineThread {
     segments: VecDeque<Segment>,
     /// The last segment ends at this frame and nothing follows it.
     end_frame: Option<u64>,
-    next: Option<Next>,
-    prepared_next: Option<(String, SongDecoder, Arc<SongGain>)>,
+    next: Option<(String, String)>,
+    prepared_next: Option<(String, TrackDecoder, Arc<SongGain>)>,
     playing: bool,
     last_position: Instant,
     sound_check: bool,
     /// The level samples are written at: the current song's gain.
     leveller: Leveller,
-    guide: GuideLevel,
 }
 
 impl EngineThread {
@@ -204,7 +184,6 @@ impl EngineThread {
             last_position: Instant::now(),
             sound_check: true,
             leveller: Leveller::default(),
-            guide: GuideLevel::default(),
         }
     }
 
@@ -244,11 +223,11 @@ impl EngineThread {
 
     // DOWNLOADS
 
-    /// The bytes at `url` (one of the song's files), downloading them unless
-    /// they are in memory, and the song's gain, shared by all its files.
-    fn fetch(&mut self, url: String, video_id: &str) -> (Arc<TrackData>, Arc<SongGain>) {
+    fn fetch(&mut self, video_id: &str) -> (Arc<TrackData>, Arc<SongGain>) {
         if let Some(index) = self.cache.iter().position(|cached| {
-            cached.url == url && cached.data.failed().is_none() && !cached.data.is_cancelled()
+            cached.video_id == video_id
+                && cached.data.failed().is_none()
+                && !cached.data.is_cancelled()
         }) {
             let entry = self.cache.remove(index);
             let found = (entry.data.clone(), entry.gain.clone());
@@ -256,25 +235,17 @@ impl EngineThread {
             return found;
         }
         let data = Arc::new(TrackData::default());
+        let url = format!("{}/audio/{}", self.server, video_id);
         self.runtime
-            .spawn(data.clone().download(self.client.clone(), url.clone()));
-        let known_gain = self
-            .cache
-            .iter()
-            .find(|cached| cached.video_id == video_id)
-            .map(|cached| cached.gain.clone());
-        let gain = known_gain.unwrap_or_else(|| {
-            let gain = Arc::new(SongGain::default());
-            self.runtime.spawn(gain::fetch(
-                self.client.clone(),
-                self.server.clone(),
-                video_id.to_owned(),
-                gain.clone(),
-            ));
-            gain
-        });
+            .spawn(data.clone().download(self.client.clone(), url));
+        let gain = Arc::new(SongGain::default());
+        self.runtime.spawn(gain::fetch(
+            self.client.clone(),
+            self.server.clone(),
+            video_id.to_owned(),
+            gain.clone(),
+        ));
         self.cache.push(Cached {
-            url,
             video_id: video_id.to_owned(),
             data: data.clone(),
             gain: gain.clone(),
@@ -289,47 +260,15 @@ impl EngineThread {
         (data, gain)
     }
 
-    fn open(
-        &mut self,
-        kind: OpenKind,
-        entry_id: String,
-        video_id: &str,
-        karaoke: bool,
-        start_seconds: f64,
-    ) {
-        let id = crate::view::percent_encode(video_id);
-        let parts = if karaoke {
-            let (instrumental, gain) = self.fetch(
-                format!("{}/tv/karaoke/instrumental.m4a?videoId={id}", self.server),
-                video_id,
-            );
-            let (vocals, _) = self.fetch(
-                format!("{}/tv/karaoke/vocals.m4a?videoId={id}", self.server),
-                video_id,
-            );
-            (instrumental, Some(vocals), gain)
-        } else {
-            let (data, gain) = self.fetch(format!("{}/audio/{id}", self.server), video_id);
-            (data, None, gain)
-        };
+    fn open(&mut self, kind: OpenKind, entry_id: String, video_id: &str, start_seconds: f64) {
+        let (data, gain) = self.fetch(video_id);
         let generation = self.generation;
         let sender = self.opened_sender.clone();
         let sound_check = self.sound_check;
-        let guide = self.guide.clone();
         std::thread::Builder::new()
             .name("audio-open".into())
             .spawn(move || {
-                let (data, vocals, gain) = parts;
-                let result =
-                    TrackDecoder::open(data, start_seconds).and_then(|decoder| match vocals {
-                        None => Ok(SongDecoder::Plain(decoder)),
-                        Some(vocals) => {
-                            let vocals = TrackDecoder::open(vocals, start_seconds)?;
-                            Ok(SongDecoder::Karaoke(Box::new(KaraokeDecoder::new(
-                                decoder, vocals, guide,
-                            ))))
-                        }
-                    });
+                let result = TrackDecoder::open(data, start_seconds);
                 // The server's first answer is quick: start the song at its
                 // own level rather than gliding there once it plays.
                 if sound_check {
@@ -353,7 +292,6 @@ impl EngineThread {
             Command::Load {
                 entry_id,
                 video_id,
-                karaoke,
                 start_seconds,
                 playing,
             } => {
@@ -365,18 +303,12 @@ impl EngineThread {
                     base_seconds: start_seconds,
                 });
                 self.set_playing(playing);
-                self.open(OpenKind::Load, entry_id, &video_id, karaoke, start_seconds);
+                self.open(OpenKind::Load, entry_id, &video_id, start_seconds);
                 // The next song's decoder is unaffected by the jump; reopen it
                 // only if the generation guard would drop it.
-                if let Some(next) = self.next.clone() {
+                if let Some((next_entry, next_video)) = self.next.clone() {
                     self.prepared_next = None;
-                    self.open(
-                        OpenKind::Next,
-                        next.entry_id,
-                        &next.video_id,
-                        next.karaoke,
-                        0.0,
-                    );
+                    self.open(OpenKind::Next, next_entry, &next_video, 0.0);
                 }
                 self.emit_position(true);
             }
@@ -387,13 +319,9 @@ impl EngineThread {
                 self.next = next.clone();
                 self.prepared_next = None;
                 match next {
-                    Some(next) => self.open(
-                        OpenKind::Next,
-                        next.entry_id,
-                        &next.video_id,
-                        next.karaoke,
-                        0.0,
-                    ),
+                    Some((entry_id, video_id)) => {
+                        self.open(OpenKind::Next, entry_id, &video_id, 0.0)
+                    }
                     None => {
                         if self
                             .current
@@ -406,7 +334,6 @@ impl EngineThread {
                 }
             }
             Command::SetPlaying(playing) => self.set_playing(playing),
-            Command::SetGuide(level) => self.guide.set(level),
             // The level glides there as the next samples are decoded.
             Command::SetSoundCheck(on) => self.sound_check = on,
             Command::Stop => {
@@ -467,7 +394,7 @@ impl EngineThread {
                 if self
                     .next
                     .as_ref()
-                    .is_some_and(|next| next.entry_id == opened.entry_id)
+                    .is_some_and(|(entry, _)| *entry == opened.entry_id)
                 {
                     self.prepared_next = Some((opened.entry_id, decoder, opened.gain));
                     if self
@@ -510,7 +437,7 @@ impl EngineThread {
         self.leveller.follow(
             gain::wanted_db(self.sound_check, &gain),
             gain::JOIN_RAMP,
-            decoder.rate(),
+            decoder.rate,
         );
         self.current = Some(Decoding {
             entry_id,
@@ -560,7 +487,7 @@ impl EngineThread {
             if current.awaiting_next {
                 return;
             }
-            let rate = current.decoder.rate();
+            let rate = current.decoder.rate;
             if !self.ensure_output(rate) {
                 return;
             }
@@ -575,7 +502,7 @@ impl EngineThread {
                         self.leveller.follow(
                             gain::wanted_db(self.sound_check, &current.gain),
                             gain::CHANGE_RAMP,
-                            current.decoder.rate(),
+                            current.decoder.rate,
                         );
                         self.leveller.apply(&mut self.pending, CHANNELS);
                     }
@@ -685,15 +612,10 @@ mod tests {
         let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let engine = Engine::spawn(server, runtime.handle().clone(), events);
         // "Never Gonna Give You Up" is 3:33 long.
-        engine.send(Command::SetNext(Some(Next {
-            entry_id: "b".into(),
-            video_id: "kJQP7kiw5Fk".into(),
-            karaoke: false,
-        })));
+        engine.send(Command::SetNext(Some(("b".into(), "kJQP7kiw5Fk".into()))));
         engine.send(Command::Load {
             entry_id: "a".into(),
             video_id: "dQw4w9WgXcQ".into(),
-            karaoke: false,
             start_seconds: 210.0,
             playing: true,
         });
@@ -729,48 +651,6 @@ mod tests {
             "audio from {seconds:.2}s after {at:?}; advanced after {:?}",
             started.elapsed()
         );
-        engine.send(Command::Stop);
-    }
-
-    /// Plays a song's karaoke track (made already) through a running
-    /// server, with the guide vocal changed while it plays.
-    /// `MUSIC_TEST_SERVER=http://127.0.0.1:4310 MUSIC_TEST_KARAOKE=<videoId> cargo test -p music-tv -- --ignored karaoke`
-    #[test]
-    #[ignore = "needs a running server with a karaoke track made"]
-    fn plays_a_karaoke_track() {
-        let server = std::env::var("MUSIC_TEST_SERVER").expect("MUSIC_TEST_SERVER");
-        let video_id = std::env::var("MUSIC_TEST_KARAOKE").expect("MUSIC_TEST_KARAOKE");
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let engine = Engine::spawn(server, runtime.handle().clone(), events);
-        engine.send(Command::SetGuide(0.25));
-        engine.send(Command::Load {
-            entry_id: "k".into(),
-            video_id,
-            karaoke: true,
-            start_seconds: 30.0,
-            playing: true,
-        });
-        let heard = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                let mut guide_changed = false;
-                while let Some(event) = receiver.recv().await {
-                    match event {
-                        Event::Position { seconds, .. } if seconds > 31.0 && !guide_changed => {
-                            engine.send(Command::SetGuide(0.0));
-                            guide_changed = true;
-                        }
-                        Event::Position { seconds, .. } if seconds > 33.0 => return seconds,
-                        Event::Failed { message, .. } => panic!("failed: {message}"),
-                        _ => {}
-                    }
-                }
-                panic!("engine stopped");
-            })
-            .await
-            .expect("played in time")
-        });
-        assert!(heard > 33.0);
         engine.send(Command::Stop);
     }
 }

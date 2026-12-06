@@ -12,14 +12,11 @@ mod controller;
 #[cfg(target_os = "android")]
 mod crash_report;
 mod images;
-pub mod karaoke;
 mod local_time;
 pub mod lyrics;
-mod mic;
 pub mod nav;
 pub mod protocol;
 mod qr;
-mod scoring;
 #[cfg(feature = "screenshots")]
 pub mod screenshots;
 mod server_log;
@@ -47,13 +44,6 @@ const DEVICE_NAME: &str = "TV";
 const SERVER_URL: &str = match option_env!("MUSIC_SERVER_URL") {
     Some(url) => url,
     None => "http://192.168.1.67:4310",
-};
-
-/// The Sing page (`apps/web/sing/`): the phone as the karaoke mic. The mic
-/// needs a secure page, so it is the home network's HTTPS address.
-const SING_URL: &str = match option_env!("MUSIC_SING_URL") {
-    Some(url) => url,
-    None => "https://192.168.1.67:4311/sing/",
 };
 
 /// Build the window, start the session and the engine, and run until closed.
@@ -161,17 +151,6 @@ fn dress(app: &App, server: &str) {
             slint::SharedPixelBuffer::clone_from_slice(&pixels, size, size),
         ));
     }
-    if let Some((size, pixels)) = qr::pixels(SING_URL) {
-        app.set_sing_qr(slint::Image::from_rgba8(
-            slint::SharedPixelBuffer::clone_from_slice(&pixels, size, size),
-        ));
-    }
-    app.set_sing_url(
-        SING_URL
-            .trim_start_matches("https://")
-            .trim_end_matches('/')
-            .into(),
-    );
     app.set_qr_url(
         join_url
             .trim_start_matches("http://")
