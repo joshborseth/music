@@ -23,10 +23,6 @@ import { AudioRoutes, AudioSourceLive } from './audio.ts'
 import { AudioStoreLive } from './audioStore.ts'
 import { DepthRoutes } from './depth/routes.ts'
 import { CoverDepthLive } from './depth/service.ts'
-import { MicRelayLive, MicRoutes } from './karaoke/mic.ts'
-import { KaraokeChartRoute, KaraokeRoutes } from './karaoke/routes.ts'
-import { KaraokeScoresLive, ScoreRoute } from './karaoke/scores.ts'
-import { KaraokeLive } from './karaoke/service.ts'
 import { CertificateRoute, LanTlsConfig, lanHttpsServer } from './lanHttps.ts'
 import { TimedLyricsLive } from './lyrics/service.ts'
 import { MontageRoutes } from './montage/routes.ts'
@@ -68,14 +64,12 @@ const LibrariesShared = LibrariesLive.pipe(
 /**
  * Songs on disk, downloaded through yt-dlp, the prefetcher that gets them
  * ready early, and each song's analysis, its cover's depth, and its montage
- * for the TV's visuals, and its karaoke track: shared by the RPCs and
- * playback.
+ * for the TV's visuals: shared by the RPCs and playback.
  */
 const AudioLive = PrefetcherLive.pipe(
   Layer.provideMerge(SongMontageLive.pipe(Layer.provide(YouTubeMusicLive))),
   Layer.provideMerge(SongAnalysisLive),
   Layer.provideMerge(CoverDepthLive),
-  Layer.provideMerge(KaraokeLive),
   Layer.provideMerge(AudioStoreLive),
   Layer.provideMerge(AudioSourceLive),
   Layer.provide(BunServices.layer),
@@ -108,7 +102,6 @@ const CatalogRoutes = Layer.mergeAll(
   RpcRoutes,
   TvCatalogRoutes,
   MontageRoutes,
-  KaraokeChartRoute,
 ).pipe(
   Layer.provide(YouTubeMusicLive),
   Layer.provide(ArtworkPaletteLive),
@@ -123,11 +116,6 @@ const PlaybackRoutes = Layer.mergeAll(
   SessionRoutes,
   TvUpdatingRoute,
   DepthRoutes,
-  KaraokeRoutes,
-  MicRoutes.pipe(Layer.provide(MicRelayLive)),
-  ScoreRoute.pipe(
-    Layer.provide(KaraokeScoresLive.pipe(Layer.provide(BunServices.layer))),
-  ),
 ).pipe(
   Layer.provide(HubLive),
   Layer.provide(TvWakerLive),

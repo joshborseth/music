@@ -91,9 +91,6 @@ export default defineConfig({
           /^\/sign-in/,
           /^\/join/,
           /^\/sign-out/,
-          // The Sing page and its mic socket are their own page (`sing/`).
-          /^\/sing/,
-          /^\/karaoke\//,
         ],
         runtimeCaching: [
           {
@@ -131,15 +128,6 @@ export default defineConfig({
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },
-  build: {
-    rollupOptions: {
-      // The app, and the Sing page: the phone as the TV's karaoke mic.
-      input: {
-        main: fileURLToPath(new URL('./index.html', import.meta.url)),
-        sing: fileURLToPath(new URL('./sing/index.html', import.meta.url)),
-      },
-    },
-  },
   optimizeDeps: {
     entries: ['src/entry.ts'],
   },
@@ -149,7 +137,6 @@ export default defineConfig({
       '/rpc': { target: SERVER_URL, changeOrigin: true },
       '/audio': { target: SERVER_URL, changeOrigin: true },
       '/session': { target: SERVER_URL, changeOrigin: true, ws: true },
-      '/karaoke': { target: SERVER_URL, changeOrigin: true, ws: true },
     },
   },
   preview: {
@@ -158,7 +145,6 @@ export default defineConfig({
       '/rpc': { target: SERVER_URL, changeOrigin: true },
       '/audio': { target: SERVER_URL, changeOrigin: true },
       '/session': { target: SERVER_URL, changeOrigin: true, ws: true },
-      '/karaoke': { target: SERVER_URL, changeOrigin: true, ws: true },
     },
   },
 })

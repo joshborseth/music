@@ -26,26 +26,23 @@ use crate::catalog::{
     self, AddToPlaylistRequest, Analysis, Card, CardKind, CollectionKind, LIKED_PLAYLIST_ID,
     LikeRequest, SaveKind, SaveRequest,
 };
-use crate::controller::{KaraokePlan, UiAction};
+use crate::controller::UiAction;
 use crate::images::Shape;
-use crate::karaoke::{self, Karaoke, Lanes, TrackState};
 use crate::local_time::LocalTime;
 use crate::lyrics::{self, RowKind};
-use crate::mic::{self, MicMessage};
 use crate::nav::{
     self, CONTROLS, CollectionButton, Control, Effect, Focus, IDLE_BUTTONS, IdleButton,
     KEY_COLUMNS, KEYBOARD, Key, Listening, Load, Nav, Panel, PlayMode, RowRef, ShelfTip, Tab,
     WIDE_KEYS,
 };
 use crate::protocol::{Placement, RepeatMode};
-use crate::scoring::{Scorer, Summary};
 use crate::update::{self, UpdateStatus};
 use crate::view::{PlayClock, View, clock, playing_from_line};
 use crate::visuals::{Cover, Depth, MontageAtlas, Screenshot, Stage, Visuals};
 use crate::voice::VoiceEvent;
 use crate::{
-    App, ButtonData, CardData, HintData, KaraokeNoteData, KaraokeWordData, KeyData, LyricRowData,
-    MenuItemData, RowData, ShelfData, UpNextData,
+    App, ButtonData, CardData, HintData, KeyData, LyricRowData, MenuItemData, RowData, ShelfData,
+    UpNextData,
 };
 
 /// Image sizes, in pixels, for each place artwork appears.
@@ -141,8 +138,6 @@ struct Models {
     hints: Rc<VecModel<HintData>>,
     lyric_rows: Rc<VecModel<LyricRowData>>,
     lyric_lines: Rc<VecModel<SharedString>>,
-    karaoke_notes: Rc<VecModel<KaraokeNoteData>>,
-    karaoke_words: Rc<VecModel<KaraokeWordData>>,
 }
 
 impl Models {
@@ -164,8 +159,6 @@ impl Models {
             hints: Rc::default(),
             lyric_rows: Rc::default(),
             lyric_lines: Rc::default(),
-            karaoke_notes: Rc::default(),
-            karaoke_words: Rc::default(),
         }
     }
 
@@ -184,8 +177,6 @@ impl Models {
         app.set_hints(ModelRc::from(self.hints.clone()));
         app.set_lyric_rows(ModelRc::from(self.lyric_rows.clone()));
         app.set_lyric_lines(ModelRc::from(self.lyric_lines.clone()));
-        app.set_karaoke_notes(ModelRc::from(self.karaoke_notes.clone()));
-        app.set_karaoke_words(ModelRc::from(self.karaoke_words.clone()));
     }
 
     /// Show these shelves, rebuilding only when the set of shelves changes.
@@ -333,36 +324,7 @@ pub struct Ui {
     /// Where playback is, to the millisecond, for timed lyrics.
     clock: PlayClock,
     shown_lyric_rows: Vec<lyrics::Row>,
-    /// Karaoke mode: the songs' tracks and the chart of the one playing.
-    karaoke: Karaoke,
-    /// The karaoke plan the controller was last given.
-    sent_plan: KaraokePlan,
-    /// The line the karaoke stage shows now.
-    shown_karaoke_line: Option<(String, usize)>,
-    /// The socket that hears the singer's mic, while Karaoke mode is on.
-    mic_task: Option<tokio::task::JoinHandle<()>>,
-    /// Who holds the mic.
-    singer: Option<String>,
-    /// How the singer is doing on the song playing now.
-    scorer: Option<Scorer>,
-    /// The song seconds the stage last showed, to see a jump back.
-    stage_seconds: f64,
-    /// The last song's results, while they show.
-    results: Option<Results>,
 }
-
-/// A song's results, shown for a while after it ends.
-struct Results {
-    singer: String,
-    title: String,
-    summary: Summary,
-    /// "New best!" or the best so far, once the server answers.
-    best: String,
-    until: Instant,
-}
-
-/// How long a song's results stay up.
-const RESULTS_FOR: Duration = Duration::from_secs(12);
 
 impl Ui {
     /// Create the UI state for `app` and start its timers.
@@ -428,14 +390,6 @@ impl Ui {
             shown_scan_code: false,
             clock,
             shown_lyric_rows: Vec::new(),
-            karaoke: Karaoke::default(),
-            sent_plan: KaraokePlan::default(),
-            shown_karaoke_line: None,
-            mic_task: None,
-            singer: None,
-            scorer: None,
-            stage_seconds: 0.0,
-            results: None,
         };
         ui.tick_timer.start(TimerMode::Repeated, TICK, || {
             with(Ui::tick);
@@ -530,63 +484,6 @@ impl Ui {
     pub fn on_voice(&mut self, event: VoiceEvent) {
         let effects = self.nav.on_voice(event, Instant::now());
         self.run(effects);
-        self.render();
-    }
-
-    /// Karaoke mode as if the server had answered this, for screenshots:
-    /// the mode on, these tracks, and this chart, and no asking the server.
-    #[cfg(feature = "screenshots")]
-    pub fn show_karaoke(
-        &mut self,
-        tracks: Vec<karaoke::KaraokeTrack>,
-        chart: Option<karaoke::Chart>,
-        guide: usize,
-    ) {
-        self.karaoke.enabled = true;
-        self.nav.karaoke = true;
-        self.karaoke.guide = guide;
-        self.nav.guide = guide;
-        self.karaoke.on_tracks(tracks);
-        self.karaoke.polling = true;
-        self.karaoke.chart = chart.map(|chart| (chart.video_id.clone(), Some(chart)));
-        self.render();
-    }
-
-    /// A singer who has sung the song so far, `off` semitones from every
-    /// note, for screenshots; with `finish`, the song's results too.
-    #[cfg(feature = "screenshots")]
-    pub fn show_singer(&mut self, name: &str, off: f64, finish: bool) {
-        self.singer = Some(name.to_owned());
-        self.draw_karaoke();
-        let Some((_, seconds)) = self.clock.seconds() else {
-            return;
-        };
-        let Some(entry) = self.nav.session.current_entry() else {
-            return;
-        };
-        let Some(chart) = self.karaoke.chart_for(&entry.track.video_id).cloned() else {
-            return;
-        };
-        let Some(scorer) = self.scorer.as_mut() else {
-            return;
-        };
-        let mut at = 0.0;
-        while at < seconds + 0.05 {
-            let midi = chart
-                .notes
-                .iter()
-                .find(|note| note.start_seconds <= at && at < note.end_seconds)
-                .map(|note| note.midi + off + 0.3 * (at * 7.0).sin());
-            scorer.hear(at + 0.2, &[(0.0, midi)]);
-            at += 0.03;
-        }
-        if finish {
-            let finished = scorer.clone();
-            self.show_results(&finished, false);
-            if let Some(results) = &mut self.results {
-                results.best = "New best!".to_owned();
-            }
-        }
         self.render();
     }
 
@@ -872,16 +769,6 @@ impl Ui {
                 Effect::StartVoice => (self.hooks.start_voice)(),
                 Effect::FinishVoice => (self.hooks.finish_voice)(),
                 Effect::CancelVoice => (self.hooks.cancel_voice)(),
-                Effect::SetKaraoke(enabled) => {
-                    self.karaoke.enabled = enabled;
-                    self.karaoke.poll_soon();
-                    self.send_karaoke_plan();
-                    self.listen_to_mic(enabled);
-                }
-                Effect::SetGuide(level) => {
-                    self.karaoke.guide = level;
-                    self.send_karaoke_plan();
-                }
             }
         }
     }
@@ -933,7 +820,6 @@ impl Ui {
             self.render();
         }
         self.draw_lyric_rows();
-        self.karaoke_tick(now);
         self.update_visuals();
     }
 
@@ -987,363 +873,6 @@ impl Ui {
                 .collect(),
         );
         self.shown_lyric_rows = rows;
-    }
-
-    // KARAOKE
-
-    /// Ask the server how the songs coming up stand, fetch the chart of the
-    /// one playing once its track is made, and keep the stage in step.
-    fn karaoke_tick(&mut self, now: Instant) {
-        if self.karaoke.due(now) && self.nav.session.connected {
-            let wanted = Karaoke::wanted(&self.nav.session);
-            if !wanted.is_empty() {
-                self.karaoke.polled(now);
-                let catalog = self.catalog.clone();
-                self.spawn(
-                    async move { catalog.karaoke_prepare(wanted).await },
-                    |ui, result| ui.on_karaoke_tracks(result),
-                );
-            }
-        }
-        if let Some(entry) = self.nav.session.current_entry()
-            && self.karaoke.enabled
-            && self.karaoke.needs_chart(&entry.track.video_id)
-        {
-            let video_id = entry.track.video_id.clone();
-            self.karaoke.chart = Some((video_id.clone(), None));
-            let catalog = self.catalog.clone();
-            let wanted = video_id.clone();
-            self.spawn(
-                async move { catalog.karaoke_chart(&wanted).await },
-                move |ui, result| match result {
-                    Ok(chart) => ui.karaoke.chart = Some((video_id, Some(chart))),
-                    Err(message) => {
-                        log::warn!("no karaoke chart for {video_id}: {message}");
-                        // Asked again on a later tick.
-                        ui.karaoke.chart = None;
-                    }
-                },
-            );
-        }
-        self.draw_karaoke();
-    }
-
-    fn on_karaoke_tracks(&mut self, result: Result<karaoke::KaraokeTracks, String>) {
-        match result {
-            Ok(answer) => {
-                if let Some(reason) = self.karaoke.on_tracks(answer.tracks) {
-                    log::warn!("no karaoke on this server: {reason}");
-                    self.karaoke.enabled = false;
-                    self.nav.karaoke = false;
-                    self.nav.say(
-                        "Karaoke isn't set up on the music server yet",
-                        Instant::now(),
-                    );
-                }
-            }
-            Err(message) => {
-                log::warn!("asking for karaoke tracks failed: {message}");
-                self.karaoke.on_tracks(Vec::new());
-            }
-        }
-        self.send_karaoke_plan();
-    }
-
-    /// Tell the controller what Karaoke mode plays, when that changed.
-    fn send_karaoke_plan(&mut self) {
-        let plan = self.karaoke.plan();
-        if plan != self.sent_plan {
-            let _ = self.actions.send(UiAction::Karaoke(plan.clone()));
-            self.sent_plan = plan;
-        }
-    }
-
-    /// Open or close the socket that hears the singer's mic.
-    fn listen_to_mic(&mut self, on: bool) {
-        if let Some(task) = self.mic_task.take() {
-            task.abort();
-        }
-        self.singer = None;
-        if !on {
-            return;
-        }
-        let url = format!(
-            "{}{}",
-            self.server.replacen("http://", "ws://", 1),
-            "/tv/karaoke/listen"
-        );
-        self.mic_task = Some(mic::listen(&self.runtime, url, |message| {
-            // Not through `deliver`: pitch comes ten times a second, and
-            // only the stage needs drawing again, which the tick does.
-            let _ = slint::invoke_from_event_loop(move || {
-                with(|ui| ui.on_mic(message));
-            });
-        }));
-    }
-
-    fn on_mic(&mut self, message: Option<(MicMessage, Instant)>) {
-        match message {
-            None => self.singer = None,
-            Some((MicMessage::Singer { name }, _)) => {
-                if let Some(name) = &name
-                    && self.singer.as_ref() != Some(name)
-                {
-                    self.nav.say(&format!("{name} has the mic"), Instant::now());
-                    self.render();
-                }
-                self.singer = name;
-            }
-            Some((MicMessage::Pitch { samples }, arrived)) => {
-                let Some(entry) = self.nav.session.current_entry() else {
-                    return;
-                };
-                let Some((entry_id, seconds)) = self.clock.seconds() else {
-                    return;
-                };
-                if entry_id != entry.entry_id || !self.nav.session.playing {
-                    return;
-                }
-                let Some(scorer) = self
-                    .scorer
-                    .as_mut()
-                    .filter(|scorer| scorer.entry_id == entry_id)
-                else {
-                    return;
-                };
-                let readings: Vec<(f64, Option<f64>)> =
-                    samples.iter().map(|sample| (sample.0, sample.1)).collect();
-                scorer.hear(seconds - arrived.elapsed().as_secs_f64(), &readings);
-            }
-        }
-    }
-
-    /// Keep the scorer on the song playing now; a song the singer sang
-    /// that just ended gets its results.
-    fn follow_scorer(&mut self, entry_id: &str, chart: Option<&karaoke::Chart>, seconds: f64) {
-        let jumped_back = seconds < self.stage_seconds - 3.0;
-        self.stage_seconds = seconds;
-        let same = self
-            .scorer
-            .as_ref()
-            .is_some_and(|scorer| scorer.entry_id == entry_id);
-        if same && !jumped_back {
-            return;
-        }
-        self.scorer = chart.map(|chart| Scorer::new(entry_id.to_owned(), chart));
-    }
-
-    fn show_results(&mut self, finished: &Scorer, keep_score: bool) {
-        let Some(entry) = self
-            .nav
-            .session
-            .queue
-            .iter()
-            .find(|entry| entry.entry_id == finished.entry_id)
-            .cloned()
-        else {
-            return;
-        };
-        let singer = self.singer.clone().unwrap_or_else(|| "Singer".to_owned());
-        let summary = finished.summary();
-        let score = summary.score;
-        // The stage shows the results; with the queue over, it is gone.
-        if self.nav.session.is_idle() {
-            self.nav.say(
-                &format!(
-                    "{singer} scored {} on {}: {}",
-                    thousands(score),
-                    entry.track.title,
-                    summary.word
-                ),
-                Instant::now(),
-            );
-        }
-        self.results = Some(Results {
-            singer: singer.clone(),
-            title: entry.track.title.clone(),
-            summary,
-            best: String::new(),
-            until: Instant::now() + RESULTS_FOR,
-        });
-        if !keep_score {
-            return;
-        }
-        let catalog = self.catalog.clone();
-        let video_id = entry.track.video_id.clone();
-        self.spawn(
-            async move { catalog.karaoke_score(&video_id, &singer, score).await },
-            move |ui, result| {
-                let Ok(best) = result else { return };
-                if let Some(results) = &mut ui.results {
-                    results.best = match best.previous_best {
-                        None => "First time singing it".to_owned(),
-                        Some(before) if f64::from(score) > before => "New best!".to_owned(),
-                        Some(_) => format!("Best: {}", thousands(best.best.round() as u32)),
-                    };
-                }
-            },
-        );
-    }
-
-    /// Draw the karaoke stage over the now-playing screen while the mode is on.
-    fn draw_karaoke(&mut self) {
-        let Some(app) = self.app.upgrade() else {
-            return;
-        };
-        let now = Instant::now();
-        if self
-            .results
-            .as_ref()
-            .is_some_and(|results| now >= results.until)
-        {
-            self.results = None;
-        }
-        let entry = self.nav.session.current_entry().cloned();
-        // A song the singer sang that is no longer playing gets its results.
-        if self.scorer.as_ref().is_some_and(|scorer| {
-            Some(&scorer.entry_id) != entry.as_ref().map(|entry| &entry.entry_id)
-        }) && let Some(finished) = self.scorer.take()
-            && finished.sang()
-        {
-            self.show_results(&finished, true);
-        }
-        let open = self.on_stage() && self.karaoke.enabled && entry.is_some();
-        app.set_karaoke_open(open);
-        self.draw_results(&app);
-        let Some(entry) = entry.filter(|_| open) else {
-            self.models.karaoke_notes.set_vec(Vec::new());
-            self.shown_karaoke_line = None;
-            return;
-        };
-        // The lyrics beside the song make way for the stage.
-        app.set_lyrics_mode(0);
-        let video_id = entry.track.video_id.clone();
-        app.set_karaoke_title(entry.track.title.as_str().into());
-        app.set_karaoke_artist(entry.track.artists.as_str().into());
-        let seconds = match self.clock.seconds() {
-            Some((entry_id, seconds)) if entry_id == entry.entry_id => seconds,
-            _ => self.nav.session.position_seconds,
-        };
-        app.set_karaoke_seconds(seconds as f32);
-        app.set_karaoke_playing(self.nav.session.playing);
-        let track = self.karaoke.track(&video_id);
-        let chart = self.karaoke.chart_for(&video_id).cloned();
-        let (state, status, progress) = match (track.map(|track| track.state), &chart) {
-            (Some(TrackState::Ready), Some(_)) => (0, String::new(), 1.0),
-            (Some(TrackState::Ready), None) => (1, "Getting the words ready…".to_owned(), 1.0),
-            (Some(TrackState::Separating), _) => (
-                1,
-                "Taking the vocals out of this song…".to_owned(),
-                track.map_or(0.0, |track| track.progress),
-            ),
-            (Some(TrackState::Failed), _) => (
-                2,
-                "This song's karaoke track couldn't be made, so it plays as it is".to_owned(),
-                0.0,
-            ),
-            (Some(TrackState::Unavailable), _) => (
-                2,
-                "Karaoke isn't set up on the music server".to_owned(),
-                0.0,
-            ),
-            (Some(TrackState::Queued) | None, _) => (
-                1,
-                "Waiting its turn to have its vocals taken out…".to_owned(),
-                0.0,
-            ),
-        };
-        app.set_karaoke_state(state);
-        app.set_karaoke_status(status.into());
-        app.set_karaoke_progress(progress as f32);
-        let singer = self.singer.clone().unwrap_or_default();
-        app.set_karaoke_singer(singer.as_str().into());
-        let chart = chart.filter(|_| state == 0);
-        self.follow_scorer(&entry.entry_id, chart.as_ref(), seconds);
-        let Some(chart) = chart else {
-            self.models.karaoke_notes.set_vec(Vec::new());
-            if self.shown_karaoke_line.take().is_some() {
-                self.models.karaoke_words.set_vec(Vec::new());
-            }
-            app.set_karaoke_sung_visible(false);
-            return;
-        };
-        let lanes = Lanes::of(&chart);
-        app.set_karaoke_lanes(lanes.count() as i32);
-        let scorer = self.scorer.as_mut();
-        let (score, sung, rating, hits) = match scorer {
-            Some(scorer) => {
-                let sung = scorer
-                    .sung_at(seconds)
-                    .map(|midi| lanes.place_sung(midi, scorer.note_near(seconds).unwrap_or(midi)));
-                let rating = scorer.rating(seconds).unwrap_or_default();
-                (scorer.score(), sung, rating, Some(&*scorer))
-            }
-            None => (0, None, "", None),
-        };
-        app.set_karaoke_score(thousands(score).into());
-        app.set_karaoke_sung_visible(sung.is_some() && !singer.is_empty());
-        app.set_karaoke_sung_lane(sung.unwrap_or(0.5));
-        app.set_karaoke_rating(rating.into());
-        let notes = karaoke::notes_in_view(&chart, &lanes, seconds);
-        sync(
-            &self.models.karaoke_notes,
-            notes
-                .iter()
-                .map(|note| KaraokeNoteData {
-                    start: note.start as f32,
-                    end: note.end as f32,
-                    lane: note.lane,
-                    golden: note.golden,
-                    hit: hits.map_or(0.0, |scorer| scorer.note_hit(note.index)),
-                })
-                .collect(),
-        );
-        let lines = karaoke::lines_at(&chart, seconds);
-        let line_key = lines.current.map(|index| (video_id.clone(), index));
-        if line_key != self.shown_karaoke_line {
-            let words: Vec<KaraokeWordData> = lines
-                .current
-                .and_then(|index| chart.lines.get(index))
-                .map(|line| {
-                    line.words
-                        .iter()
-                        .map(|word| KaraokeWordData {
-                            text: word.text.as_str().into(),
-                            start: word.start_seconds as f32,
-                            end: word.end_seconds as f32,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            self.models.karaoke_words.set_vec(words);
-            self.shown_karaoke_line = line_key;
-        }
-        app.set_karaoke_next(lines.next_text.as_str().into());
-        app.set_karaoke_count_in(lines.count_in_to.map_or(-1.0, |to| to as f32));
-        app.set_karaoke_scale(lines.scale);
-    }
-
-    fn draw_results(&self, app: &App) {
-        app.set_karaoke_results_open(self.results.is_some() && self.on_stage());
-        let Some(results) = &self.results else { return };
-        app.set_karaoke_results_singer(results.singer.as_str().into());
-        app.set_karaoke_results_title(results.title.as_str().into());
-        app.set_karaoke_results_score(thousands(results.summary.score).into());
-        app.set_karaoke_results_word(results.summary.word.into());
-        let lines = if results.summary.lines > 0 {
-            format!(
-                "{} of {} lines perfect",
-                results.summary.perfect_lines, results.summary.lines
-            )
-        } else {
-            String::new()
-        };
-        let detail = [lines, results.best.clone()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        app.set_karaoke_results_detail(detail.into());
     }
 
     /// The visuals run while the now-playing screen shows.
@@ -1787,7 +1316,6 @@ impl Ui {
             4 => self.draw_collection(&app),
             _ => {}
         }
-        self.draw_karaoke();
         self.draw_menu(&app);
         app.set_scan_card_open(nav_scan_card(&self.nav));
         self.draw_hints(page);
@@ -2771,17 +2299,4 @@ mod tests {
             "11 songs, 50 min · 10 after this one, all from autoplay"
         );
     }
-}
-
-/// A whole number with thousands apart: 10,000.
-fn thousands(value: u32) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }

@@ -596,46 +596,6 @@ impl Client {
         })
     }
 
-    /// Ask the server to get these songs' karaoke tracks ready, the one
-    /// playing first, and hear how far each is.
-    pub async fn karaoke_prepare(
-        &self,
-        video_ids: Vec<String>,
-    ) -> Result<crate::karaoke::KaraokeTracks, String> {
-        self.post(
-            "/tv/karaoke/prepare",
-            &crate::karaoke::KaraokePrepare { video_ids },
-        )
-        .await
-    }
-
-    /// Keep a singer's score for a song; answers their best.
-    pub async fn karaoke_score(
-        &self,
-        video_id: &str,
-        singer: &str,
-        score: u32,
-    ) -> Result<crate::karaoke::KaraokeBest, String> {
-        self.post(
-            "/tv/karaoke/score",
-            &crate::karaoke::KaraokeScore {
-                video_id: video_id.to_owned(),
-                singer: singer.to_owned(),
-                score,
-            },
-        )
-        .await
-    }
-
-    /// A made karaoke track's chart: its notes and its words.
-    pub async fn karaoke_chart(&self, video_id: &str) -> Result<crate::karaoke::Chart, String> {
-        let path = format!(
-            "/tv/karaoke/chart?videoId={}",
-            crate::view::percent_encode(video_id)
-        );
-        self.get(&path).await
-    }
-
     pub async fn analysis(&self, video_id: &str) -> Result<Analysis, String> {
         let path = format!(
             "/tv/analysis?videoId={}",

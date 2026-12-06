@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::audio::{Command, Engine, Event, Next};
+use crate::audio::{Command, Engine, Event};
 use crate::protocol::{
     ClientMessage, Placement, PlayingFrom, QueueTrack, ServerMessage, SessionState,
 };
@@ -58,36 +58,7 @@ pub enum UiAction {
     /// Play the song's radio, as the phone does: the song alone, in order,
     /// from its radio, with autoplay on to bring in more like it.
     StartRadio(QueueTrack),
-    /// What Karaoke mode plays: see [`KaraokePlan`].
-    Karaoke(KaraokePlan),
 }
-
-/// Karaoke mode as the screen knows it, for playback: whether it is on,
-/// which songs' karaoke tracks are made (`ready`) and which are being made
-/// (`waiting`), and the guide vocal's level. With it on, a song whose track
-/// is made plays as karaoke; one whose track is being made is held paused
-/// at its start until it is ready; any other plays as itself.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct KaraokePlan {
-    pub enabled: bool,
-    pub ready: Vec<String>,
-    pub waiting: Vec<String>,
-    pub guide: f32,
-}
-
-impl KaraokePlan {
-    pub fn plays(&self, video_id: &str) -> bool {
-        self.enabled && self.ready.iter().any(|ready| ready == video_id)
-    }
-
-    fn holds(&self, video_id: &str) -> bool {
-        self.enabled && self.waiting.iter().any(|waiting| waiting == video_id)
-    }
-}
-
-/// A song is held for its karaoke track only this near its start: one
-/// already well under way plays on, and switches once its track is ready.
-const HOLD_BEFORE_SECONDS: f64 = 3.0;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -112,12 +83,8 @@ pub struct Controller {
     clock_offset: f64,
     /// The house's UTC offset, as the server last said.
     utc_offset_minutes: Option<i32>,
-    /// The entry and seek generation the engine was last told to load, and
-    /// whether as karaoke.
-    loaded: Option<(String, u64, bool)>,
-    karaoke: KaraokePlan,
-    /// The entry this TV paused to wait for its karaoke track, if any.
-    held: Option<String>,
+    /// The entry and seek generation the engine was last told to load.
+    loaded: Option<(String, u64)>,
     /// Last position the engine reported, and when.
     engine_position: Option<(String, f64, Instant)>,
     last_progress: Instant,
@@ -146,8 +113,6 @@ impl Controller {
             clock_offset: 0.0,
             utc_offset_minutes: None,
             loaded: None,
-            karaoke: KaraokePlan::default(),
-            held: None,
             engine_position: None,
             last_progress: Instant::now(),
             notice: None,
@@ -236,76 +201,23 @@ impl Controller {
             }
             return;
         };
-        let karaoke = self.karaoke.plays(&current.track.video_id);
-        let key = (current.entry_id.clone(), state.seek_seq, karaoke);
-        let same_song = self.loaded.as_ref().is_some_and(|(entry_id, seek_seq, _)| {
-            *entry_id == current.entry_id && *seek_seq == state.seek_seq
-        });
+        let key = (current.entry_id.clone(), state.seek_seq);
         if self.loaded.as_ref() == Some(&key) {
             self.engine.send(Command::SetPlaying(state.playing));
         } else {
-            // The same song switching to or from its karaoke track goes on
-            // from where it is heard, not from the session's last report.
-            let start_seconds = if same_song {
-                self.position()
-            } else {
-                state.position_at(self.server_now())
-            };
             self.engine.send(Command::Load {
                 entry_id: current.entry_id.clone(),
                 video_id: current.track.video_id.clone(),
-                karaoke,
-                start_seconds,
+                start_seconds: state.position_at(self.server_now()),
                 playing: state.playing,
             });
             self.loaded = Some(key);
             self.load_started = Some(Instant::now());
         }
-        let next = state.next_after_current().map(|entry| Next {
-            entry_id: entry.entry_id.clone(),
-            video_id: entry.track.video_id.clone(),
-            karaoke: self.karaoke.plays(&entry.track.video_id),
-        });
+        let next = state
+            .next_after_current()
+            .map(|entry| (entry.entry_id.clone(), entry.track.video_id.clone()));
         self.engine.send(Command::SetNext(next));
-        self.hold_for_karaoke();
-    }
-
-    /// Pause a song that just started while its karaoke track is being
-    /// made, back at its start, and play it once the track is ready.
-    fn hold_for_karaoke(&mut self) {
-        let Some(state) = &self.state else { return };
-        let Some(current) = state.current().filter(|_| self.is_active()) else {
-            self.held = None;
-            return;
-        };
-        let entry_id = current.entry_id.clone();
-        let video_id = current.track.video_id.clone();
-        let playing = state.playing;
-        if self.held.as_ref().is_some_and(|held| *held != entry_id) {
-            self.held = None;
-        }
-        if self.held.as_deref() == Some(entry_id.as_str()) {
-            if self.karaoke.plays(&video_id) {
-                if !playing {
-                    self.send(ClientMessage::Resume {});
-                }
-                self.held = None;
-            } else if !self.karaoke.holds(&video_id) {
-                // Karaoke went off, or the track failed: play the song as it is.
-                if !playing {
-                    self.send(ClientMessage::Resume {});
-                }
-                self.held = None;
-            }
-            return;
-        }
-        if playing && self.karaoke.holds(&video_id) && self.position() < HOLD_BEFORE_SECONDS {
-            self.held = Some(entry_id);
-            self.send(ClientMessage::Pause { at: None });
-            self.send(ClientMessage::Seek {
-                position_seconds: 0.0,
-            });
-        }
     }
 
     // ENGINE
@@ -346,12 +258,7 @@ impl Controller {
                         state.position_seconds = 0.0;
                         state.position_at = local_now_ms() + self.clock_offset;
                     }
-                    let karaoke = state
-                        .queue
-                        .iter()
-                        .find(|entry| entry.entry_id == to_entry_id)
-                        .is_some_and(|entry| self.karaoke.plays(&entry.track.video_id));
-                    self.loaded = Some((to_entry_id, state.seek_seq, karaoke));
+                    self.loaded = Some((to_entry_id, state.seek_seq));
                 }
             }
             Event::Ended { entry_id } => self.send(ClientMessage::TrackEnded { entry_id }),
@@ -448,14 +355,6 @@ impl Controller {
             }
             UiAction::SetSoundCheck(enabled) => {
                 self.send(ClientMessage::SetSoundCheck { enabled });
-                return;
-            }
-            UiAction::Karaoke(plan) => {
-                if plan != self.karaoke {
-                    self.engine.send(Command::SetGuide(plan.guide));
-                    self.karaoke = plan;
-                    self.reconcile();
-                }
                 return;
             }
             _ => {}
