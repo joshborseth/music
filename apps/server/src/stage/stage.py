@@ -273,9 +273,13 @@ ATLAS = job.get('atlas')            # {path, columns, rows, count}
 atlas_img = bpy.data.images.load(ATLAS['path']) if ATLAS else None
 
 
+MOVIES = []
+
+
 def movie():
     im = bpy.data.images.load(VIDEO['path'], check_existing=False)
     im.source = 'MOVIE'
+    MOVIES.append(im)
     return im
 
 
@@ -928,6 +932,21 @@ if stills:
         bpy.ops.render.render(write_still=True)
     sys.exit(0)
 
+# Blender keeps every movie frame it decodes, about 1.4 MB a frame drawn:
+# a whole song took 8.5 GB and was killed for it. Each frame frees them.
+# Something else still grows about 2.8 MB a frame from a song's first
+# landing on (not the lasers' visibility; not found yet), so past the
+# limit this run stops with RESTART_CODE and the server starts another,
+# which resumes: a restart about every ten minutes, at about 3 GB.
+RESTART_CODE = 75
+MAX_RSS = job.get('maxRssMegabytes', 3000) * 1024 * 1024
+
+
+def rss():
+    with open('/proc/self/statm') as f:
+        return int(f.read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+
+
 total = int(math.floor(DURATION * FPS))
 start = 0
 while start < total and os.path.exists(frame_path(start)):
@@ -938,7 +957,12 @@ for n in range(start, total):
     frame(n / FPS)
     sc.render.filepath = frame_path(n)
     bpy.ops.render.render(write_still=True)
+    for im in MOVIES:
+        im.buffers_free()
     if n % 30 == 0 or n == total - 1:
         done = n - start + 1
-        print(f'FRAME {n + 1}/{total} {(time.time() - began) / done:.3f}', flush=True)
+        print(f'FRAME {n + 1}/{total} {(time.time() - began) / done:.3f} {rss() >> 20}MB', flush=True)
+    if n < total - 1 and rss() > MAX_RSS:
+        print(f'RESTART at frame {n + 1}: {rss() >> 20} MB', flush=True)
+        sys.exit(RESTART_CODE)
 print('DONE', flush=True)

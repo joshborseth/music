@@ -59,6 +59,11 @@ export interface Rendered {
   readonly offsets: ReadonlyArray<number>
 }
 
+/** `stage.py` exits with this to be started again, resuming (its memory grew). */
+export const BLENDER_RESTART = 75
+/** Runs of Blender a render may take, restarts included. */
+const MAX_BLENDER_RUNS = 20
+
 /** Frames in a song of `seconds`: as many as `stage.py` draws. */
 export const frameCount = (seconds: number): number =>
   Math.floor(seconds * STAGE_FPS)
@@ -317,7 +322,7 @@ export const renderStage = (
     const script = fileURLToPath(new URL('./stage.py', import.meta.url))
     let logged = 0
     const started = Date.now()
-    const drawn = yield* run(
+    const draw = run(
       tools.blender,
       ['-b', '--factory-startup', '--python', script, '--', at('job.json')],
       line =>
@@ -334,6 +339,20 @@ export const renderStage = (
           },
         }),
     )
+    // Blender stops itself when its memory grows too far (`stage.py`,
+    // RESTART_CODE); another run resumes from the last frame drawn.
+    let drawn = yield* draw
+    for (
+      let runs = 1;
+      drawn.exitCode === BLENDER_RESTART && runs < MAX_BLENDER_RUNS;
+      runs++
+    ) {
+      yield* Effect.logInfo(
+        `Stage: ${videoId} restarting Blender`,
+        drawn.log.split('\n').at(-1),
+      )
+      drawn = yield* draw
+    }
     if (drawn.exitCode !== 0) {
       return yield* fail(`Blender exited ${drawn.exitCode}: ${drawn.log}`)
     }
