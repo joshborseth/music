@@ -97,6 +97,9 @@ const KNOWN_DEVICES_CAPACITY = 200
 /** Music videos saved before #73 looked up at once at start. */
 const OLD_VIDEO_LOOKUPS = 4
 
+/** The one-time repair of songs saved as an album page's music videos. */
+const ALBUM_VIDEOS_REPAIR = 'album-videos'
+
 /** A volume from a client, kept between 0 and 1. */
 const clampVolume = (level: number): number =>
   Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0
@@ -722,6 +725,47 @@ const makeRoom = (settings: RoomSettings) =>
       ),
     )
     yield* Effect.forkIn(replaceOldVideos, hubScope)
+
+    /**
+     * Songs saved from an album page that listed music videos in their
+     * place (Geese's "Getting Killed"), before `getAlbum` swapped them for
+     * their songs: each album's videos become its songs in the playlists,
+     * Liked songs, and the play history. Once per library, in the
+     * background; a failed album leaves it to run again at the next start.
+     */
+    const replaceAlbumVideos = Effect.gen(function* () {
+      if (yield* playlistStore.hasRepaired(ALBUM_VIDEOS_REPAIR)) return
+      const albumIds = yield* playlistStore.keptAlbumIds()
+      const results = yield* Effect.forEach(
+        albumIds,
+        albumId =>
+          youTubeMusic.getAlbumSongsForVideos(albumId).pipe(
+            Effect.flatMap(songs => playlistStore.replaceVideos(songs)),
+            Effect.map(Option.some),
+            Effect.catchTag('MusicNotFoundError', () =>
+              Effect.succeed(Option.some(0)),
+            ),
+            Effect.catchTag('YouTubeMusicError', () =>
+              Effect.succeed(Option.none<number>()),
+            ),
+          ),
+        { concurrency: OLD_VIDEO_LOOKUPS },
+      )
+      const counts = results.flatMap(Option.toArray)
+      const replaced = counts.reduce((sum, count) => sum + count, 0)
+      const failed = results.length - counts.length
+      if (failed === 0) {
+        yield* playlistStore.markRepaired(ALBUM_VIDEOS_REPAIR)
+      }
+      yield* Effect.logInfo(
+        `Replaced album music videos with their songs: ${replaced} saved songs from ${albumIds.length} albums${failed > 0 ? `, ${failed} albums failed and wait for the next start` : ''}`,
+      )
+    }).pipe(
+      Effect.catch(error =>
+        Effect.logWarning('Could not replace album music videos', error),
+      ),
+    )
+    yield* Effect.forkIn(replaceAlbumVideos, hubScope)
 
     const contextFor = (senderId: string) => ({
       now: Date.now(),

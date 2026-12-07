@@ -95,6 +95,7 @@ const youTubeMusic = YouTubeMusic.of({
     }),
   getPlaylist: () => down,
   getSongForVideo: () => Effect.succeed(Option.none()),
+  getAlbumSongsForVideos: () => Effect.succeed(new Map()),
   getRadio: () => down,
   getLoudnessLufs: videoId =>
     Effect.succeed(

@@ -55,6 +55,11 @@ const run = <A, E>(effect: Effect.Effect<A, E>) =>
 const edit = (store: ReturnType<typeof makeStore>, change: PlaylistEdit) =>
   Result.getOrThrow(run(store.edit(change)))
 
+const plays = (store: ReturnType<typeof makeStore>) =>
+  Result.getOrThrow(run(store.mostPlayed(10))).map(
+    ({ song: played, playCount }) => [played.videoId, playCount],
+  )
+
 const songIds = (result: ReturnType<typeof edit>): ReadonlyArray<string> =>
   Option.getOrThrow(result.maybePlaylist).songs.map(({ videoId }) => videoId)
 
@@ -495,6 +500,7 @@ const artist = (id: string): ArtistSummary => ({
 
 /** Takes a file back to before playlists had descriptions and covers. */
 const dropDescriptionsAndCovers = (db: Database): void => {
+  db.run('DROP TABLE repairs')
   db.run('ALTER TABLE playlists DROP COLUMN description')
   db.run('ALTER TABLE playlists DROP COLUMN cover_video_id')
 }
@@ -714,11 +720,6 @@ describe('music videos in the play history', () => {
       },
     ],
   })
-  const plays = (store: ReturnType<typeof makeStore>) =>
-    Result.getOrThrow(run(store.mostPlayed(10))).map(
-      ({ song: played, playCount }) => [played.videoId, playCount],
-    )
-
   test('are the plays with a video frame for a cover, newest first', () => {
     const store = makeStore()
     run(store.recordPlay(video('v1')))
@@ -789,6 +790,68 @@ describe('songs saved with a music video’s title', () => {
     const liked = Result.getOrThrow(run(store.playlist(LIKED_PLAYLIST_ID)))
     expect(mix.songs.map(({ title }) => title)).toEqual(['Taxes'])
     expect(liked.songs.map(({ title }) => title)).toEqual(['Taxes'])
+  })
+})
+
+describe('songs saved as an album page’s music videos', () => {
+  const playlistSongs = (store: ReturnType<typeof makeStore>, id: string) =>
+    Result.getOrThrow(run(store.playlist(id))).songs.map(
+      ({ videoId }) => videoId,
+    )
+
+  test('list the albums of every kept song once', () => {
+    const store = makeStore()
+    edit(store, {
+      _tag: 'Create',
+      title: 'Mix',
+      songs: [song('v1', { albumId: 'one' }), song('a', { albumId: 'two' })],
+    })
+    run(store.recordPlay(song('b', { albumId: 'one' })))
+    run(store.recordPlay(song('c')))
+
+    expect([...Result.getOrThrow(run(store.keptAlbumIds()))].sort()).toEqual([
+      'one',
+      'two',
+    ])
+  })
+
+  test('give way to their songs in playlists, Liked songs, and plays', () => {
+    const store = makeStore()
+    const mix = edit(store, {
+      _tag: 'Create',
+      title: 'Mix',
+      songs: [song('v1'), song('a'), song('v2'), song('s2')],
+    })
+    const mixId = Option.getOrThrow(mix.maybePlaylist).playlist.id
+    edit(store, { _tag: 'SetLiked', song: song('v1'), isLiked: true })
+    run(store.recordPlay(song('v1')))
+    run(store.recordPlay(song('s1')))
+
+    const changed = Result.getOrThrow(
+      run(
+        store.replaceVideos(
+          new Map([
+            ['v1', song('s1', { seconds: 200 })],
+            ['v2', song('s2')],
+          ]),
+        ),
+      ),
+    )
+
+    // v2's song is in the mix already, so the video only goes.
+    expect(playlistSongs(store, mixId)).toEqual(['s1', 'a', 's2'])
+    expect(playlistSongs(store, LIKED_PLAYLIST_ID)).toEqual(['s1'])
+    expect(plays(store)).toEqual([['s1', 2]])
+    expect(changed).toBe(4)
+  })
+
+  test('run once', () => {
+    const store = makeStore()
+    expect(Result.getOrThrow(run(store.hasRepaired('album-videos')))).toBe(
+      false,
+    )
+    run(store.markRepaired('album-videos'))
+    expect(Result.getOrThrow(run(store.hasRepaired('album-videos')))).toBe(true)
   })
 })
 

@@ -13,7 +13,9 @@ import {
 
 import {
   NO_FOCUS,
+  albumAudioPlaylistId,
   albumRadio,
+  albumSongsForVideos,
   artistFromTwoRowItem,
   audioTrackFor,
   audioTrackQuery,
@@ -347,12 +349,102 @@ describe('audioTrackFor', () => {
     expect(audioTrackFor(video, [song])).toEqual(Option.some(song))
   })
 
+  test('reads past the artist in front of a video that credits no one', () => {
+    const geese = { maybeId: Option.some('UCgeese'), name: 'Geese' }
+    const taxes = searchedSong('dUvvddSQQQE', 'Taxes', [geese])
+    const video = searchedSong(
+      'Phh3oVCtzBg',
+      'Geese - Taxes (Official Music Video)',
+      [],
+    )
+
+    expect(audioTrackFor(video, [taxes])).toEqual(Option.some(taxes))
+  })
+
   test('matches a video with no artist page on its title alone', () => {
     const video = searchedSong('v1d30', 'Anti-Hero (Lyrics)', [
       { maybeId: Option.none(), name: 'Lyric Vibes' },
     ])
 
     expect(audioTrackFor(video, [song])).toEqual(Option.some(song))
+  })
+})
+
+describe('an album page that lists music videos', () => {
+  const geese = { maybeId: Option.some('UCgeese'), name: 'Geese' }
+  const albumTrack = (videoId: string, title: string): Song => ({
+    videoId,
+    title,
+    artists: [geese],
+    maybeAlbum: Option.some({ id: 'MPREb_gk', name: 'Getting Killed' }),
+    maybeDurationSeconds: Option.some(198),
+    artwork: [thumbnail('https://lh3.googleusercontent.com/cover', 544)],
+  })
+  const audioSong = (videoId: string, title: string): Song => ({
+    videoId,
+    title,
+    artists: [geese],
+    maybeAlbum: Option.none(),
+    maybeDurationSeconds: Option.some(199),
+    artwork: [thumbnail('https://lh3.googleusercontent.com/small', 60)],
+  })
+
+  test('finds its audio playlist in its link', () => {
+    expect(
+      albumAudioPlaylistId(
+        'https://music.youtube.com/playlist?list=OLAK5uy_lCzm1oczo1DbLpGyh8HpuFXz0dnjqqx5E',
+      ),
+    ).toEqual(Option.some('OLAK5uy_lCzm1oczo1DbLpGyh8HpuFXz0dnjqqx5E'))
+    expect(
+      albumAudioPlaylistId('https://music.youtube.com/playlist?list=PLx'),
+    ).toEqual(Option.none())
+    expect(albumAudioPlaylistId(undefined)).toEqual(Option.none())
+    expect(albumAudioPlaylistId('not a link')).toEqual(Option.none())
+  })
+
+  test('swaps each video for the song in its place in the audio playlist', () => {
+    const tracks = [
+      albumTrack('nT43dsYhw0k', 'Trinidad'),
+      albumTrack('s0ng', 'Cobra'),
+      albumTrack('Phh3oVCtzBg', 'Taxes'),
+      albumTrack('v1d30', 'Bow Down'),
+    ]
+    const audio = [
+      audioSong('Zbrc5kysbKE', 'Trinidad'),
+      audioSong('s0ng', 'Cobra'),
+      // Out of place: found by its title.
+      audioSong('_ZZEz--NLto', 'Bow Down'),
+      audioSong('dUvvddSQQQE', 'Taxes'),
+    ]
+    const swaps = albumSongsForVideos(
+      tracks,
+      new Set(['nT43dsYhw0k', 'Phh3oVCtzBg', 'v1d30']),
+      audio,
+    )
+
+    expect(
+      [...swaps].map(([videoId, song]) => [videoId, song.videoId]),
+    ).toEqual([
+      ['nT43dsYhw0k', 'Zbrc5kysbKE'],
+      ['Phh3oVCtzBg', 'dUvvddSQQQE'],
+      ['v1d30', '_ZZEz--NLto'],
+    ])
+    // The song keeps the album and cover the page gave the track.
+    expect(swaps.get('Phh3oVCtzBg')).toEqual({
+      ...audioSong('dUvvddSQQQE', 'Taxes'),
+      maybeAlbum: Option.some({ id: 'MPREb_gk', name: 'Getting Killed' }),
+      artwork: tracks[2]?.artwork ?? [],
+    })
+  })
+
+  test('leaves a video whose song the playlist lacks', () => {
+    const swaps = albumSongsForVideos(
+      [albumTrack('v1d30', 'Taxes')],
+      new Set(['v1d30']),
+      [audioSong('0th3r', 'Cobra')],
+    )
+
+    expect(swaps.size).toBe(0)
   })
 })
 
