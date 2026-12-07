@@ -1437,29 +1437,101 @@ export const audioTrackQuery = (video: MusicVideo): string => {
  * by the same artist. The video plays with its intro and skits and shows a
  * cropped frame for its cover, where Apple Music and Spotify would play the
  * song. A video that credits no artist page matches on its title alone, so
- * the song it becomes brings its artists along.
+ * the song it becomes brings its artists along. Its title may still name
+ * the artist in front ("Geese - Taxes (Official Music Video)", crediting
+ * no one), which is read past when it names the song's artist.
  */
 export const audioTrackFor = (
   video: MusicVideo,
   songs: ReadonlyArray<Song>,
 ): Option.Option<Song> => {
-  const title = comparableTitle(video.title, video.artists)
   const hasLinkedArtist = Array.some(video.artists, ({ maybeId }) =>
     Option.isSome(maybeId),
   )
   return pipe(
     Array.findFirst(songs, song => song.videoId === video.videoId),
     Option.orElse(() =>
-      Array.findFirst(
-        songs,
-        song =>
+      Array.findFirst(songs, song => {
+        const title = comparableTitle(video.title, [
+          ...video.artists,
+          ...song.artists,
+        ])
+        return (
           String.isNonEmpty(title) &&
           comparableTitle(song.title, song.artists) === title &&
           (!hasLinkedArtist ||
             Array.some(song.artists, artist =>
               Array.some(video.artists, other => isSameArtist(artist, other)),
-            )),
-      ),
+            ))
+        )
+      }),
+    ),
+  )
+}
+
+/**
+ * The album's own playlist of its songs ("OLAK5uy_…"), which the album page
+ * links to. It lists each song as a song even when the page lists the
+ * album's music videos in their place.
+ */
+export const albumAudioPlaylistId = (
+  url: string | undefined,
+): Option.Option<string> =>
+  pipe(
+    Option.fromNullishOr(url),
+    Option.flatMap(text =>
+      Option.liftThrowable(() => new URL(text).searchParams.get('list'))(),
+    ),
+    Option.flatMap(Option.fromNullishOr),
+    Option.filter(id => id.startsWith('OLAK')),
+  )
+
+/**
+ * The songs of an album whose page lists music videos in their place
+ * (Geese's "Getting Killed" lists every track by its music video), from the
+ * album's audio playlist (`albumAudioPlaylistId`): by each video's id, the
+ * song in the same place with the same title, or else the one with the same
+ * title. The song keeps the album and cover the page gave the track.
+ */
+export const albumSongsForVideos = (
+  tracks: ReadonlyArray<Song>,
+  videoIds: ReadonlySet<string>,
+  audioSongs: ReadonlyArray<Song>,
+): ReadonlyMap<string, Song> => {
+  const isSameTitle = (track: Song) => (song: Song) =>
+    comparableTitle(song.title, song.artists) ===
+    comparableTitle(track.title, track.artists)
+  return new Map(
+    filterSome(
+      Array.map(tracks, (track, index) => [track, index] as const),
+      ([track, index]) =>
+        videoIds.has(track.videoId)
+          ? pipe(
+              Array.get(audioSongs, index),
+              Option.filter(isSameTitle(track)),
+              Option.orElse(() =>
+                Array.findFirst(audioSongs, isSameTitle(track)),
+              ),
+              Option.filter(song => !videoIds.has(song.videoId)),
+              Option.map((song): [string, Song] => [
+                track.videoId,
+                {
+                  ...song,
+                  maybeAlbum: Option.orElse(
+                    track.maybeAlbum,
+                    () => song.maybeAlbum,
+                  ),
+                  maybeDurationSeconds: Option.orElse(
+                    song.maybeDurationSeconds,
+                    () => track.maybeDurationSeconds,
+                  ),
+                  artwork: Array.isReadonlyArrayNonEmpty(track.artwork)
+                    ? track.artwork
+                    : song.artwork,
+                },
+              ]),
+            )
+          : Option.none(),
     ),
   )
 }

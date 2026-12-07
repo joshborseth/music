@@ -97,6 +97,12 @@ const MIGRATIONS: ReadonlyArray<string> = [
   ALTER TABLE playlists ADD COLUMN description TEXT;
   ALTER TABLE playlists ADD COLUMN cover_video_id TEXT;
   `,
+  `
+  CREATE TABLE repairs (
+    name TEXT PRIMARY KEY,
+    done_at INTEGER NOT NULL
+  ) STRICT;
+  `,
 ]
 
 /** Songs the play history keeps; older plays drop off. */
@@ -160,6 +166,7 @@ const PlayedAtRow = Schema.Struct({
 const AlbumRow = Schema.Struct({ album: Schema.String })
 const ArtistRow = Schema.Struct({ artist: Schema.String })
 const VideoIdRow = Schema.Struct({ video_id: Schema.String })
+const IdRow = Schema.Struct({ id: Schema.String })
 const HistoryRow = Schema.Struct({
   video_id: Schema.String,
   song: Schema.String,
@@ -264,6 +271,31 @@ export interface PlaylistStoreShape {
   readonly replaceInHistory: (
     videoId: string,
     song: Song,
+  ) => Effect.Effect<void, PlaylistStoreError>
+  /**
+   * The albums of the songs kept in playlists, Liked songs, and the play
+   * history, each once.
+   */
+  readonly keptAlbumIds: () => Effect.Effect<
+    ReadonlyArray<string>,
+    PlaylistStoreError
+  >
+  /**
+   * Puts each song in `songs` in place of the music video whose id it is
+   * kept by, in every playlist, Liked songs, and the play history. A
+   * playlist that has the song already keeps that one alone. Returns how
+   * many places changed.
+   */
+  readonly replaceVideos: (
+    songs: ReadonlyMap<string, Song>,
+  ) => Effect.Effect<number, PlaylistStoreError>
+  /** Whether the one-time repair `name` has run on this library. */
+  readonly hasRepaired: (
+    name: string,
+  ) => Effect.Effect<boolean, PlaylistStoreError>
+  /** Notes that the one-time repair `name` has run on this library. */
+  readonly markRepaired: (
+    name: string,
   ) => Effect.Effect<void, PlaylistStoreError>
 }
 
@@ -893,6 +925,80 @@ export const makePlaylistStore = (
     })()
   }
 
+  const readKeptAlbumIds = (): ReadonlyArray<string> =>
+    pipe(
+      db
+        .query(
+          'SELECT song FROM playlist_songs UNION ALL SELECT song FROM play_history',
+        )
+        .all(),
+      decodeRows(SongRow),
+      Array.flatMap(row =>
+        Option.toArray(
+          Option.flatMap(decodeStoredSong(row.song), song =>
+            Option.map(song.maybeAlbum, ({ id }) => id),
+          ),
+        ),
+      ),
+      Array.dedupe,
+    )
+
+  const writeVideoReplacements = (songs: ReadonlyMap<string, Song>): number =>
+    db.transaction(() => {
+      const placesOf = db.query(
+        'SELECT playlist_id AS id FROM playlist_songs WHERE video_id = ?',
+      )
+      const hasSong = db.query(
+        'SELECT 1 FROM playlist_songs WHERE playlist_id = ? AND video_id = ?',
+      )
+      const remove = db.query(
+        'DELETE FROM playlist_songs WHERE playlist_id = ? AND video_id = ?',
+      )
+      const replace = db.query(
+        `UPDATE playlist_songs SET video_id = ?, song = ?,
+           duration_seconds = COALESCE(?, duration_seconds)
+         WHERE playlist_id = ? AND video_id = ?`,
+      )
+      const replaceCover = db.query(
+        'UPDATE playlists SET cover_video_id = ? WHERE cover_video_id = ?',
+      )
+      const isPlayed = db.query('SELECT 1 FROM play_history WHERE video_id = ?')
+      let changed = 0
+      for (const [videoId, song] of songs) {
+        if (song.videoId === videoId) continue
+        const playlistIds = decodeRows(IdRow)(placesOf.all(videoId))
+        for (const { id } of playlistIds) {
+          if (hasSong.get(id, song.videoId) === null) {
+            replace.run(
+              song.videoId,
+              encodeSong(song),
+              Option.getOrNull(song.maybeDurationSeconds),
+              id,
+              videoId,
+            )
+          } else {
+            remove.run(id, videoId)
+          }
+          changed += 1
+        }
+        replaceCover.run(song.videoId, videoId)
+        if (isPlayed.get(videoId) !== null) {
+          writeInHistory(videoId, song)
+          changed += 1
+        }
+      }
+      return changed
+    })()
+
+  const readHasRepaired = (name: string): boolean =>
+    db.query('SELECT 1 FROM repairs WHERE name = ?').get(name) !== null
+
+  const writeRepaired = (name: string): void => {
+    db.query(
+      'INSERT OR REPLACE INTO repairs (name, done_at) VALUES (?, ?)',
+    ).run(name, options.now())
+  }
+
   const attempt = <A>(run: () => A) =>
     Effect.try({
       try: run,
@@ -940,6 +1046,24 @@ export const makePlaylistStore = (
       song: Song,
     ) {
       yield* attempt(() => writeInHistory(videoId, song))
+    }),
+    keptAlbumIds: Effect.fn('PlaylistStore.keptAlbumIds')(function* () {
+      return yield* attempt(readKeptAlbumIds)
+    }),
+    replaceVideos: Effect.fn('PlaylistStore.replaceVideos')(function* (
+      songs: ReadonlyMap<string, Song>,
+    ) {
+      return yield* attempt(() => writeVideoReplacements(songs))
+    }),
+    hasRepaired: Effect.fn('PlaylistStore.hasRepaired')(function* (
+      name: string,
+    ) {
+      return yield* attempt(() => readHasRepaired(name))
+    }),
+    markRepaired: Effect.fn('PlaylistStore.markRepaired')(function* (
+      name: string,
+    ) {
+      yield* attempt(() => writeRepaired(name))
     }),
   }
 }

@@ -43,7 +43,9 @@ import {
   type TopCard,
   type TopSong,
   type VideoSearchResult,
+  albumAudioPlaylistId,
   albumFromListItem,
+  albumSongsForVideos,
   artistFromListItem,
   audioTrackFor,
   audioTrackQuery,
@@ -287,6 +289,17 @@ export interface YouTubeMusicShape {
   readonly getSongForVideo: (
     video: MusicVideo,
   ) => Effect.Effect<Option.Option<Song>>
+  /**
+   * By each music video an album page lists in a song's place, the song it
+   * is: what `getAlbum` swaps in. For mending songs saved from such a page
+   * before it did.
+   */
+  readonly getAlbumSongsForVideos: (
+    albumId: string,
+  ) => Effect.Effect<
+    ReadonlyMap<string, Song>,
+    MusicNotFoundError | YouTubeMusicError
+  >
   /** The songs an artist's or album's radio plays, in its order. */
   readonly getRadio: (
     station: RadioStation,
@@ -1048,11 +1061,83 @@ const make = Effect.gen(function* () {
     return { ...details, albums, singles }
   })
 
+  /**
+   * The songs of an album's audio playlist (`albumAudioPlaylistId`), none
+   * when the page links none or it fails.
+   */
+  const albumAudioSongs = (url: string | undefined) =>
+    Option.match(albumAudioPlaylistId(url), {
+      onNone: () => Effect.succeed<ReadonlyArray<Song>>([]),
+      onSome: playlistId =>
+        callYouTube(() => music.getPlaylist(playlistId)).pipe(
+          Effect.map(playlist => {
+            const items = Array.fromIterable(playlist.items)
+            const videoIds = musicVideoIds(items)
+            return filterSome(items, item =>
+              item.is(YTNodes.MusicResponsiveListItem)
+                ? Option.filter(
+                    songFromListItem(item.as(YTNodes.MusicResponsiveListItem)),
+                    song => !videoIds.has(song.videoId),
+                  )
+                : Option.none(),
+            )
+          }),
+          Effect.orElseSucceed((): ReadonlyArray<Song> => []),
+        ),
+    })
+
+  /**
+   * An album, its songs as songs, and by each music video its page listed
+   * in a song's place, the song put there. Signed out, some albums list
+   * every track by its music video (Geese's "Getting Killed"); the album's
+   * audio playlist lists the songs (`albumSongsForVideos`), and a song
+   * search finds any it missed, as `songsNotVideos` does.
+   */
+  const albumWithSongs = (albumId: string) =>
+    Effect.gen(function* () {
+      const page = yield* lookUp(albumId, () => music.getAlbum(albumId))
+      const details = yield* orNotFound(albumId)(toAlbumDetails(albumId, page))
+      const videoIds = musicVideoIds(page.contents)
+      if (videoIds.size === 0) {
+        return { details, songsForVideos: new Map<string, Song>() }
+      }
+      const fromPlaylist = albumSongsForVideos(
+        details.tracks,
+        videoIds,
+        yield* albumAudioSongs(page.url),
+      )
+      const searched = yield* withAudioTracks(
+        details.tracks,
+        new Set(Array.filter([...videoIds], id => !fromPlaylist.has(id))),
+      )
+      const songsForVideos: ReadonlyMap<string, Song> = new Map([
+        ...fromPlaylist,
+        ...filterSome(searched, ({ song, maybeTrack }) =>
+          Option.map(maybeTrack, (track): [string, Song] => [
+            song.videoId,
+            track,
+          ]),
+        ),
+      ])
+      const songIdOf = (videoId: string) =>
+        songsForVideos.get(videoId)?.videoId ?? videoId
+      return {
+        details: {
+          ...details,
+          tracks: Array.map(
+            details.tracks,
+            track => songsForVideos.get(track.videoId) ?? track,
+          ),
+          explicitVideoIds: Array.map(details.explicitVideoIds, songIdOf),
+        },
+        songsForVideos,
+      }
+    })
+
   const getAlbum = Effect.fn('YouTubeMusic.getAlbum')(function* (
     albumId: string,
   ) {
-    const page = yield* lookUp(albumId, () => music.getAlbum(albumId))
-    return yield* orNotFound(albumId)(toAlbumDetails(albumId, page))
+    return (yield* albumWithSongs(albumId)).details
   })
 
   /** Reads on until the playlist ends; a page that fails ends it early. */
@@ -1202,6 +1287,11 @@ const make = Effect.gen(function* () {
     getAlbum,
     getPlaylist,
     getSongForVideo: audioTrackOf,
+    getAlbumSongsForVideos: albumId =>
+      Effect.map(
+        albumWithSongs(albumId),
+        ({ songsForVideos }) => songsForVideos,
+      ),
     getRadio,
     getLoudnessLufs: videoId => Cache.get(loudnesses, videoId),
     searchVideos: query => Cache.get(videoSearches, query),
