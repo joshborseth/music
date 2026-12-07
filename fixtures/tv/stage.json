@@ -1,0 +1,10 @@
+{
+  "videoId": "iGafqQemNUw",
+  "version": 1,
+  "fps": 30,
+  "width": 1280,
+  "height": 720,
+  "keyframeEvery": 30,
+  "offsets": [0, 24067, 28402, 32708, 37166],
+  "streamPath": "/tv/stage.h264?videoId=iGafqQemNUw&v=1"
+}
