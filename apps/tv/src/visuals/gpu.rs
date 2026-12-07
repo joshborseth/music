@@ -45,6 +45,7 @@ use glow::HasContext;
 
 use super::diorama::{self, Camera, Depth, Shatter};
 use super::director::{MONTAGE, SCENES, Shot, Showing, scene_index};
+use super::film::Player;
 use super::look::{COVER_SIDE, Cover, DEFAULT_COLORS, turned};
 use super::montage::{Cutter, MontageAtlas, MontageShot};
 use super::motion::{Motion, Screen, hash, hit, unit};
@@ -76,6 +77,13 @@ const SCENE_SHADERS: [(&str, &str); SCENES.len()] = [
 ];
 /// The montage's atlas (`montage.rs`).
 const MONTAGE_UNIT: u32 = 9;
+/// The unit the stage film's external texture binds to (`film.glsl`).
+const FILM_UNIT: u32 = 10;
+/// `GL_TEXTURE_EXTERNAL_OES` and its binding, for the stage film.
+const TEXTURE_EXTERNAL: u32 = 0x8D65;
+const TEXTURE_BINDING_EXTERNAL: u32 = 0x8D67;
+/// The extension the film's shader needs.
+const EXTERNAL_EXTENSION: &str = "GL_OES_EGL_image_external_essl3";
 /// Rows of the montage's atlas uploaded a frame: a 1080-row atlas goes up
 /// over eight frames, about 1.4 MB each.
 const MONTAGE_STRIP_ROWS: u32 = 136;
@@ -175,6 +183,9 @@ pub struct Renderer {
     /// Which buffers it draws is its own state, not Skia's.
     mosh: glow::Framebuffer,
     present: Program,
+    /// The stage film's pass (`film.glsl`), when the GPU can sample the
+    /// video decoder's pictures.
+    film: Option<Program>,
     slots: [Slot; 2],
     /// The finished picture, the scenes' size, before `present` stretches it.
     picture: Target,
@@ -321,6 +332,25 @@ impl Renderer {
                 &vertex,
                 &fragment(include_str!("shaders/present.glsl")),
             );
+            // The stage film samples the video decoder's pictures as an
+            // external texture, which needs an extension in the shader.
+            let film = gl
+                .supported_extensions()
+                .contains(EXTERNAL_EXTENSION)
+                .then(|| {
+                    compile(
+                        "film.glsl",
+                        &vertex,
+                        &format!(
+                            "#version 300 es\n#extension {EXTERNAL_EXTENSION} : require\n\
+                             precision mediump samplerExternalOES;\n\
+                             #define FILM_SAMPLER samplerExternalOES\n\
+                             {COMMON}\n{FRAGMENT}\n{HELPERS}\n#line 1\n{}",
+                            include_str!("shaders/film.glsl")
+                        ),
+                    )
+                })
+                .flatten();
             // The shatter reads its shards from a texture this works out;
             // without it, a shatter cuts.
             let shards = compile(
@@ -383,6 +413,7 @@ impl Renderer {
                 bright,
                 blur,
                 present,
+                film,
                 slots,
                 final_pass,
                 changes,
@@ -773,10 +804,23 @@ impl Renderer {
                 );
             }
 
-            // The screen. Skia cleared it and has moved on to our passes,
-            // so a tiled GPU would load it back from memory before this
-            // draw: clearing it again says the picture covers it all.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, saved.framebuffer);
+            self.present(gl, saved.framebuffer, (width, height));
+        }
+        saved.restore(gl);
+    }
+
+    /// The screen: the picture stretched to it, with a fine grain.
+    unsafe fn present(
+        &self,
+        gl: &Gl,
+        screen: Option<glow::Framebuffer>,
+        (width, height): (u32, u32),
+    ) {
+        unsafe {
+            // Skia cleared the screen and has moved on to our passes, so a
+            // tiled GPU would load it back from memory before this draw:
+            // clearing it again says the picture covers it all.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
             gl.viewport(0, 0, width as i32, height as i32);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
@@ -784,7 +828,84 @@ impl Renderer {
             bind_texture(gl, &self.present, "uPicture", 0, self.picture.texture);
             fullscreen(gl);
         }
+    }
+
+    /// Whether this GPU can show the stage film.
+    pub fn can_draw_film(&self) -> bool {
+        self.film.is_some()
+    }
+
+    /// Draw the stage film in place of the scenes: its newest frame, with
+    /// the shade the app's words need, into the picture at the film's size
+    /// (or the screen's, if smaller), then the screen. False, drawing
+    /// nothing, until the film has a frame to show.
+    pub fn draw_film(
+        &mut self,
+        gl: &Gl,
+        player: &mut Player,
+        fade: f32,
+        shade: Shade,
+        (width, height): (u32, u32),
+    ) -> bool {
+        let Some(film) = &self.film else {
+            return false;
+        };
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let saved = Saved::save(gl);
+        let drawn = unsafe {
+            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
+            let bound = gl.get_parameter_texture(TEXTURE_BINDING_EXTERNAL);
+            // Taking the newest frame binds the film's texture to this
+            // unit's external target.
+            let drawn = match player.latch() {
+                Some(transform) => {
+                    gl.bind_vertex_array(Some(self.vao));
+                    gl.disable(glow::BLEND);
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.disable(glow::DEPTH_TEST);
+                    gl.disable(glow::STENCIL_TEST);
+                    gl.disable(glow::CULL_FACE);
+                    gl.disable(glow::DITHER);
+                    gl.color_mask(true, true, true, true);
+                    for unit in 0..UNITS as u32 {
+                        gl.bind_sampler(unit, None);
+                    }
+                    let tall = player.height().min(height) as i32;
+                    let wide = (tall as f32 * width as f32 / height as f32).round() as i32;
+                    if (self.picture.width, self.picture.height) != (wide, tall) {
+                        resize(gl, &mut self.picture, wide, tall);
+                        self.picture_drawn = false;
+                    }
+                    begin_pass(gl, &self.picture);
+                    gl.use_program(Some(film.program));
+                    gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
+                    gl.bind_texture(TEXTURE_EXTERNAL, Some(player.texture()));
+                    if let Some(at) = film.uniforms.get("uFilm") {
+                        gl.uniform_1_i32(Some(at), FILM_UNIT as i32);
+                    }
+                    if let Some(at) = film.uniforms.get("uFilmTransform") {
+                        gl.uniform_matrix_4_f32_slice(Some(at), false, &transform);
+                    }
+                    set_vec2(gl, film, "uRes", wide as f32, tall as f32);
+                    set_f32(gl, film, "uKeep", fade * (1.0 - 0.227));
+                    set_f32(gl, film, "uSide", shade.side);
+                    set_f32(gl, film, "uCentre", shade.centre);
+                    let reach = 0.3 * (wide as f32).hypot(tall as f32);
+                    set_vec2(gl, film, "uPool", wide as f32 / reach, tall as f32 / reach);
+                    fullscreen(gl);
+                    self.present(gl, saved.framebuffer, (width, height));
+                    true
+                }
+                None => false,
+            };
+            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
+            gl.bind_texture(TEXTURE_EXTERNAL, bound);
+            drawn
+        };
         saved.restore(gl);
+        drawn
     }
 
     /// The glow, then the picture: the scenes in slots `a` and `b` (if
@@ -1407,7 +1528,8 @@ impl Renderer {
                 .flatten()
                 .chain(self.land)
                 .chain(self.relief)
-                .chain([self.bright, self.blur, self.final_pass, self.present]);
+                .chain([self.bright, self.blur, self.final_pass, self.present])
+                .chain(self.film);
             let programs = programs
                 .chain(self.changes.into_iter().flatten())
                 .chain(self.shards);

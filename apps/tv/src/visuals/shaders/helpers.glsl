@@ -174,3 +174,24 @@ ivec2 shardShift(float seed) {
 vec4 shard(highp vec2 n, ivec2 shift) {
   return texelFetch(uNoise, (ivec2(n) + shift) & 255, 0);
 }
+
+// THE WORDS' SHADE, which final.glsl and film.glsl put over the picture.
+// The lyrics band's opacity across the screen, left to right.
+float sideShade(float x) {
+  if (x < 0.30) return mix(0.40, 0.078, x / 0.30);
+  if (x < 0.46) return mix(0.078, 0.50, (x - 0.30) / 0.16);
+  return mix(0.50, 0.60, (x - 0.46) / 0.54);
+}
+
+// Where the lyrics run, 1 to 0: the column `lyrics-box` holds in
+// `ui/app.slint` (from 37 of its 54ths of the height across to 5 short of
+// the right edge, from 4 down to 14 above the bottom), where the lines
+// gather around the one being sung, two fifths of the way down. Its edge
+// fades over a tenth of the screen's width, round at the corners, so the
+// calm has no edge to see.
+float wordsZone(vec2 uv) {
+  vec2 d = max(abs(uv - vec2(0.68, 0.57)) - vec2(0.25, 0.25), 0.0);
+  // In widths of the screen, so the fade is as wide up as across.
+  d.y *= uRes.y / uRes.x;
+  return 1.0 - smoothstep(0.0, 0.1, length(d));
+}

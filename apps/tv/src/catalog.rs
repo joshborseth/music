@@ -166,6 +166,31 @@ pub struct Montage {
     pub atlas_path: String,
 }
 
+/// A song's concert stage (`GET /tv/stage`), a film the server rendered
+/// in Blender ahead of time: raw H.264 at `stream_path`, `fps` frames a
+/// second from the song's start, a keyframe every `keyframe_every` frames.
+/// `offsets` gives where each frame's bytes start in the stream, then its
+/// length. Mirrors `TvStage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageFilm {
+    pub video_id: String,
+    pub version: u32,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub keyframe_every: u32,
+    pub offsets: Vec<u64>,
+    pub stream_path: String,
+}
+
+impl StageFilm {
+    /// How many frames the film has.
+    pub fn frames(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+}
+
 /// What a stretch of a song is, as the server's analysis heard it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SectionKind {
@@ -641,6 +666,46 @@ impl Client {
             .ok_or(DepthMissing::Never)
     }
 
+    /// The song's concert stage, `None` while the server has none (it
+    /// renders them in the background, most played first).
+    pub async fn stage(&self, video_id: &str) -> Result<Option<StageFilm>, String> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/tv/stage?videoId={}",
+                self.server,
+                crate::view::percent_encode(video_id)
+            ))
+            .send()
+            .await
+            .map_err(|_| "Can't reach the music server".to_owned())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        decode(response).await.map(Some)
+    }
+
+    /// Bytes `start` up to (not including) `end` of a stage's stream.
+    pub async fn stage_bytes(&self, path: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        let response = self
+            .http
+            .get(format!("{}{path}", self.server))
+            .header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| error.to_string())?;
+        let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+        if bytes.len() as u64 != end - start {
+            return Err(format!(
+                "asked for {} bytes of the stage, got {}",
+                end - start,
+                bytes.len()
+            ));
+        }
+        Ok(bytes.to_vec())
+    }
+
     /// The song's montage and its atlas, the JPEG's bytes, still encoded.
     pub async fn montage(&self, video_id: &str) -> Result<(Montage, Vec<u8>), String> {
         let path = format!(
@@ -868,6 +933,16 @@ mod tests {
         // A transition this app doesn't know yet wipes.
         let newer: TransitionKind = serde_json::from_str("\"Swirl\"").unwrap();
         assert_eq!(newer, TransitionKind::Wipe);
+    }
+
+    #[test]
+    fn decodes_a_stage() {
+        let stage: StageFilm = fixture("stage.json");
+        assert_eq!(stage.fps, 30);
+        assert_eq!(stage.keyframe_every, 30);
+        assert_eq!(stage.frames(), 4);
+        assert_eq!(stage.offsets[1], 24067);
+        assert!(stage.stream_path.starts_with("/tv/stage.h264?videoId="));
     }
 
     #[test]
