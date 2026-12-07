@@ -381,10 +381,36 @@ elif atlas_img:
     w_atlas = tex_node(wns, atlas_img)
     wls.new(w_cell.outputs[0], w_atlas.inputs['Vector'])
     wls.new(w_atlas.outputs['Color'], w_mix.inputs[6])
+# The picture's tone: full color in the big parts, a duotone in the song's
+# palette in the rest (dark, the first color, a pale tint of it), so the
+# video plays all through and the parts still look apart.
+w_tone = None
+pic_links = [l for l in wm.node_tree.links if l.to_socket == w_mix.inputs[6]]
+if pic_links:
+    picture = pic_links[0].from_socket
+    wls.remove(pic_links[0])
+    w_bw = wns.new('ShaderNodeRGBToBW')
+    wls.new(picture, w_bw.inputs[0])
+    w_ramp = wns.new('ShaderNodeValToRGB')
+    stops = w_ramp.color_ramp.elements
+    stops[0].position, stops[0].color = 0.04, (0.0, 0.0, 0.0, 1.0)
+    stops[1].position, stops[1].color = 0.95, (*[float(0.55 * c + 0.45) for c in COL_A], 1.0)
+    middle = stops.new(0.45)
+    middle.color = (*[float(c) * 0.8 for c in COL_A], 1.0)
+    wls.new(w_bw.outputs[0], w_ramp.inputs['Fac'])
+    w_tone = wns.new('ShaderNodeMix')
+    w_tone.data_type = 'RGBA'
+    wls.new(picture, w_tone.inputs[6])
+    wls.new(w_ramp.outputs['Color'], w_tone.inputs[7])
+    wls.new(w_tone.outputs[2], w_mix.inputs[6])
+# Contrast, so a pale cover or a bright sky doesn't wash the wall out.
+w_gamma = wns.new('ShaderNodeGamma')
+w_gamma.inputs['Gamma'].default_value = 1.35
+wls.new(w_mix.outputs[2], w_gamma.inputs['Color'])
 w_grid = led_mask(wns, wls, w_uv.outputs['UV'], 320, 180, 0.88, 0.45)
 w_led = wns.new('ShaderNodeVectorMath')
 w_led.operation = 'SCALE'
-wls.new(w_mix.outputs[2], w_led.inputs[0])
+wls.new(w_gamma.outputs[0], w_led.inputs[0])
 wls.new(w_grid, w_led.inputs['Scale'])
 w_emit = wns.new('ShaderNodeEmission')
 wls.new(w_led.outputs[0], w_emit.inputs['Color'])
@@ -648,13 +674,25 @@ LOOKS = {
     'Bridge': (['still', 'sweep', 'cross'], ['close_up', 'orbit']),
     'Outro': (['still', 'sweep'], ['wide_pull', 'crane']),
 }
+# Shots each part may also cut to, beyond its own.
+EXTRA_SHOTS = {
+    'Intro': ['crane'],
+    'Verse': ['wide_dolly', 'orbit'],
+    'PreChorus': ['blade_track', 'low_glide'],
+    'Chorus': ['low_glide', 'blade_track'],
+    'Bridge': ['wide_pull', 'low_glide'],
+    'Outro': ['orbit'],
+}
 plan = []
 for s in sections:
     r = np.random.default_rng(seed * 7 + s['group'] * 131)
     patterns, shots = LOOKS.get(s['kind'], LOOKS['Verse'])
     if s['energy'] > 0.72 and s['kind'] != 'Chorus':
         patterns = patterns + ['fan', 'ballyhoo']
-    plan.append(dict(pattern=str(r.choice(patterns)), shot=str(r.choice(shots)),
+    # A shot every few bars, in an order of its own each time the part
+    # comes back the same way.
+    order = [str(x) for x in r.permutation(shots + EXTRA_SHOTS.get(s['kind'], []))]
+    plan.append(dict(pattern=str(r.choice(patterns)), shot=order[0], shots=order,
                      flip=bool(r.random() < 0.5), side=float(r.choice([-1, 1]))))
 print('plan', [(round(s['startSeconds'], 1), s['kind'], p['pattern'], p['shot']) for s, p in zip(sections, plan)], flush=True)
 
@@ -770,9 +808,13 @@ def frame(t):
         L['lens']['beam'] = tuple(float(c) * min(40.0, 30 * level) for c in col)
         L['lens'].update_tag()
 
-    # the wall: a still drifts in the quiet parts; the big parts show the video
+    # the wall: the cover opens the song, as a title; then the pictures play
+    # all through, in full color in the big parts and toned in the rest
     u = (t - sec['startSeconds']) / max(1.0, sec['endSeconds'] - sec['startSeconds'])
-    show_picture = big and (VIDEO or ATLAS)
+    title = t < min(bar * 4, sections[0]['endSeconds'])
+    show_picture = bool(VIDEO or ATLAS) and not title
+    if w_tone is not None:
+        w_tone.inputs[0].default_value = 0.0 if big else 0.85
     w_mix.inputs[0].default_value = 0.0 if show_picture else 1.0   # 0: the picture, 1: the cover
     if show_picture and VIDEO:
         w_pan.inputs['Scale'].default_value = (1, 1, 1)
@@ -784,12 +826,16 @@ def frame(t):
     if w_video:
         if VIDEO['synced'] or not picks:
             set_video(w_video, F, t + VIDEO['offset'])
+        elif not big:
+            # a picked moment drifting for two bars at a time
+            r = np.random.default_rng(seed + 19 + math.floor((t - anchor) / (bar * 2)))
+            set_video(w_video, F, picks[int(r.integers(len(picks)))] + ((t - anchor) % (bar * 2)) * 0.5)
         else:
             r = np.random.default_rng(seed + 17 + ci)
             set_video(w_video, F, picks[int(r.integers(len(picks)))] - 0.2 + (t - cut_start))
     if w_cell is not None and cells:
         show_cell(w_cell, int(np.random.default_rng(seed + 17 + ci).integers(cells)))
-    gain = (1.1 + 0.5 * ke * e) * (0.35 if blackout else 1.0) + 1.2 * hit
+    gain = (0.95 + 0.5 * ke * e) * (0.35 if blackout else 1.0) + 1.2 * hit
     if strobe:
         gain *= 1.3 if strobe_on else 0.3
     w_emit.inputs['Strength'].default_value = gain
@@ -845,7 +891,16 @@ def frame(t):
         ob.update_tag()
 
     # the camera
-    loc, look, lens_mm = shot(p['shot'], smooth(u), p['side'])
+    if build > 0:
+        # one shot through a build, pushing in to the landing
+        loc, look, lens_mm = shot('wide_push', smooth(bp), p['side'])
+    else:
+        span = bar * (2 if e > 0.72 else 4)
+        k = max(0, math.floor((t - sec['startSeconds']) / span))
+        name = p['shots'][k % len(p['shots'])]
+        su = (t - sec['startSeconds'] - k * span) / span
+        side = p['side'] if k % 2 == 0 else -p['side']
+        loc, look, lens_mm = shot(name, smooth(min(1.0, max(0.0, su))), side)
     loc = loc + Vector((wob(t, 0.7) * 0.12, wob(t, 0.5, 2) * 0.1, wob(t, 0.9, 4) * 0.08)) * (0.5 + e)
     if hit > 0:
         loc += Vector((math.sin(t * 61) * 0.06, 0, math.sin(t * 47) * 0.05)) * hit

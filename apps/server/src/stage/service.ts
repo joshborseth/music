@@ -47,7 +47,7 @@ import {
  */
 
 /** Changes when stages are drawn differently, so old ones are drawn again. */
-export const STAGE_VERSION = 1
+export const STAGE_VERSION = 2
 /** A song whose render failed is not tried again for this long. */
 const FAILURE_RETRY_MS = 6 * 60 * 60 * 1000
 const FAILURES_KEPT = 500
