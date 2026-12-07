@@ -38,6 +38,8 @@ import {
   SessionRoutes,
 } from './session/hub.ts'
 import { TvWakerLive } from './session/wake.ts'
+import { StageRoutes } from './stage/routes.ts'
+import { SongStageLive } from './stage/service.ts'
 import { TvAppRoutes, TvUpdatingRoute } from './tvApp.ts'
 import { TvCatalogRoutes } from './tvCatalog/routes.ts'
 import { WebAppRoutes } from './webApp.ts'
@@ -63,10 +65,12 @@ const LibrariesShared = LibrariesLive.pipe(
 
 /**
  * Songs on disk, downloaded through yt-dlp, the prefetcher that gets them
- * ready early, and each song's analysis, its cover's depth, and its montage
- * for the TV's visuals: shared by the RPCs and playback.
+ * ready early, and each song's analysis, its cover's depth, its montage,
+ * and its rendered stage for the TV's visuals: shared by the RPCs and
+ * playback.
  */
 const AudioLive = PrefetcherLive.pipe(
+  Layer.provideMerge(SongStageLive.pipe(Layer.provide(PlaylistsLive))),
   Layer.provideMerge(SongMontageLive.pipe(Layer.provide(YouTubeMusicLive))),
   Layer.provideMerge(SongAnalysisLive),
   Layer.provideMerge(CoverDepthLive),
@@ -116,6 +120,7 @@ const PlaybackRoutes = Layer.mergeAll(
   SessionRoutes,
   TvUpdatingRoute,
   DepthRoutes,
+  StageRoutes,
 ).pipe(
   Layer.provide(HubLive),
   Layer.provide(TvWakerLive),
