@@ -38,7 +38,7 @@ use crate::nav::{
 use crate::protocol::{Placement, RepeatMode};
 use crate::update::{self, UpdateStatus};
 use crate::view::{PlayClock, View, clock, playing_from_line};
-use crate::visuals::{Cover, Depth, Fetch, FilmSource, MontageAtlas, Screenshot, Stage, Visuals};
+use crate::visuals::{Cover, Depth, MontageAtlas, Screenshot, Stage, Visuals};
 use crate::voice::VoiceEvent;
 use crate::{
     App, ButtonData, CardData, HintData, KeyData, LyricRowData, MenuItemData, RowData, ShelfData,
@@ -75,10 +75,6 @@ const DEPTH_TRIES: u32 = 6;
 /// still be making it), and at most this many times.
 const MONTAGE_RETRY: Duration = Duration::from_secs(10);
 const MONTAGE_TRIES: u32 = 6;
-/// A song without a stage film yet is asked about again this much later
-/// (the server may finish rendering it while it plays), a few times.
-const FILM_RETRY: Duration = Duration::from_secs(120);
-const FILM_TRIES: u32 = 3;
 const TICK: Duration = Duration::from_millis(100);
 const UP_NEXT: usize = 1;
 
@@ -282,16 +278,6 @@ struct SongMontage {
     pending: bool,
 }
 
-/// The concert-stage film of one song: asked for, arrived, or not there
-/// for now.
-struct SongFilm {
-    video_id: String,
-    film: Option<Arc<FilmSource>>,
-    tries: u32,
-    next_try: Instant,
-    pending: bool,
-}
-
 pub struct Ui {
     app: slint::Weak<App>,
     nav: Nav,
@@ -324,8 +310,6 @@ pub struct Ui {
     depth: Option<CoverDepth>,
     /// The montage of the song playing now, for the visuals.
     montage: Option<SongMontage>,
-    /// The stage film of the song playing now, for the visuals.
-    film: Option<SongFilm>,
     capture_timer: Timer,
     ok_down: Option<Instant>,
     ok_held: bool,
@@ -394,7 +378,6 @@ impl Ui {
             analysis: None,
             depth: None,
             montage: None,
-            film: None,
             capture_timer: Timer::default(),
             ok_down: None,
             ok_held: false,
@@ -916,14 +899,12 @@ impl Ui {
             .as_deref()
             .and_then(|url| self.depth_for(url));
         let montage = self.montage_for(&entry.track.video_id);
-        let film = self.film_for(&entry.track.video_id);
         Some(Stage {
             entry_id: entry.entry_id,
             cover: self.current_cover(),
             depth,
             analysis,
             montage,
-            film,
             playing: self.nav.session.playing,
             side,
         })
@@ -1111,68 +1092,6 @@ impl Ui {
             Err(message) => {
                 log::info!("no montage of {video_id} yet: {message}");
                 song.next_try = Instant::now() + MONTAGE_RETRY * song.tries;
-            }
-        }
-        self.update_visuals();
-    }
-
-    /// The song's stage film, asking the server for it when needed.
-    fn film_for(&mut self, video_id: &str) -> Option<Arc<FilmSource>> {
-        let now = Instant::now();
-        if self
-            .film
-            .as_ref()
-            .is_none_or(|song| song.video_id != video_id)
-        {
-            self.film = Some(SongFilm {
-                video_id: video_id.to_owned(),
-                film: None,
-                tries: 0,
-                next_try: now,
-                pending: false,
-            });
-        }
-        let song = self.film.as_mut()?;
-        let ask =
-            song.film.is_none() && !song.pending && song.tries < FILM_TRIES && now >= song.next_try;
-        let film = song.film.clone();
-        if ask {
-            song.pending = true;
-            song.tries += 1;
-            let catalog = self.catalog.clone();
-            let wanted = video_id.to_owned();
-            let video_id = video_id.to_owned();
-            self.spawn(
-                async move { catalog.stage(&wanted).await },
-                move |ui, result| ui.on_film(&video_id, result),
-            );
-        }
-        film
-    }
-
-    fn on_film(&mut self, video_id: &str, result: Result<Option<catalog::StageFilm>, String>) {
-        let catalog = self.catalog.clone();
-        let runtime = self.runtime.clone();
-        let Some(song) = self.film.as_mut().filter(|song| song.video_id == video_id) else {
-            return;
-        };
-        song.pending = false;
-        match result {
-            Ok(Some(film)) => {
-                log::info!("stage film of {video_id}: {} frames", film.frames());
-                let path = film.stream_path.clone();
-                // The fetcher thread reads through the app's runtime.
-                let fetch: Fetch = Arc::new(move |start, end| {
-                    runtime.block_on(catalog.stage_bytes(&path, start, end))
-                });
-                song.film = Some(Arc::new(FilmSource { film, fetch }));
-            }
-            Ok(None) => {
-                song.next_try = Instant::now() + FILM_RETRY;
-            }
-            Err(message) => {
-                log::info!("no stage film of {video_id} yet: {message}");
-                song.next_try = Instant::now() + FILM_RETRY;
             }
         }
         self.update_visuals();

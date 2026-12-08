@@ -15,7 +15,6 @@ import { AudioSource } from './audio.ts'
 import { AudioStore } from './audioStore.ts'
 import { CoverDepth } from './depth/service.ts'
 import { SongMontage } from './montage/service.ts'
-import { SongStage } from './stage/service.ts'
 
 /*
  * Gets songs ready before anyone presses Play. The session, the page being
@@ -118,7 +117,6 @@ export const PrefetcherLive = Layer.effect(Prefetcher)(
     const analysis = yield* SongAnalysis
     const coverDepth = yield* CoverDepth
     const songMontage = yield* SongMontage
-    const songStage = yield* SongStage
     const plans = new Map<PlanSource, Array<PrefetchJob>>()
     /** Each queue's songs up next whose montage is made early. */
     const montagePlans = new Map<PlanSource, ReadonlySet<string>>()
@@ -175,17 +173,7 @@ export const PrefetcherLive = Layer.effect(Prefetcher)(
         ? Effect.andThen(
             analysis.warm(job.videoId),
             isMontageSong(job.videoId)
-              ? Effect.andThen(
-                  songMontage.warm(job.videoId),
-                  // The TV's stage too: rendered long before most songs come
-                  // round again, so a song in the queue is drawn for next time.
-                  job.artworkUrl === undefined
-                    ? Effect.void
-                    : songStage.warm({
-                        videoId: job.videoId,
-                        artworkUrl: job.artworkUrl,
-                      }),
-                )
+              ? songMontage.warm(job.videoId)
               : Effect.void,
           )
         : Effect.void

@@ -472,25 +472,3 @@ export const TvMontage = Schema.Struct({
   atlasPath: Schema.String,
 })
 export type TvMontage = typeof TvMontage.Type
-
-/**
- * A song's concert stage, rendered ahead in Blender on the server
- * (`apps/server/src/stage/`): a raw H.264 stream (Annex B, no B-frames, a
- * keyframe with its parameter sets every `keyframeEvery` frames from the
- * first), `width` × `height` at `fps`, frame `n` showing the song at
- * `n / fps` seconds. `offsets` has where each frame starts in the stream,
- * then the stream's length, so frame `n` is the bytes from `offsets[n]`
- * to `offsets[n + 1]`. The stream is at `streamPath`, on this server; a
- * new `version` is a new render.
- */
-export const TvStage = Schema.Struct({
-  videoId: Schema.String,
-  version: Schema.Number,
-  fps: Schema.Number,
-  width: Schema.Number,
-  height: Schema.Number,
-  keyframeEvery: Schema.Number,
-  offsets: Schema.Array(Schema.Number),
-  streamPath: Schema.String,
-})
-export type TvStage = typeof TvStage.Type
