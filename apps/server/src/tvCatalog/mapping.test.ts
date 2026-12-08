@@ -655,7 +655,6 @@ describe('fixtures shared with the TV app', () => {
     ['loudness.json', Tv.TvLoudness],
     ['loudness-youtube.json', Tv.TvLoudness],
     ['montage.json', Tv.TvMontage],
-    ['stage.json', Tv.TvStage],
   ]
 
   test.each(cases)('%s decodes', async (name, schema) => {

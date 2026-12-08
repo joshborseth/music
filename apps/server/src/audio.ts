@@ -165,7 +165,7 @@ type ByteRange = Readonly<{ start: number; end: number }>
  * The bytes a Range header asks for, clamped to the file. `None` means no
  * usable range (send the whole file); `Some(None)` means it cannot be met.
  */
-export const requestedBytes = (
+const requestedBytes = (
   header: string | undefined,
   size: number,
 ): Option.Option<Option.Option<ByteRange>> => {

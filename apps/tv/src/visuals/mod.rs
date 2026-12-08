@@ -19,7 +19,6 @@ mod coral;
 mod cues;
 mod diorama;
 mod director;
-mod film;
 mod gpu;
 mod look;
 mod montage;
@@ -43,7 +42,6 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, GraphicsAPI, RenderingState};
 
 pub use diorama::Depth;
-pub use film::{Fetch, FilmSource};
 pub use look::Cover;
 pub use montage::MontageAtlas;
 
@@ -51,18 +49,11 @@ use crate::App;
 use crate::catalog::Analysis;
 use crate::view::PlayClock;
 use director::{Director, Shot};
-use film::Player;
 use gpu::{Renderer, Shade};
 use music::{Listener, Song};
 
 /// Seconds the visuals take to fade in.
 const FADE_IN: f32 = 1.2;
-/// Seconds the stage film takes to fade in once its first frame shows.
-const FILM_FADE_IN: f32 = 0.8;
-/// How far ahead of the clock the film's frame is picked: a frame shows a
-/// refresh or two after it is drawn (as `music.rs` reads the analysis),
-/// and takes a refresh to reach the texture from the decoder.
-const FILM_LEAD: f64 = 0.05;
 /// Seconds the shade takes to move when the lyrics come or go, as the UI's
 /// layers did (`animate opacity { duration: 700ms; }`).
 const SHADE_MOVE: f32 = 0.7;
@@ -85,9 +76,6 @@ pub struct Stage {
     pub analysis: Option<Arc<Analysis>>,
     /// The song's own pictures (`montage.rs`), once loaded.
     pub montage: Option<Arc<MontageAtlas>>,
-    /// The song's concert-stage film (`film.rs`), when the server has
-    /// rendered one: it shows in place of the scenes.
-    pub film: Option<Arc<FilmSource>>,
     pub playing: bool,
     /// The lyrics show on the right, beside the song.
     pub side: bool,
@@ -122,11 +110,6 @@ struct State {
     shown_scene: Option<usize>,
     /// GL errors already sent to the server's log, so each goes once.
     errors_reported: Vec<(&'static str, u32)>,
-    /// The stage film playing, its fade in, and the film that failed to
-    /// play (it isn't tried again for the same song).
-    player: Option<Player>,
-    film_fade: f32,
-    film_failed: Option<String>,
 }
 
 /// How smoothly frames come, between two reports to the server.
@@ -287,9 +270,6 @@ impl Visuals {
             scene_reports: SceneReports::default(),
             shown_scene: None,
             errors_reported: Vec::new(),
-            player: None,
-            film_fade: 0.0,
-            film_failed: None,
         }));
         let notified = state.clone();
         let window = app.as_weak();
@@ -338,7 +318,6 @@ impl Visuals {
         };
         let starting = state.stage.is_none() && stage.is_some();
         if stage.is_none() {
-            state.stop_film();
             state.fade = 0.0;
             state.last_frame = None;
             state.pace.pause();
@@ -423,7 +402,6 @@ impl State {
     }
 
     fn tear_down(&mut self) {
-        self.stop_film();
         if let (Some(renderer), Some(gl)) = (self.renderer.take(), self.gl.as_ref()) {
             renderer.delete(gl);
         }
@@ -438,7 +416,7 @@ impl State {
         let Some(stage) = self.stage.clone() else {
             return false;
         };
-        let (Some(_), Some(renderer)) = (self.gl.as_ref(), self.renderer.as_mut()) else {
+        let (Some(gl), Some(renderer)) = (self.gl.as_ref(), self.renderer.as_mut()) else {
             return false;
         };
         let now = Instant::now();
@@ -455,6 +433,9 @@ impl State {
             self.song = Some(stage.entry_id.clone());
             self.listener.new_song();
         }
+        renderer.set_cover(gl, stage.cover.as_ref());
+        renderer.set_depth(gl, stage.depth.as_ref());
+        renderer.set_montage(gl, stage.montage.as_ref());
         // The clock already counts what is heard.
         let seconds = self
             .clock
@@ -473,24 +454,6 @@ impl State {
             side: toward(self.shade.side, stage.side),
             centre: toward(self.shade.centre, !stage.side),
         };
-        if self.film(&stage, seconds, dt, size) {
-            if let Some(took) = took
-                && let Some(renderer) = self.renderer.as_ref()
-                && let Some(line) = self.pace.frame(took, size, || {
-                    format!("{} (the stage film)", renderer.sizes())
-                })
-            {
-                log::info!("{line}");
-                (self.report)(log::Level::Info, line);
-            }
-            return true;
-        }
-        let (Some(gl), Some(renderer)) = (self.gl.as_ref(), self.renderer.as_mut()) else {
-            return false;
-        };
-        renderer.set_cover(gl, stage.cover.as_ref());
-        renderer.set_depth(gl, stage.depth.as_ref());
-        renderer.set_montage(gl, stage.montage.as_ref());
         let song = stage
             .analysis
             .as_deref()
@@ -567,94 +530,6 @@ impl State {
             (self.report)(log::Level::Info, line);
         }
         true
-    }
-}
-
-impl State {
-    /// Show the stage film, if the song has one and it has a frame: true
-    /// when it drew the screen. Starts and stops the player as songs come
-    /// and go.
-    fn film(&mut self, stage: &Stage, seconds: Option<f64>, dt: f32, size: (u32, u32)) -> bool {
-        let (Some(_), Some(renderer)) = (self.gl.as_ref(), self.renderer.as_ref()) else {
-            return false;
-        };
-        let wanted = stage
-            .film
-            .as_ref()
-            .filter(|_| renderer.can_draw_film())
-            .filter(|source| self.film_failed.as_deref() != Some(source.film.video_id.as_str()));
-        if self.player.as_ref().is_some_and(|player| {
-            wanted.is_none_or(|source| source.film.video_id != player.video_id())
-        }) {
-            self.stop_film();
-        }
-        let Some(source) = wanted else {
-            return false;
-        };
-        let (Some(gl), Some(renderer)) = (self.gl.as_ref(), self.renderer.as_mut()) else {
-            return false;
-        };
-        if self.player.is_none() {
-            match Player::start(gl, source) {
-                Ok(player) => {
-                    let line = format!(
-                        "visuals: playing the stage film of {} ({} frames)",
-                        source.film.video_id,
-                        player.frames()
-                    );
-                    log::info!("{line}");
-                    (self.report)(log::Level::Info, line);
-                    self.player = Some(player);
-                    self.film_fade = 0.0;
-                }
-                Err(error) => {
-                    let line = format!(
-                        "visuals: no stage film for {}: {error}",
-                        source.film.video_id
-                    );
-                    log::warn!("{line}");
-                    (self.report)(log::Level::Warn, line);
-                    self.film_failed = Some(source.film.video_id.clone());
-                    return false;
-                }
-            }
-        }
-        let Some(player) = self.player.as_mut() else {
-            return false;
-        };
-        if let Some(error) = player.failure() {
-            let line = format!(
-                "visuals: the stage film of {} stopped: {error}",
-                source.film.video_id
-            );
-            log::warn!("{line}");
-            (self.report)(log::Level::Warn, line);
-            self.film_failed = Some(source.film.video_id.clone());
-            self.stop_film();
-            return false;
-        }
-        if let Some(seconds) = seconds {
-            player.set_target(film::frame_at(
-                seconds + FILM_LEAD,
-                player.fps(),
-                player.frames(),
-            ));
-        }
-        let drawn = renderer.draw_film(gl, player, self.fade * self.film_fade, self.shade, size);
-        if drawn {
-            self.film_fade = (self.film_fade + dt / FILM_FADE_IN).min(1.0);
-        }
-        drawn
-    }
-
-    fn stop_film(&mut self) {
-        if let Some(player) = self.player.take() {
-            match self.gl.as_ref() {
-                Some(gl) => player.stop(gl),
-                None => drop(player),
-            }
-        }
-        self.film_fade = 0.0;
     }
 }
 
