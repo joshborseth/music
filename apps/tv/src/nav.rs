@@ -1574,10 +1574,10 @@ impl Nav {
         }
         if self.tab == Tab::NowPlaying && !self.session.is_idle() {
             if self.controls.is_none() {
-                // The first key only brings the controls back; Back still
-                // leaves, the way it does from any top-level screen.
+                // The first key only brings the controls back; Back goes
+                // Home, as it does from every other tab.
                 if key == Key::Back {
-                    return (false, effects);
+                    return (self.back_home(&mut effects), effects);
                 }
                 self.controls = Some(now);
                 self.focus = Focus::Content;
@@ -1635,16 +1635,23 @@ impl Nav {
             }
             Key::Right => self.focus = Focus::Settings,
             Key::Down | Key::Ok => self.enter_content(),
-            Key::Back if self.tab != Tab::NowPlaying && !self.session.is_idle() => {
-                self.show_now_playing();
-            }
-            Key::Back if self.tab == Tab::NowPlaying && !self.session.is_idle() => {
-                self.hide_controls();
-            }
-            // Back from the top level leaves the app.
-            Key::Back => return false,
+            Key::Back => return self.back_home(effects),
             _ => {}
         }
+        true
+    }
+
+    /// Back with nothing left to close, as TV apps do it: any other tab goes
+    /// to Home's tab bar, and Back on Home leaves the app.
+    fn back_home(&mut self, effects: &mut Vec<Effect>) -> bool {
+        if self.tab == Tab::Home {
+            return false;
+        }
+        self.menu = None;
+        self.panel = Panel::None;
+        self.hide_controls();
+        self.switch_tab(Tab::Home, effects);
+        self.focus = Focus::Tabs;
         true
     }
 
@@ -2074,8 +2081,7 @@ impl Nav {
                 IdleButton::Browse => self.switch_tab(Tab::Home, effects),
                 IdleButton::Search => self.switch_tab(Tab::Search, effects),
             },
-            // Back from the top level leaves the app.
-            Key::Back => return false,
+            Key::Back => return self.back_home(effects),
             _ => {}
         }
         true
@@ -3945,19 +3951,36 @@ mod tests {
     }
 
     #[test]
-    fn back_hides_the_controls_then_leaves() {
+    fn back_hides_the_controls_then_goes_home_then_leaves() {
         let mut nav = Nav::new();
         nav.on_session(playing_view());
         let now = Instant::now();
-        // The first key shows the controls, then up goes by the seek bar.
+        // The first key shows the controls; Back hides them again.
+        nav.key(Key::Up, now);
+        assert!(nav.controls_shown());
+        assert!(nav.key(Key::Back, now).0);
+        assert!(!nav.controls_shown());
+        assert_eq!(nav.tab, Tab::NowPlaying);
+        // Then Back goes to Home's tab bar, and Back there leaves.
+        assert!(nav.key(Key::Back, now).0);
+        assert_eq!(nav.tab, Tab::Home);
+        assert_eq!(nav.focus, Focus::Tabs);
+        assert!(!nav.key(Key::Back, now).0);
+    }
+
+    #[test]
+    fn back_from_now_playing_tabs_goes_home() {
+        let mut nav = Nav::new();
+        nav.on_session(playing_view());
+        let now = Instant::now();
         nav.key(Key::Up, now);
         nav.key(Key::Up, now);
         assert!(nav.on_seek_bar());
         nav.key(Key::Up, now);
         assert_eq!(nav.focus, Focus::Tabs);
         assert!(nav.key(Key::Back, now).0);
-        assert!(!nav.controls_shown());
-        assert!(!nav.key(Key::Back, now).0);
+        assert_eq!(nav.tab, Tab::Home);
+        assert_eq!(nav.focus, Focus::Tabs);
     }
 
     #[test]
@@ -4075,11 +4098,12 @@ mod tests {
     }
 
     #[test]
-    fn back_on_the_top_level_leaves_at_once() {
+    fn back_on_homes_tab_bar_leaves_at_once() {
         let now = Instant::now();
         let mut nav = Nav::new();
-        nav.tab = Tab::NowPlaying;
         nav.on_session(playing_view());
+        nav.tab = Tab::Home;
+        nav.focus = Focus::Tabs;
         assert!(!nav.key(Key::Back, now).0);
         assert_eq!(nav.notice(now), None);
 
@@ -4089,13 +4113,16 @@ mod tests {
     }
 
     #[test]
-    fn back_from_a_tab_goes_to_now_playing() {
+    fn back_from_a_tab_goes_home() {
         let mut nav = Nav::new();
         nav.on_session(playing_view());
-        nav.tab = Tab::Home;
-        nav.on_home(Ok(shelves()));
+        nav.tab = Tab::Library;
+        nav.focus = Focus::Content;
+        nav.on_library(Ok(shelves()));
+        // Content, then the tab bar, then Home.
         press(&mut nav, &[Key::Back, Key::Back]);
-        assert_eq!(nav.tab, Tab::NowPlaying);
+        assert_eq!(nav.tab, Tab::Home);
+        assert_eq!(nav.focus, Focus::Tabs);
     }
 
     #[test]
