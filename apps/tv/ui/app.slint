@@ -763,8 +763,10 @@ export component App inherits Window {
 
     // Now playing
     in property <string> track-title;
-    in property <string> artists;
-    in property <string> album;
+    // The artists, then the album, or what the queue plays from when that
+    // isn't the song's album (`top_bar_subtitle` in view.rs).
+    in property <string> track-subtitle;
+    in property <string> playback-badge;
     in property <image> artwork;
     in property <bool> has-artwork;
     in property <image> backdrop;
@@ -775,11 +777,6 @@ export component App inherits Window {
     in property <string> duration-text: "0:00";
     in property <bool> playing;
     in property <bool> loading;
-    in property <string> where;
-    // What the queue plays from: "PLAYING FROM ALBUM" and its title, both
-    // empty when it plays from nothing with a page.
-    in property <string> from-kind;
-    in property <string> from-title;
     in property <[ButtonData]> controls;
     // The seek bar has the selection (Left and Right seek), a seek is being
     // picked, and how far it goes ("+0:30").
@@ -797,13 +794,19 @@ export component App inherits Window {
     // The music's visuals are drawn on the GPU under this window; while they
     // show, the background stays clear so they show through.
     in property <bool> has-visuals;
-    // Beside the song: 0 no lyrics (the song takes the middle), 1 timed
-    // lyrics in `lyric-rows`, 2 plain `lyrics` that scroll with the song.
+    // Lyrics on now playing: 0 off/none, 1 bottom cinema subtitles (timed),
+    // 2 centered full timed lyrics (`lyric-rows`), 3 centered full plain
+    // lyrics (`lyric-lines`).
     in property <int> lyrics-mode;
     in property <string> lyrics;
     // The plain lyrics, line by line, so the column can end at a whole line.
     in property <[string]> lyric-lines;
     in property <[LyricRowData]> lyric-rows;
+    // Current bottom-center cinema subtitle (when `lyrics-mode == 1`).
+    in property <string> subtitle-active;
+    in property <string> subtitle-next;
+    in property <bool> subtitle-break;
+    in property <int> subtitle-break-lit;
     // A small shift, each -1 to 1, that moves now and then so nothing burns in.
     in property <float> drift-x;
     in property <float> drift-y;
@@ -914,251 +917,333 @@ export component App inherits Window {
         background: @linear-gradient(180deg, #0b0d1200 55%, #0b0d12ee 100%);
     }
 
-    // NOW PLAYING: the screen the app rests on. The music's visuals fill it,
-    // the song sits on the left with every line of its lyrics on the right,
-    // and the controls only come up when the remote is used.
+    // NOW PLAYING: the screen the app rests on. The music's visuals fill the
+    // whole frame; the cover, title, and artist sit compactly in the top bar,
+    // timed lyrics run as bottom-center cinema subtitles (or a centered full
+    // column when toggled), and the nav tabs + transport controls only appear
+    // while the remote is in use.
 
     if root.page == 0: stage := Rectangle {
-        // The lyrics beside the song. The open queue covers where they run,
-        // so then they make way and the song takes the middle of what is
-        // left, rather than lines cut off at the queue's edge.
-        property <bool> side: root.lyrics-mode != 0 && root.panel == 0;
-        property <length> shift-x: root.drift-x * Metrics.u * 0.9;
-        property <length> shift-y: root.drift-y * Metrics.u * 0.9;
+        property <bool> dock-open: root.controls-shown && root.panel == 0;
+        property <bool> subtitles-shown: root.lyrics-mode == 1 && (root.subtitle-break || root.subtitle-active != "");
+        property <bool> full-lyrics: (root.lyrics-mode == 2 || root.lyrics-mode == 3) && root.panel == 0;
+        property <length> free-width: root.panel != 0 ? root.width * 0.6 : root.width;
+        property <length> shift-x: self.dock-open ? 0px : root.drift-x * Metrics.u * 0.9;
+        property <length> shift-y: self.dock-open ? 0px : root.drift-y * Metrics.u * 0.9;
         animate shift-x, shift-y { duration: 8s; easing: ease-in-out; }
 
-        // Quiet the background a little everywhere, and more behind the
-        // words. Over the visuals, `present.glsl` draws this same shade on
-        // the GPU instead: three full-screen layers here cost the TV frames.
-        if !root.has-visuals: Rectangle { background: #0000003a; }
+        // Without GPU visuals, quiet the backdrop behind the top bar and
+        // lyrics. Over the visuals, `final.glsl` / `film.glsl` draw these
+        // same zones on the GPU so Skia never paints full-screen layers.
+        if !root.has-visuals: Rectangle { background: #00000028; }
         if !root.has-visuals: Rectangle {
-            opacity: stage.side ? 1 : 0;
-            animate opacity { duration: 700ms; }
-            background: @linear-gradient(90deg, #00000066 0%, #00000014 30%, #00000080 46%, #00000099 100%);
+            y: 0;
+            height: Metrics.u * 12;
+            background: @linear-gradient(180deg, #06080dcc 0%, #06080d50 55%, #06080d00 100%);
         }
         if !root.has-visuals: Rectangle {
-            opacity: stage.side ? 0 : 1;
-            animate opacity { duration: 700ms; }
-            background: @radial-gradient(circle, #00000080 0%, #00000000 60%);
+            y: root.height - self.height;
+            width: stage.free-width;
+            height: Metrics.u * 16;
+            opacity: stage.subtitles-shown ? 1 : 0;
+            visible: self.opacity > 0;
+            animate opacity { duration: 500ms; }
+            background: @linear-gradient(0deg, #06080dc4 0%, #06080d58 55%, #06080d00 100%);
+        }
+        if !root.has-visuals: Rectangle {
+            opacity: stage.full-lyrics ? 1 : 0;
+            visible: self.opacity > 0;
+            animate opacity { duration: 500ms; }
+            background: @radial-gradient(circle, #06080dc4 0%, #06080d66 65%, #06080d18 100%);
         }
 
-        // The song. With the controls up it keeps to the band between the
-        // tab bar and the buttons, shrinking its cover to fit, and with the
-        // queue open it moves into the space left of it.
-        song := VerticalLayout {
-            // Everything but the cover and the title: the gaps, what the
-            // queue plays from, the line above the title, the artists, the
-            // seek bar, and the times.
-            // (The heading's box stays when there is none, at no height,
-            // and its gap with it.)
-            property <length> rest: Metrics.u * 10.55 + (root.from-title != "" ? from-block.height + Metrics.u * 1.05 : 0);
-            property <length> band-top: root.controls-shown ? Metrics.u * 6.8 : 0;
-            property <length> band-bottom: root.controls-shown ? root.height - Metrics.u * 8.8 : root.height;
-            property <length> full-art: stage.side ? Metrics.u * 24 : Metrics.u * 26;
-            property <length> art: max(Metrics.u * 12, min(self.full-art, self.band-bottom - self.band-top - title-text.height - self.rest));
-            property <length> free-width: root.panel != 0 ? root.width * 0.6 : root.width;
-            width: stage.side ? Metrics.u * 26 : Metrics.u * 40;
-            height: self.preferred-height;
-            x: (stage.side ? Metrics.u * 5.5 : (self.free-width - self.width) / 2) + stage.shift-x;
-            y: self.band-top + (self.band-bottom - self.band-top - self.preferred-height) / 2 + stage.shift-y;
-            animate x, y, width { duration: 800ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
-            spacing: Metrics.u * 0.45;
-            // What the queue plays from heads the song, as at the top of
-            // the phone's player: the kind small, the title under it in up
-            // to two lines. Beside the lyrics it may run wider than the
-            // song, up to the lyrics. Solid greys, as for the times.
-            from-block := Rectangle {
-                property <length> wide: stage.side ? lyrics-box.x - song.x - Metrics.u * 1.5 : song.width;
-                height: root.from-title != "" ? from-column.preferred-height : 0;
-                visible: root.from-title != "";
-                from-column := VerticalLayout {
-                    x: 0;
-                    y: 0;
-                    width: from-block.wide;
-                    height: self.preferred-height;
-                    spacing: Metrics.u * 0.15;
-                    Text {
-                        text: root.from-kind;
-                        color: Theme.lyric-next;
-                        font-size: Metrics.u * 1.1;
-                        font-weight: 700;
-                        letter-spacing: Metrics.u * 0.06;
-                        horizontal-alignment: stage.side ? left : center;
-                    }
-                    Text {
-                        text: root.from-title;
-                        color: Theme.lyric-plain;
-                        font-size: Metrics.u * 1.25;
-                        font-weight: 600;
-                        wrap: word-wrap;
-                        overflow: elide;
-                        horizontal-alignment: stage.side ? left : center;
-                        height: min(self.preferred-height, Metrics.u * 3.1);
+        // Extra top scrim only while the remote controls/tabs are up.
+        Rectangle {
+            y: 0;
+            height: Metrics.u * 10;
+            background: @linear-gradient(180deg, #000000b8 0%, #00000000 100%);
+            opacity: stage.dock-open ? 1 : 0;
+            visible: self.opacity > 0;
+            animate opacity { duration: 280ms; }
+        }
+
+        // TOP BAR: cover + title + artist on the left, clock (and inline nav
+        // tabs while the remote is in use) on the right.
+        np-topbar := Rectangle {
+            x: 0;
+            y: stage.shift-y;
+            width: root.width;
+            height: Metrics.u * 6.4;
+
+            // Right-edge status + clock (hidden while the queue covers the right).
+            right-info := HorizontalLayout {
+                x: root.width - Metrics.safe-x - self.preferred-width + stage.shift-x;
+                y: Metrics.u * 1.4;
+                width: self.preferred-width;
+                height: Metrics.u * 3.8;
+                spacing: Metrics.u * 1;
+                alignment: end;
+                opacity: root.panel == 0 ? 1 : 0;
+                visible: self.opacity > 0;
+                animate opacity { duration: 240ms; }
+
+                if root.playback-badge != "" && !stage.dock-open: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: badge-text.preferred-width + Metrics.u * 1.6;
+                        height: Metrics.u * 2.4;
+                        border-radius: self.height / 2;
+                        background: #ffffff1a;
+                        border-width: 1px;
+                        border-color: #ffffff24;
+                        badge-text := Text {
+                            text: root.playback-badge;
+                            color: Theme.text-2;
+                            font-size: Metrics.u * 1.05;
+                            font-weight: 600;
+                        }
                     }
                 }
-            }
-            if root.from-title != "": Rectangle { height: Metrics.u * 0.6; }
-            HorizontalLayout {
-                alignment: stage.side ? LayoutAlignment.start : LayoutAlignment.center;
-                Rectangle {
-                    width: song.art;
-                    height: song.art;
-                    animate width, height { duration: 800ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
-                    border-radius: Metrics.corner(self.width);
-                    // Over the GPU visuals the screen redraws every frame,
-                    // and a blur this size costs the TV frames: no shadow
-                    // there.
-                    drop-shadow-blur: root.has-visuals ? 0 : Metrics.u * 4;
-                    drop-shadow-color: root.has-visuals ? transparent : #000000b0;
-                    drop-shadow-offset-y: root.has-visuals ? 0 : Metrics.u * 1;
-                    Artwork {
-                        width: 100%;
-                        height: 100%;
-                        source: root.artwork;
-                        has-source: root.has-artwork;
-                    }
-                }
-            }
-            Rectangle { height: Metrics.u * 0.9; }
-            HorizontalLayout {
-                spacing: Metrics.u * 0.5;
-                alignment: stage.side ? LayoutAlignment.start : LayoutAlignment.center;
-                if root.playing: Icon {
-                    name: "now";
-                    width: Metrics.u * 1.1;
-                    height: self.width;
-                    color: white;
-                }
-                Text {
-                    text: root.where;
+                if root.status != "": Text {
+                    text: root.status;
                     color: Theme.text-2;
                     font-size: Metrics.u * 1.1;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.clock;
+                    color: #ffffffd8;
+                    font-size: Metrics.u * 1.25;
                     font-weight: 600;
-                    letter-spacing: Metrics.u * 0.06;
+                    vertical-alignment: center;
                 }
             }
-            title-text := Text {
-                // Its own width, not the layout's: the cover's size reads
-                // this text's height.
-                width: song.width;
-                text: root.track-title;
-                color: white;
-                font-family: "Inter Display";
-                font-size: stage.side ? Metrics.u * 2.2 : Metrics.u * 2.8;
-                font-weight: 800;
-                wrap: word-wrap;
-                overflow: elide;
-                horizontal-alignment: stage.side ? left : center;
-                height: min(self.preferred-height, stage.side ? Metrics.u * 5.6 : Metrics.u * 7.2);
-            }
-            Text {
-                text: root.album != "" && !stage.side ? root.artists + "  ·  " + root.album : root.artists;
-                color: Theme.text-2;
-                font-size: Metrics.u * 1.25;
-                overflow: elide;
-                horizontal-alignment: stage.side ? left : center;
-            }
-            Rectangle { height: Metrics.u * 0.5; }
-            // The seek bar. Selected, it thickens and grows a knob, and
-            // Left and Right move the knob to where a seek will go.
-            seek-bar := Rectangle {
-                property <float> done: clamp(root.progress, 0, 1);
-                property <length> thickness: root.seek-focused ? Metrics.u * 0.5 : Metrics.u * 0.3;
-                height: Metrics.u * 1.4;
-                Rectangle {
-                    y: (parent.height - self.height) / 2;
-                    height: seek-bar.thickness;
+
+            // Inline navigation tabs, fading in beside the clock when the
+            // remote is active so the song info never shifts or hides.
+            np-tabs := HorizontalLayout {
+                x: right-info.x - self.preferred-width - Metrics.u * 1.2;
+                y: stage.dock-open ? Metrics.u * 1.7 : Metrics.u * 1.0;
+                width: self.preferred-width;
+                height: Metrics.u * 3.2;
+                spacing: Metrics.u * 0.45;
+                opacity: stage.dock-open && root.tabs-visible ? 1 : 0;
+                visible: self.opacity > 0;
+                animate y, opacity { duration: 260ms; easing: ease-out; }
+
+                for name[i] in ["Now playing", "Home", "Search", "Library"]: np-tab-pill := Rectangle {
+                    property <bool> current: i == root.tab;
+                    property <bool> focused: self.current && root.tabs-focused;
+                    width: np-tab-row.preferred-width + Metrics.u * 2.1;
+                    height: Metrics.u * 3.0;
                     border-radius: self.height / 2;
-                    background: root.seek-focused ? #ffffff48 : #ffffff30;
-                    animate height { duration: Theme.quick; }
-                    Rectangle {
-                        x: 0;
-                        width: parent.width * seek-bar.done;
-                        border-radius: parent.border-radius;
-                        background: root.scrubbing ? Theme.green-deep : white;
-                        animate width { duration: root.scrubbing ? 90ms : 250ms; }
+                    background: self.focused ? white : (self.current ? #ffffff24 : transparent);
+                    animate background { duration: Theme.quick; }
+                    np-tab-row := HorizontalLayout {
+                        alignment: center;
+                        spacing: Metrics.u * 0.45;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                name: i == 0 ? "now" : i == 1 ? "home" : i == 2 ? "search" : "library";
+                                width: Metrics.u * 1.2;
+                                height: self.width;
+                                color: np-tab-pill.focused ? #0b0d12 : (np-tab-pill.current ? white : Theme.text-2);
+                            }
+                        }
+                        Text {
+                            text: name;
+                            color: np-tab-pill.focused ? #0b0d12 : (np-tab-pill.current ? white : Theme.text-2);
+                            font-size: Metrics.u * 1.1;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
                     }
                 }
-                if root.seek-focused: Rectangle {
-                    x: parent.width * seek-bar.done - self.width / 2;
-                    y: (parent.height - self.height) / 2;
-                    width: Metrics.u * 1.4;
-                    height: self.width;
-                    border-radius: self.width / 2;
-                    background: white;
-                    animate x { duration: root.scrubbing ? 90ms : 250ms; }
+                Rectangle {
+                    width: self.height;
+                    height: Metrics.u * 3.0;
+                    border-radius: self.height / 2;
+                    background: root.settings-focused ? white : transparent;
+                    animate background { duration: Theme.quick; }
+                    Icon {
+                        name: "settings";
+                        width: Metrics.u * 1.3;
+                        height: self.width;
+                        color: root.settings-focused ? #0b0d12 : Theme.text-2;
+                    }
                 }
             }
-            // The times, big and bright enough to read from the couch, in
-            // solid greys (see `lyric-sung`) so the visuals don't wash them out.
+
+            // Song header on the top-left: cover + title + artist/album.
             HorizontalLayout {
-                Text {
-                    text: root.position-text;
-                    color: root.seek-focused ? white : Theme.lyric-plain;
-                    font-size: Metrics.u * 1.2;
-                    font-weight: root.scrubbing ? 700 : 600;
+                property <length> right-limit: root.panel != 0
+                    ? stage.free-width - Metrics.u * 2
+                    : (stage.dock-open && root.tabs-visible ? np-tabs.x : right-info.x) - Metrics.u * 1.6;
+                x: Metrics.safe-x + stage.shift-x;
+                y: Metrics.u * 1.4;
+                width: max(Metrics.u * 14, self.right-limit - self.x);
+                height: Metrics.u * 3.8;
+                spacing: Metrics.u * 1.15;
+
+                Artwork {
+                    width: Metrics.u * 3.8;
+                    height: self.width;
+                    horizontal-stretch: 0;
+                    source: root.artwork;
+                    has-source: root.has-artwork;
                 }
-                if root.scrubbing: Text {
-                    text: root.seek-delta;
-                    color: Theme.green;
-                    font-size: Metrics.u * 1.2;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                }
-                if root.loading && !root.scrubbing: Text {
-                    text: "Loading…";
-                    color: Theme.lyric-next;
-                    font-size: Metrics.u * 1.2;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: root.duration-text;
-                    color: Theme.lyric-next;
-                    font-size: Metrics.u * 1.2;
-                    font-weight: 600;
-                    horizontal-alignment: right;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: Metrics.u * 0.15;
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    HorizontalLayout {
+                        spacing: Metrics.u * 0.5;
+                        alignment: start;
+                        if root.playing: VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Icon {
+                                name: "now";
+                                width: Metrics.u * 1.15;
+                                height: self.width;
+                                color: Theme.green;
+                            }
+                        }
+                        Text {
+                            text: root.track-title;
+                            color: white;
+                            font-family: "Inter Display";
+                            font-size: Metrics.u * 1.55;
+                            font-weight: 800;
+                            overflow: elide;
+                            min-width: 0;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if root.track-subtitle != "": Text {
+                        text: root.track-subtitle;
+                        color: Theme.text-2;
+                        font-size: Metrics.u * 1.12;
+                        font-weight: 500;
+                        overflow: elide;
+                        min-width: 0;
+                    }
                 }
             }
         }
 
-        // The clock, while the tab bar (which has its own) is away.
-        Text {
-            x: root.width - self.width - Metrics.safe-x + stage.shift-x;
-            y: Metrics.u * 2 + stage.shift-y;
-            text: root.clock;
-            color: #ffffffb0;
-            font-size: Metrics.u * 1.3;
-            font-weight: 600;
-            opacity: root.controls-shown ? 0 : 1;
+        // Resting progress hairline along the bottom safe area; hidden while
+        // the full scrubbable seek bar is up with the controls.
+        Rectangle {
+            x: Metrics.safe-x + stage.shift-x;
+            y: root.height - Metrics.u * 1.45 + stage.shift-y;
+            width: stage.free-width - Metrics.safe-x * 2;
+            height: Metrics.u * 0.24;
+            border-radius: self.height / 2;
+            background: #ffffff28;
+            opacity: stage.dock-open ? 0 : 1;
             visible: self.opacity > 0;
-            animate opacity { duration: 300ms; }
+            animate opacity { duration: 220ms; }
+            animate width { duration: Theme.smooth; easing: ease-out; }
+            Rectangle {
+                x: 0;
+                width: parent.width * clamp(root.progress, 0, 1);
+                border-radius: parent.border-radius;
+                background: #ffffffe0;
+                animate width { duration: 250ms; }
+            }
         }
 
-        // The lyrics: every line, the one being sung bright and big. Only
-        // lines that fit whole show, so the column ends at a whole line
-        // (the app draws no fades).
-        lyrics-box := Rectangle {
-            x: Metrics.u * 37 + stage.shift-x;
-            y: Metrics.u * 4;
-            width: root.width - Metrics.u * 42;
-            // Ends above the controls and the scan code.
-            height: root.height - Metrics.u * 14;
-            clip: true;
-            opacity: stage.side ? 1 : 0;
+        // CINEMA SUBTITLES: active line + immediate next line (or break dots),
+        // anchored bottom-center and lifting smoothly above the controls dock.
+        sub-box := Rectangle {
+            property <float> breath: root.playing ? 1 + 0.16 * (1 - Math.cos(Math.mod(animation-tick() / 2.4s, 1) * 360deg)) / 2 : 1;
+            width: root.panel != 0
+                ? stage.free-width - Metrics.safe-x * 1.6
+                : (root.scan-code-shown ? root.width * 0.56 : root.width * 0.72);
+            height: sub-column.preferred-height;
+            x: (stage.free-width - self.width) / 2 + stage.shift-x;
+            y: root.height - self.height - (stage.dock-open ? Metrics.u * 12.2 : Metrics.u * 3.0) + stage.shift-y;
+            opacity: stage.subtitles-shown ? 1 : 0;
             visible: self.opacity > 0;
-            animate opacity { duration: 600ms; }
+            animate opacity { duration: 280ms; }
+            animate x, y, width { duration: 340ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
+
+            sub-column := VerticalLayout {
+                width: parent.width;
+                spacing: Metrics.u * 0.5;
+                alignment: center;
+                if root.subtitle-break: HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: Metrics.u * 5.2;
+                        height: Metrics.u * 3.4;
+                        transform-origin: { x: self.width / 2, y: self.height / 2 };
+                        transform-scale: sub-box.breath;
+                        for index in 3: Rectangle {
+                            property <bool> lit: index < root.subtitle-break-lit;
+                            x: Metrics.u * (0.25 + index * 1.8);
+                            y: (parent.height - self.height) / 2;
+                            width: Metrics.u * 1.05;
+                            height: self.width;
+                            border-radius: self.width / 2;
+                            background: self.lit ? white : Theme.lyric-sung;
+                            animate background { duration: 450ms; easing: ease-out; }
+                            transform-scale: self.lit ? 1.18 : 1.0;
+                            animate transform-scale { duration: 520ms; easing: cubic-bezier(0.34, 1.8, 0.64, 1); }
+                        }
+                    }
+                }
+                if !root.subtitle-break && root.subtitle-active != "": Text {
+                    width: parent.width;
+                    text: root.subtitle-active;
+                    color: white;
+                    font-family: "Inter Display";
+                    font-size: Metrics.u * 2.55;
+                    font-weight: 800;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    horizontal-alignment: center;
+                    height: min(self.preferred-height, Metrics.u * 6.4);
+                }
+                if !root.subtitle-break && root.subtitle-next != "": Text {
+                    width: parent.width;
+                    text: root.subtitle-next;
+                    color: Theme.lyric-next;
+                    font-family: "Inter Display";
+                    font-size: Metrics.u * 1.55;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    horizontal-alignment: center;
+                    height: min(self.preferred-height, Metrics.u * 4.0);
+                }
+            }
+        }
+
+        // FULL LYRICS: centered column (3rd toggle state; also displays plain
+        // untimed lyrics). Only lines that fit whole show.
+        lyrics-box := Rectangle {
+            x: root.width * 0.14 + stage.shift-x;
+            y: Metrics.u * 7.6;
+            width: root.width * 0.72;
+            height: root.height - (stage.dock-open ? Metrics.u * 20.5 : Metrics.u * 11.2);
+            clip: true;
+            opacity: stage.full-lyrics ? 1 : 0;
+            visible: self.opacity > 0;
+            animate opacity { duration: 500ms; }
+            animate height { duration: 300ms; easing: ease-out; }
 
             // Timed: the line being sung springs up to full size, the lines
-            // glide so it sits two fifths of the way down, and a break shows
-            // three dots that pop in, breathe, and light up as it runs out.
-            if root.lyrics-mode == 1: lyric-viewport := Rectangle {
-                // The middle of the current row, in the column's coordinates.
+            // glide so it sits near the middle, and a break shows three dots.
+            if root.lyrics-mode == 2: lyric-viewport := Rectangle {
                 property <length> active-y;
                 property <float> breath: root.playing ? 1 + 0.16 * (1 - Math.cos(Math.mod(animation-tick() / 2.4s, 1) * 360deg)) / 2 : 1;
                 lyric-column := VerticalLayout {
                     width: parent.width;
-                    y: parent.height * 0.4 - parent.active-y;
+                    y: parent.height * 0.42 - parent.active-y;
                     animate y { duration: 760ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1.06); }
                     padding-bottom: parent.height;
                     for row in root.lyric-rows: Rectangle {
@@ -1187,35 +1272,31 @@ export component App inherits Window {
                             width: parent.width;
                             text: row.text;
                             wrap: word-wrap;
+                            horizontal-alignment: center;
                             font-family: "Inter Display";
                             font-size: Metrics.u * 2.6;
                             font-weight: 800;
                             color: row.kind == 1 ? white : row.kind == 0 ? Theme.lyric-sung : Theme.lyric-next;
                             animate color { duration: 450ms; easing: ease-out; }
-                            transform-origin: { x: 0, y: self.height / 2 };
-                            // Skia draws text at its size on the screen, so each
-                            // new scale rasterises the line's glyphs again. In
-                            // steps of 2% the spring passes through the same few
-                            // sizes every time, and those stay in Skia's glyph
-                            // cache: after the first lines, a line springing up
-                            // rasterises nothing new on the TV's slow CPU.
+                            transform-origin: { x: self.width / 2, y: self.height / 2 };
+                            // Quantised to 2% steps so scaled glyphs stay cached on Skia.
                             property <float> spring: row.kind == 1 ? 1.0 : 0.88;
                             animate spring { duration: 720ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
                             transform-scale: Math.round(self.spring * 50) / 50;
                         }
                         if row.kind >= 3: Rectangle {
-                            x: 0;
-                            width: Metrics.u * 7;
+                            x: (parent.width - self.width) / 2;
+                            width: Metrics.u * 5.2;
                             height: Metrics.u * 4.4;
-                            transform-origin: { x: Metrics.u * 0.5, y: self.height / 2 };
+                            transform-origin: { x: self.width / 2, y: self.height / 2 };
                             transform-scale: row.kind == 4 ? 1.0 : 0.0;
                             animate transform-scale { duration: 650ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
                             Rectangle {
-                                transform-origin: { x: Metrics.u * 0.5, y: self.height / 2 };
+                                transform-origin: { x: self.width / 2, y: self.height / 2 };
                                 transform-scale: lyric-viewport.breath;
                                 for index in 3: Rectangle {
                                     property <bool> lit: index < row.lit;
-                                    x: Metrics.u * (0.2 + index * 1.8);
+                                    x: Metrics.u * (0.25 + index * 1.8);
                                     y: (parent.height - self.height) / 2;
                                     width: Metrics.u * 1.05;
                                     height: self.width;
@@ -1231,7 +1312,7 @@ export component App inherits Window {
                 }
             }
             // Plain: the whole text, scrolling along with the song.
-            if root.lyrics-mode == 2: plain-lyrics := Rectangle {
+            if root.lyrics-mode == 3: plain-lyrics := Rectangle {
                 plain-column := VerticalLayout {
                     width: parent.width;
                     height: self.preferred-height;
@@ -1245,49 +1326,117 @@ export component App inherits Window {
                         font-size: Metrics.u * 2;
                         font-weight: 800;
                         wrap: word-wrap;
+                        horizontal-alignment: center;
                     }
                 }
             }
         }
 
-        // CONTROLS: up along the bottom while the remote is in use.
+        // CONTROLS DOCK: seek bar + transport buttons + Up Next along the
+        // bottom while the remote is in use.
         Rectangle {
             y: root.height - self.height;
-            height: Metrics.u * 15;
-            background: @linear-gradient(180deg, #00000000 0%, #000000b0 50%, #000000e0 100%);
-            opacity: root.controls-shown ? 1 : 0;
+            height: Metrics.u * 19;
+            background: @linear-gradient(180deg, #00000000 0%, #000000a8 45%, #000000e8 100%);
+            opacity: stage.dock-open ? 1 : 0;
             visible: self.opacity > 0;
             animate opacity { duration: 280ms; }
         }
-        // Whatever fades out also stops drawing once it is gone: below full
-        // opacity, Skia draws an element with children into a layer the
-        // size of the screen, and at 0 it still did, every frame, under
-        // the visuals.
+        // Whatever fades out also stops drawing once it is gone (`visible:
+        // self.opacity > 0`), so Skia never allocates an offscreen layer while
+        // hidden over the visuals.
         Rectangle {
-            y: root.controls-shown ? 0 : Metrics.u * 3;
-            opacity: root.controls-shown ? 1 : 0;
+            y: stage.dock-open ? 0 : Metrics.u * 3;
+            opacity: stage.dock-open ? 1 : 0;
             visible: self.opacity > 0;
-            animate y, opacity { duration: 320ms; easing: ease-out; }
+            animate y, opacity { duration: 300ms; easing: ease-out; }
+
+            // Scrub delta / loading indicator just above the seek bar.
+            if root.scrubbing || root.loading: Text {
+                x: Metrics.safe-x;
+                y: root.height - Metrics.u * 11.6;
+                width: root.width - Metrics.safe-x * 2;
+                text: root.scrubbing ? root.seek-delta : "Loading…";
+                color: root.scrubbing ? Theme.green : Theme.lyric-next;
+                font-size: Metrics.u * 1.15;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+
+            // Full interactive seek bar directly above the buttons.
+            HorizontalLayout {
+                x: Metrics.safe-x;
+                y: root.height - Metrics.u * 9.8;
+                width: root.width - Metrics.safe-x * 2;
+                height: Metrics.u * 1.8;
+                spacing: Metrics.u * 1.1;
+
+                Text {
+                    text: root.position-text;
+                    color: root.seek-focused ? white : Theme.lyric-plain;
+                    font-size: Metrics.u * 1.15;
+                    font-weight: root.scrubbing ? 700 : 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+                seek-bar := Rectangle {
+                    property <float> done: clamp(root.progress, 0, 1);
+                    property <length> thickness: root.seek-focused ? Metrics.u * 0.5 : Metrics.u * 0.34;
+                    horizontal-stretch: 1;
+                    height: Metrics.u * 1.8;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: seek-bar.thickness;
+                        border-radius: self.height / 2;
+                        background: root.seek-focused ? #ffffff48 : #ffffff30;
+                        animate height { duration: Theme.quick; }
+                        Rectangle {
+                            x: 0;
+                            width: parent.width * seek-bar.done;
+                            border-radius: parent.border-radius;
+                            background: root.scrubbing ? Theme.green-deep : white;
+                            animate width { duration: root.scrubbing ? 90ms : 250ms; }
+                        }
+                    }
+                    if root.seek-focused: Rectangle {
+                        x: parent.width * seek-bar.done - self.width / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: Metrics.u * 1.4;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: white;
+                        animate x { duration: root.scrubbing ? 90ms : 250ms; }
+                    }
+                }
+                Text {
+                    text: root.duration-text;
+                    color: Theme.lyric-next;
+                    font-size: Metrics.u * 1.15;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    horizontal-stretch: 0;
+                }
+            }
+
             buttons := HorizontalLayout {
-                x: Metrics.u * 5;
-                y: root.height - Metrics.u * 7.4;
+                x: Metrics.safe-x;
+                y: root.height - Metrics.u * 6.9;
                 width: self.preferred-width;
                 height: Metrics.u * 5;
                 alignment: start;
-                spacing: Metrics.u * 1.1;
+                spacing: Metrics.u * 1.05;
                 for button in root.controls: VerticalLayout {
                     alignment: center;
                     RoundButton { data: button; flat: root.has-visuals; }
                 }
             }
-            // The next song, in the room right of the buttons: it ends
-            // before the scan code while that shows (the code drifts by under
-            // a unit), else at the safe area, its title cut short to fit, and
-            // stays away when there is too little room to read it.
+
+            // The next song, in the room right of the buttons.
             for item in root.up-next: HorizontalLayout {
                 x: buttons.x + buttons.width + Metrics.u * 1.8;
                 y: buttons.y;
-                width: (root.scan-code-shown ? scan.x - stage.shift-x - Metrics.u * 1.6 : root.width - Metrics.safe-x) - self.x;
+                width: root.width - Metrics.safe-x - self.x;
                 height: buttons.height;
                 visible: self.width >= Metrics.u * 10;
                 spacing: Metrics.u * 0.8;
@@ -1306,7 +1455,7 @@ export component App inherits Window {
                     Text {
                         text: "UP NEXT";
                         color: Theme.text-3;
-                        font-size: Metrics.u * 1.1;
+                        font-size: Metrics.u * 1.05;
                         font-weight: 700;
                         letter-spacing: Metrics.u * 0.06;
                         overflow: elide;
@@ -1321,7 +1470,7 @@ export component App inherits Window {
                     Text {
                         text: item.artists;
                         color: Theme.text-3;
-                        font-size: Metrics.u * 1.1;
+                        font-size: Metrics.u * 1.08;
                         overflow: elide;
                     }
                 }
@@ -1329,23 +1478,19 @@ export component App inherits Window {
         }
 
         // The scan code comes up for a while as each song starts, and with
-        // the controls while few songs are queued, so anyone in the room can
-        // pick up their phone and add some; it never sits there for a whole
-        // song. Nothing makes room for it (the lyrics already end above it).
+        // the controls while few songs are queued; while the bottom dock is
+        // up it lifts cleanly above the seek bar.
         scan := QrCard {
             x: root.width - self.width - Metrics.safe-x + stage.shift-x;
-            y: root.height - self.height - Metrics.u * 2.2 + stage.shift-y;
-            opacity: root.scan-code-shown ? 1 : 0;
+            y: root.height - self.height - (stage.dock-open ? Metrics.u * 11.0 : Metrics.u * 2.4) + stage.shift-y;
+            opacity: root.scan-code-shown && root.panel == 0 ? 1 : 0;
             visible: self.opacity > 0;
             animate opacity { duration: 400ms; }
+            animate y { duration: 300ms; easing: ease-out; }
             code: root.qr;
             size: Metrics.u * 5;
             title: "Add songs";
-            // Three short lines keep the card narrow, so the next song
-            // beside the buttons has room.
             subtitle: "Scan with\nyour phone\non this Wi-Fi";
-            // Over the visuals Skia redraws the screen every frame: keep
-            // this card, which never changes, as one cached picture.
             cache-rendering-hint: true;
         }
     }
@@ -1745,22 +1890,11 @@ export component App inherits Window {
         font-size: Metrics.u * 1.2;
     }
 
-    // TOP BAR
+    // TOP BAR (browse, search, library, collection, and nothing playing;
+    // now playing keeps its own unified top bar inside `stage`).
 
-    if root.page == 0: Rectangle {
+    if root.tabs-visible && root.page != 0: Rectangle {
         y: 0;
-        height: Metrics.u * 8;
-        background: @linear-gradient(180deg, #000000b0 0%, #00000000 100%);
-        opacity: root.controls-shown ? 1 : 0;
-        visible: self.opacity > 0;
-        animate opacity { duration: 280ms; }
-    }
-
-    if root.tabs-visible: Rectangle {
-        y: root.controls-shown ? 0 : -self.height;
-        opacity: root.controls-shown ? 1 : 0;
-        visible: self.opacity > 0;
-        animate y, opacity { duration: 320ms; easing: ease-out; }
         height: Metrics.u * 5.4;
         HorizontalLayout {
             padding-left: Metrics.safe-x;

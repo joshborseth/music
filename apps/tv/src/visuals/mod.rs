@@ -89,8 +89,10 @@ pub struct Stage {
     /// it shows in place of the scenes when it can.
     pub film: Option<Arc<FilmSource>>,
     pub playing: bool,
-    /// The lyrics show on the right, beside the song.
-    pub side: bool,
+    /// Cinema subtitles are showing along the bottom.
+    pub subtitles: bool,
+    /// Full lyrics are showing in the center.
+    pub full_lyrics: bool,
 }
 
 /// A frame read back from the screen: RGBA, top row first.
@@ -545,8 +547,9 @@ impl State {
             }
         };
         self.shade = Shade {
-            side: toward(self.shade.side, stage.side),
-            centre: toward(self.shade.centre, !stage.side),
+            top: toward(self.shade.top, true),
+            subtitles: toward(self.shade.subtitles, stage.subtitles),
+            full_lyrics: toward(self.shade.full_lyrics, stage.full_lyrics),
         };
         let song = stage
             .analysis

@@ -85,22 +85,26 @@ impl View {
     }
 }
 
-/// "Playing from" over the song: the kind, named as the phone's player names
-/// it, and the title, a search's in quotes.
-pub fn playing_from_line(from: &PlayingFrom) -> (String, String) {
-    let kind = match from.kind {
-        PlayingFromKind::Album => "ALBUM",
-        PlayingFromKind::Playlist | PlayingFromKind::MyPlaylist => "PLAYLIST",
-        PlayingFromKind::Artist => "ARTIST",
-        PlayingFromKind::Mix => "MIX",
-        PlayingFromKind::Radio => "RADIO",
-        PlayingFromKind::Search => "SEARCH",
+/// The top bar's line under the title: the artists, then the album, or
+/// what the queue plays from when that isn't the song's own album ("From
+/// Chill Mix", "From “daft punk”").
+pub fn top_bar_subtitle(artists: &str, album: Option<&str>, from: Option<&PlayingFrom>) -> String {
+    let album = album.filter(|album| !album.is_empty());
+    let context = match from {
+        Some(from) if from.kind == PlayingFromKind::Album && Some(from.title.as_str()) == album => {
+            album.map(str::to_owned)
+        }
+        Some(from) if from.kind == PlayingFromKind::Search => {
+            Some(format!("From “{}”", from.title))
+        }
+        Some(from) if !from.title.is_empty() => Some(format!("From {}", from.title)),
+        _ => album.map(str::to_owned),
     };
-    let title = match from.kind {
-        PlayingFromKind::Search => format!("“{}”", from.title),
-        _ => from.title.clone(),
-    };
-    (format!("PLAYING FROM {kind}"), title)
+    match (artists.is_empty(), context) {
+        (false, Some(context)) => format!("{artists}  ·  {context}"),
+        (true, Some(context)) => context,
+        (_, None) => artists.to_owned(),
+    }
 }
 
 /// `m:ss`, or `h:mm:ss` past an hour.
@@ -149,24 +153,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn says_what_the_queue_plays_from() {
+    fn the_top_bar_names_the_album_or_what_the_queue_plays_from() {
         let from = |kind, title: &str| PlayingFrom {
             kind,
             title: title.into(),
             id: "id".into(),
         };
+        let album = Some("Discovery");
         assert_eq!(
-            playing_from_line(&from(PlayingFromKind::Album, "Discovery")),
-            ("PLAYING FROM ALBUM".into(), "Discovery".into())
+            top_bar_subtitle("Daft Punk", album, None),
+            "Daft Punk  ·  Discovery"
         );
         assert_eq!(
-            playing_from_line(&from(PlayingFromKind::MyPlaylist, "Liked Songs")),
-            ("PLAYING FROM PLAYLIST".into(), "Liked Songs".into())
+            top_bar_subtitle(
+                "Daft Punk",
+                album,
+                Some(&from(PlayingFromKind::Album, "Discovery"))
+            ),
+            "Daft Punk  ·  Discovery"
         );
         assert_eq!(
-            playing_from_line(&from(PlayingFromKind::Search, "daft punk")),
-            ("PLAYING FROM SEARCH".into(), "“daft punk”".into())
+            top_bar_subtitle(
+                "Daft Punk",
+                album,
+                Some(&from(PlayingFromKind::MyPlaylist, "Liked Songs"))
+            ),
+            "Daft Punk  ·  From Liked Songs"
         );
+        assert_eq!(
+            top_bar_subtitle(
+                "Daft Punk",
+                None,
+                Some(&from(PlayingFromKind::Search, "daft punk"))
+            ),
+            "Daft Punk  ·  From “daft punk”"
+        );
+        assert_eq!(top_bar_subtitle("Daft Punk", Some(""), None), "Daft Punk");
+        assert_eq!(top_bar_subtitle("", album, None), "Discovery");
     }
 
     #[test]

@@ -166,13 +166,15 @@ struct Slot {
 }
 
 /// How much of each shade the app's words need shows, 0 to 1: see
-/// `present.glsl`.
+/// `helpers.glsl`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Shade {
-    /// The band behind the lyrics on the right.
-    pub side: f32,
-    /// The pool behind the song alone in the middle.
-    pub centre: f32,
+    /// The shallow strip along the top bar.
+    pub top: f32,
+    /// The shallow band along the bottom for cinema subtitles.
+    pub subtitles: f32,
+    /// The centered box for full lyrics.
+    pub full_lyrics: f32,
 }
 
 /// How a frame shows the film (`Renderer::film_frame`).
@@ -992,17 +994,9 @@ impl Renderer {
                 set_vec2(gl, film, "uRes", width as f32, height as f32);
                 set_f32(gl, film, "uMix", look.mix.clamp(0.0, 1.0));
                 set_f32(gl, film, "uKeep", look.fade);
-                set_f32(gl, film, "uSide", look.shade.side);
-                set_f32(gl, film, "uCentre", look.shade.centre);
-                // As `compose` sets it, at the screen's size.
-                let reach = 0.3 * (width as f32).hypot(height as f32);
-                set_vec2(
-                    gl,
-                    film,
-                    "uPool",
-                    width as f32 / reach,
-                    height as f32 / reach,
-                );
+                set_f32(gl, film, "uTop", look.shade.top);
+                set_f32(gl, film, "uSubtitles", look.shade.subtitles);
+                set_f32(gl, film, "uFullLyrics", look.shade.full_lyrics);
                 fullscreen(gl);
             }
             gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
@@ -1199,13 +1193,9 @@ impl Renderer {
             // The fade in; the words' shade is only where they are
             // (`final.glsl`).
             set_f32(gl, program, "uKeep", fade);
-            set_f32(gl, program, "uSide", shade.side);
-            set_f32(gl, program, "uCentre", shade.centre);
-            // Slint's radial gradient reaches half the diagonal; the pool
-            // behind the song fades out at 60% of that.
-            let (wide, tall) = (picture.width as f32, picture.height as f32);
-            let reach = 0.3 * wide.hypot(tall);
-            set_vec2(gl, program, "uPool", wide / reach, tall / reach);
+            set_f32(gl, program, "uTop", shade.top);
+            set_f32(gl, program, "uSubtitles", shade.subtitles);
+            set_f32(gl, program, "uFullLyrics", shade.full_lyrics);
             fullscreen(gl);
             self.picture_drawn = true;
             if moshing {
