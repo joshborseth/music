@@ -13,8 +13,12 @@
 //! external texture without a copy (`film.glsl`).
 //!
 //! The UI thread says which frame the next refresh shows (`Pacer`: one
-//! frame a refresh, at 60 fps on a 60 Hz screen, dropping or repeating one
-//! only when the song's clock drifts); the decoder keeps a few frames
+//! frame a refresh, counted by `Refreshes` from the frames' start times,
+//! against `FilmClock`, the song's clock smoothed through the jumps the
+//! play clock makes as it re-anchors; it drops or repeats a frame only when
+//! that clock drifts away, or the screen's rate differs from the film's),
+//! and hands it over only once this refresh's frame has latched, so the
+//! decoder never releases a frame early. The decoder keeps a few frames
 //! ahead and releases each one when its turn comes (`Schedule`), so a
 //! pause holds the frame and a seek restarts from the keyframe before it.
 //! `FilmShow` decides when the film shows (`Takeover`): live scenes first,
