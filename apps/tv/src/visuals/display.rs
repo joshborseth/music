@@ -10,6 +10,15 @@
 //! log. None of this asks the GPU driver for timer queries, which blank the
 //! TV's Mali (#80): the times come from the platform's own fences.
 //!
+//! Where the GPU's time goes comes from fences too
+//! (`EGL_ANDROID_native_fence_sync`): each frame marks the point after the
+//! film's texture update, before anything of ours is drawn (`Timing::mark`),
+//! and the kernel says when the GPU passed it. From the mark to the GPU's
+//! finish is the frame's own drawing, the visuals and the UI; from the
+//! previous frame's finish (or the mark, if later) to the mark passing is
+//! time the GPU spent held up by something not ours: the video decoder's
+//! frame not ready yet, or another app (the compositor) on the GPU.
+//!
 //! The refresh rate itself comes from the compositor's interval when it
 //! says, else from Android's display, else 60 Hz is assumed. The film's
 //! pacing (`film.rs`), the sizing's idea of a late frame (`sizing.rs`), and
@@ -102,6 +111,64 @@ pub struct FrameTimes {
     pub shown: Option<i64>,
     /// The compositor drew it with the GPU (no hardware overlay).
     pub composed_on_gpu: bool,
+    /// When the frame's mark was flushed on the CPU (`Timing::mark`)...
+    pub marked: Option<i64>,
+    /// ...and when the GPU passed it.
+    pub mark_passed: Option<i64>,
+    /// The film showed alone, no live scene drawn.
+    pub film_alone: bool,
+}
+
+/// Tenths of a millisecond kept apart, for times of a few milliseconds;
+/// longer than `SPREAD_MS` goes in the last.
+const SPREAD_MS: usize = 50;
+
+/// How a time a frame was spread, by tenths of a millisecond.
+#[derive(Debug, Clone)]
+struct Spread {
+    tenths: Vec<u32>,
+}
+
+impl Default for Spread {
+    fn default() -> Self {
+        Self {
+            tenths: vec![0; SPREAD_MS * 10 + 1],
+        }
+    }
+}
+
+impl Spread {
+    fn add(&mut self, nanos: i64) {
+        let tenths = (nanos.max(0) as f64 / 1e5).round() as usize;
+        let last = self.tenths.len() - 1;
+        self.tenths[tenths.min(last)] += 1;
+    }
+
+    /// The milliseconds at `share` (0 to 1) of the count.
+    fn at(&self, share: f64) -> Option<f64> {
+        let total: u32 = self.tenths.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        let want = (f64::from(total) * share).ceil().max(1.0) as u32;
+        let mut seen = 0;
+        self.tenths
+            .iter()
+            .position(|count| {
+                seen += count;
+                seen >= want
+            })
+            .map(|tenths| tenths as f64 / 10.0)
+    }
+
+    /// "4.2 ms (6.0 at the 90th percentile)", if any frame counted.
+    fn line(&self) -> Option<String> {
+        Some(format!(
+            "{:.1} ms ({:.1} at the 90th)",
+            self.at(0.5)?,
+            self.at(0.9)?
+        ))
+    }
 }
 
 /// The frames on the screen since the last report.
@@ -114,11 +181,22 @@ pub struct ScreenStats {
     /// Frames the compositor never showed.
     unshown: u32,
     composed_on_gpu: u32,
+    /// Frames of the film alone, and of those, composed on the GPU.
+    film_frames: u32,
+    film_composed_on_gpu: u32,
+    /// The GPU's time drawing each frame, from its mark to its finish: of
+    /// the film alone, and of live scenes.
+    drawing_film: Spread,
+    drawing_live: Spread,
+    /// The GPU's time held up before each frame's mark passed.
+    held_up: Spread,
     /// Milliseconds from the UI's flush to the GPU's finish.
     gpu_after_flush: [u32; HISTOGRAM_MS + 1],
     /// Milliseconds from a frame's start to the screen.
     latency: [u32; HISTOGRAM_MS + 1],
     last_shown: Option<i64>,
+    /// When the GPU finished the frame counted last.
+    last_gpu_done: Option<i64>,
 }
 
 impl Default for ScreenStats {
@@ -128,9 +206,15 @@ impl Default for ScreenStats {
             held: [0; 3],
             unshown: 0,
             composed_on_gpu: 0,
+            film_frames: 0,
+            film_composed_on_gpu: 0,
+            drawing_film: Spread::default(),
+            drawing_live: Spread::default(),
+            held_up: Spread::default(),
             gpu_after_flush: [0; HISTOGRAM_MS + 1],
             latency: [0; HISTOGRAM_MS + 1],
             last_shown: None,
+            last_gpu_done: None,
         }
     }
 }
@@ -161,8 +245,33 @@ impl ScreenStats {
         if frame.composed_on_gpu {
             self.composed_on_gpu += 1;
         }
+        if frame.film_alone {
+            self.film_frames += 1;
+            if frame.composed_on_gpu {
+                self.film_composed_on_gpu += 1;
+            }
+        }
         if let (Some(flushed), Some(done)) = (frame.flushed, frame.gpu_done) {
             add_ms(&mut self.gpu_after_flush, done - flushed);
+        }
+        if let (Some(marked), Some(passed)) = (frame.marked, frame.mark_passed) {
+            // Held up: from when the GPU could have passed the mark (our
+            // last frame finished and the mark was sent) to when it did.
+            let free = self.last_gpu_done.map_or(marked, |done| done.max(marked));
+            self.held_up.add(passed - free);
+            if let (Some(flushed), Some(done)) = (frame.flushed, frame.gpu_done) {
+                // Drawing starts once the mark passed and the rest is sent
+                // (the UI's flush, near enough).
+                let drawing = if frame.film_alone {
+                    &mut self.drawing_film
+                } else {
+                    &mut self.drawing_live
+                };
+                drawing.add(done - passed.max(flushed));
+            }
+        }
+        if frame.gpu_done.is_some() {
+            self.last_gpu_done = frame.gpu_done;
         }
         let Some(shown) = frame.shown else {
             self.unshown += 1;
@@ -182,9 +291,10 @@ impl ScreenStats {
     /// The line for the server's log, if any frame came back, and start
     /// over.
     pub fn take_line(&mut self, refresh: Refresh, source: Source) -> Option<String> {
-        let last_shown = self.last_shown;
+        let (last_shown, last_gpu_done) = (self.last_shown, self.last_gpu_done);
         let stats = std::mem::take(self);
         self.last_shown = last_shown;
+        self.last_gpu_done = last_gpu_done;
         let summary = stats.summary(refresh)?;
         Some(format!(
             "screen {:.2} Hz ({}): {summary}",
@@ -232,21 +342,46 @@ impl ScreenStats {
                 "{median} ms from a frame's start to the screen ({high} at the 90th)"
             ));
         }
-        parts.push(format!(
+        let mut drawing = Vec::new();
+        if let Some(line) = self.drawing_film.line() {
+            drawing.push(format!("the film alone {line}"));
+        }
+        if let Some(line) = self.drawing_live.line() {
+            drawing.push(format!("live scenes {line}"));
+        }
+        if !drawing.is_empty() {
+            parts.push(format!("GPU drawing a frame: {}", drawing.join(", ")));
+        }
+        if let Some(line) = self.held_up.line() {
+            parts.push(format!(
+                "GPU held up {line} before a frame (the decoder, or another app on the GPU)"
+            ));
+        }
+        let mut composed = format!(
             "composed on the GPU {:.0}%",
             share(self.composed_on_gpu, self.frames)
-        ));
+        );
+        if self.film_frames > 0 {
+            composed.push_str(&format!(
+                " (the film alone {:.0}% of {} frames)",
+                share(self.film_composed_on_gpu, self.film_frames),
+                self.film_frames
+            ));
+        }
+        parts.push(composed);
         Some(parts.join("; "))
     }
 }
 
 /// A frame drawn, waiting for its times.
-#[derive(Debug, Clone, Copy)]
 struct Pending {
     id: u64,
     times: FrameTimes,
     /// Frames drawn since.
     age: usize,
+    /// The fence of its mark (`Timing::mark`), if it has one.
+    #[cfg(target_os = "android")]
+    fence: Option<egl::Fence>,
 }
 
 /// The screen's timing, as far as this device tells it.
@@ -255,6 +390,9 @@ pub struct Timing {
     source: Source,
     #[cfg(target_os = "android")]
     egl: Option<egl::Timestamps>,
+    /// Fences to mark each frame with, where the frame times are on too.
+    #[cfg(target_os = "android")]
+    fences: Option<egl::Fences>,
     pending: VecDeque<Pending>,
     stats: ScreenStats,
     /// A bench step's own count, while one is measured (`bench.rs`).
@@ -301,6 +439,8 @@ impl Default for Timing {
             source: Source::Assumed,
             #[cfg(target_os = "android")]
             egl: None,
+            #[cfg(target_os = "android")]
+            fences: None,
             pending: VecDeque::new(),
             stats: ScreenStats::default(),
             bench: None,
@@ -348,6 +488,7 @@ impl Timing {
                 self.source = Source::Display;
             }
             self.egl = egl::Timestamps::new();
+            self.fences = self.egl.as_ref().and_then(|_| egl::Fences::new());
             self.read_interval();
         }
         let times = if self.has_times() {
@@ -355,8 +496,13 @@ impl Timing {
         } else {
             "no frame times from the compositor"
         };
+        let fences = if self.has_fences() {
+            ", the GPU's fences on"
+        } else {
+            ""
+        };
         format!(
-            "visuals: screen {:.2} Hz ({}), {times}",
+            "visuals: screen {:.2} Hz ({}), {times}{fences}",
             self.refresh.hz(),
             self.source.label()
         )
@@ -367,8 +513,20 @@ impl Timing {
         #[cfg(target_os = "android")]
         {
             self.egl = None;
+            self.fences = None;
         }
         self.pending.clear();
+    }
+
+    fn has_fences(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.fences.is_some()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
     }
 
     fn has_times(&self) -> bool {
@@ -405,12 +563,14 @@ impl Timing {
             }
             let refresh = self.refresh;
             // The oldest first, so the screen's frames count in order.
-            while let Some(frame) = self.pending.front().copied() {
+            while let Some(frame) = self.pending.front() {
                 if frame.age < ASK_AFTER {
                     break;
                 }
                 match egl.times(frame.id, frame.times) {
-                    Some(times) => {
+                    Some(mut times) => {
+                        // The GPU finished the frame, so it passed the mark.
+                        times.mark_passed = frame.fence.as_ref().and_then(egl::Fence::passed);
                         if let Some(shown) = times.shown {
                             self.latencies.add((shown - times.began) as f64 / 1e9);
                         }
@@ -434,12 +594,49 @@ impl Timing {
                         ..FrameTimes::default()
                     },
                     age: 0,
+                    fence: None,
                 });
             }
             self.interval_in = self.interval_in.saturating_sub(1);
             if self.interval_in == 0 {
                 self.read_interval();
             }
+        }
+    }
+
+    /// Mark the frame begun last at this point of its GL commands, which
+    /// `flush` sends to the GPU: the kernel says when the GPU passes it.
+    /// Put it where a flush costs nothing (the film's texture update has
+    /// just flushed, or nothing is drawn yet).
+    pub fn mark(&mut self, flush: impl FnOnce()) {
+        #[cfg(target_os = "android")]
+        {
+            let Some(fences) = &self.fences else {
+                return;
+            };
+            let Some(frame) = self.pending.back_mut() else {
+                return;
+            };
+            if frame.age != 0 || frame.fence.is_some() {
+                return;
+            }
+            frame.fence = fences.mark(flush);
+            if frame.fence.is_some() {
+                frame.times.marked = Some(monotonic_nanos());
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = flush;
+        }
+    }
+
+    /// Whether the frame begun last shows the film alone.
+    pub fn film_alone(&mut self, alone: bool) {
+        if let Some(frame) = self.pending.back_mut()
+            && frame.age == 0
+        {
+            frame.times.film_alone = alone;
         }
     }
 
@@ -553,6 +750,150 @@ mod egl {
                 log::warn!("{error}");
                 None
             }
+        }
+    }
+
+    const EGL_SYNC_NATIVE_FENCE_ANDROID: u32 = 0x3144;
+    const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: Int = 0x3145;
+    const EGL_NO_NATIVE_FENCE_FD_ANDROID: Int = -1;
+    const EGL_NONE: Int = 0x3038;
+    const FENCE_EXTENSION: &str = "EGL_ANDROID_native_fence_sync";
+
+    type Sync = *mut c_void;
+    type CreateSync = unsafe extern "C" fn(Display, u32, *const Int) -> Sync;
+    type DestroySync = unsafe extern "C" fn(Display, Sync) -> Boolean;
+    type DupFence = unsafe extern "C" fn(Display, Sync) -> Int;
+
+    fn has_extension(display: Display, name: &str) -> bool {
+        // SAFETY: a plain query of a live display.
+        let extensions = unsafe { eglQueryString(display, EGL_EXTENSIONS) };
+        !extensions.is_null()
+            && unsafe { CStr::from_ptr(extensions) }
+                .to_string_lossy()
+                .split(' ')
+                .any(|known| known == name)
+    }
+
+    /// Native fences: points in the GL commands whose passing the kernel
+    /// times.
+    pub struct Fences {
+        display: Display,
+        create: CreateSync,
+        destroy: DestroySync,
+        dup: DupFence,
+    }
+
+    impl Fences {
+        pub fn new() -> Option<Self> {
+            // SAFETY: a plain query of the current context's display.
+            let display = unsafe { eglGetCurrentDisplay() };
+            if display.is_null() || !has_extension(display, FENCE_EXTENSION) {
+                return None;
+            }
+            Some(Self {
+                display,
+                create: proc(c"eglCreateSyncKHR")?,
+                destroy: proc(c"eglDestroySyncKHR")?,
+                dup: proc(c"eglDupNativeFenceFDANDROID")?,
+            })
+        }
+
+        /// A fence at this point of the commands, sent with `flush`.
+        pub fn mark(&self, flush: impl FnOnce()) -> Option<Fence> {
+            let attributes = [
+                EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+                EGL_NO_NATIVE_FENCE_FD_ANDROID,
+                EGL_NONE,
+            ];
+            // SAFETY: the current display, a list ended by EGL_NONE; the
+            // fence's file exists once the commands are flushed.
+            unsafe {
+                let sync = (self.create)(
+                    self.display,
+                    EGL_SYNC_NATIVE_FENCE_ANDROID,
+                    attributes.as_ptr(),
+                );
+                if sync.is_null() {
+                    return None;
+                }
+                flush();
+                let fd = (self.dup)(self.display, sync);
+                (self.destroy)(self.display, sync);
+                (fd >= 0).then_some(Fence(fd))
+            }
+        }
+    }
+
+    /// A native fence's file, closed when dropped.
+    #[derive(Debug)]
+    pub struct Fence(i32);
+
+    /// `struct sync_fence_info` (`linux/sync_file.h`).
+    #[repr(C)]
+    struct FenceInfo {
+        obj_name: [u8; 32],
+        driver_name: [u8; 32],
+        status: i32,
+        flags: u32,
+        timestamp_ns: u64,
+    }
+
+    /// `struct sync_file_info`.
+    #[repr(C)]
+    struct FileInfo {
+        name: [u8; 32],
+        status: i32,
+        flags: u32,
+        num_fences: u32,
+        pad: u32,
+        sync_fence_info: u64,
+    }
+
+    /// `SYNC_IOC_FILE_INFO`: `_IOWR('>', 4, struct sync_file_info)`.
+    const SYNC_IOC_FILE_INFO: u32 =
+        (3 << 30) | ((std::mem::size_of::<FileInfo>() as u32) << 16) | ((b'>' as u32) << 8) | 4;
+    /// The most fences one file is read for.
+    const MOST_FENCES: usize = 8;
+
+    impl Fence {
+        /// When the GPU passed it, in nanoseconds of the monotonic clock;
+        /// `None` while it hasn't or if the kernel doesn't say.
+        pub fn passed(&self) -> Option<i64> {
+            // SAFETY: zeroed C structs the kernel fills; the array holds
+            // as many fences as it is told.
+            unsafe {
+                let mut fences: [FenceInfo; MOST_FENCES] = std::mem::zeroed();
+                let mut info: FileInfo = std::mem::zeroed();
+                if libc::ioctl(self.0, SYNC_IOC_FILE_INFO as _, &raw mut info) != 0
+                    || info.status != 1
+                {
+                    return None;
+                }
+                let count = info.num_fences as usize;
+                if count == 0 || count > MOST_FENCES {
+                    return None;
+                }
+                info = std::mem::zeroed();
+                info.num_fences = count as u32;
+                info.sync_fence_info = fences.as_mut_ptr() as u64;
+                if libc::ioctl(self.0, SYNC_IOC_FILE_INFO as _, &raw mut info) != 0 {
+                    return None;
+                }
+                fences[..count]
+                    .iter()
+                    .map(|fence| (fence.status == 1).then_some(fence.timestamp_ns as i64))
+                    .collect::<Option<Vec<_>>>()?
+                    .into_iter()
+                    .max()
+                    .filter(|nanos| *nanos > 0)
+            }
+        }
+    }
+
+    impl Drop for Fence {
+        fn drop(&mut self) {
+            // SAFETY: the file is ours alone.
+            unsafe { libc::close(self.0) };
         }
     }
 
@@ -710,6 +1051,7 @@ mod tests {
             gpu_done: Some(began + 10 * MS),
             shown,
             composed_on_gpu: false,
+            ..FrameTimes::default()
         }
     }
 
@@ -750,6 +1092,57 @@ mod tests {
         assert!(line.contains("frames held 1 refresh"), "{line}");
         assert!(line.contains("; 10 drawn but never shown"), "{line}");
         assert!(stats.held == [0; 3]);
+    }
+
+    #[test]
+    fn the_gpus_drawing_and_holdups_are_told_apart() {
+        let refresh = Refresh::default();
+        let mut stats = ScreenStats::default();
+        let period = 16_666_667;
+        for index in 0..120i64 {
+            let began = index * period;
+            let film_alone = index < 60;
+            // Each frame marked 1 ms in and flushed at 6 ms. The film's
+            // frames wait 4 ms on the decoder past the mark, then draw
+            // 3 ms; the live ones pass the mark at once and draw 9 ms.
+            let marked = began + MS;
+            let (passed, drawing) = if film_alone {
+                (marked + 4 * MS, 3 * MS)
+            } else {
+                (marked, 9 * MS)
+            };
+            let flushed = began + 6 * MS;
+            stats.record(
+                FrameTimes {
+                    began,
+                    flushed: Some(flushed),
+                    gpu_done: Some(passed.max(flushed) + drawing),
+                    shown: Some(began + 3 * period),
+                    composed_on_gpu: film_alone && index % 2 == 0,
+                    marked: Some(marked),
+                    mark_passed: Some(passed),
+                    film_alone,
+                },
+                refresh,
+            );
+        }
+        let line = stats.take_line(refresh, Source::Compositor).unwrap();
+        assert!(
+            line.contains(
+                "GPU drawing a frame: the film alone 3.0 ms (3.0 at the 90th), \
+                 live scenes 9.0 ms (9.0 at the 90th)"
+            ),
+            "{line}"
+        );
+        // Half the frames held up 4 ms, the rest not at all.
+        assert!(
+            line.contains("GPU held up 0.0 ms (4.0 at the 90th) before a frame"),
+            "{line}"
+        );
+        assert!(
+            line.contains("composed on the GPU 25% (the film alone 50% of 60 frames)"),
+            "{line}"
+        );
     }
 
     #[test]
