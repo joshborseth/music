@@ -472,3 +472,49 @@ export const TvMontage = Schema.Struct({
   atlasPath: Schema.String,
 })
 export type TvMontage = typeof TvMontage.Type
+
+/**
+ * Where a song's film is: `Queued` waits its turn, `Rendering` is being
+ * made now and can already be played up to `readyFrames`, `Ready` is
+ * whole.
+ */
+export const TvFilmStatus = Schema.Literals(['Queued', 'Rendering', 'Ready'])
+export type TvFilmStatus = typeof TvFilmStatus.Type
+
+/**
+ * A song's film: the TV's own visuals, rendered ahead on the server's GPU
+ * (`apps/server/src/film/`), as a raw H.264 stream (Annex B, High profile,
+ * limited-range BT.709, no B-frames, an access unit delimiter before every
+ * frame, an IDR keyframe with its SPS and PPS every `keyframeEvery` frames
+ * from the first), `width` × `height` at `fps`, frame `n` showing the song
+ * at `n / fps` seconds. `frames` is how many it will have (null until its
+ * render starts), `readyFrames` how many are in the stream now (all of
+ * them once `Ready`), and `renderFps` how fast the render is going (null
+ * unless `Rendering`).
+ *
+ * `offsets` has where frames `offsetsFrom` to `readyFrames - 1` start in
+ * the stream, then where the last of them ends, so frame `n` is the bytes
+ * from `offsets[n - offsetsFrom]` up to `offsets[n - offsetsFrom + 1]`;
+ * empty when `offsetsFrom` is past `readyFrames`. Asked with `from=<n>`,
+ * the index starts at frame `n`, so a TV playing a film still rendering
+ * asks again for only the frames since. The stream is at `streamPath`, on
+ * this server; a new `engine` (the renderer and encoder that made it) or
+ * `render` (one run of them) is a different stream.
+ */
+export const TvFilm = Schema.Struct({
+  videoId: Schema.String,
+  status: TvFilmStatus,
+  engine: Schema.String,
+  render: Schema.String,
+  fps: Schema.Number,
+  width: Schema.Number,
+  height: Schema.Number,
+  keyframeEvery: Schema.Number,
+  frames: Schema.NullOr(Schema.Number),
+  readyFrames: Schema.Number,
+  renderFps: Schema.NullOr(Schema.Number),
+  offsetsFrom: Schema.Number,
+  offsets: Schema.Array(Schema.Number),
+  streamPath: Schema.String,
+})
+export type TvFilm = typeof TvFilm.Type

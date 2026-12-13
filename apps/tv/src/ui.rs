@@ -38,7 +38,9 @@ use crate::nav::{
 use crate::protocol::{Placement, RepeatMode};
 use crate::update::{self, UpdateStatus};
 use crate::view::{PlayClock, View, clock, playing_from_line};
-use crate::visuals::{Cover, Depth, MontageAtlas, Screenshot, Stage, Visuals};
+use crate::visuals::{
+    Cover, Depth, Fetch, FilmIndex, FilmSource, Merged, MontageAtlas, Screenshot, Stage, Visuals,
+};
 use crate::voice::VoiceEvent;
 use crate::{
     App, ButtonData, CardData, HintData, KeyData, LyricRowData, MenuItemData, RowData, ShelfData,
@@ -75,6 +77,11 @@ const DEPTH_TRIES: u32 = 6;
 /// still be making it), and at most this many times.
 const MONTAGE_RETRY: Duration = Duration::from_secs(10);
 const MONTAGE_TRIES: u32 = 6;
+/// A song's film still queued or rendering is asked about again this often
+/// (with only the frames since), so the TV can play it as it renders...
+const FILM_POLL: Duration = Duration::from_secs(1);
+/// ...and this much later when the server couldn't be reached.
+const FILM_RETRY: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
 const UP_NEXT: usize = 1;
 
@@ -278,6 +285,17 @@ struct SongMontage {
     pending: bool,
 }
 
+/// The film of one song (`visuals/film.rs`): its index as far as the
+/// server has said, growing while it renders.
+struct SongFilm {
+    video_id: String,
+    source: Option<Arc<FilmSource>>,
+    pending: bool,
+    next_ask: Instant,
+    /// The server said no film is coming (404): don't ask again.
+    gone: bool,
+}
+
 pub struct Ui {
     app: slint::Weak<App>,
     nav: Nav,
@@ -310,6 +328,8 @@ pub struct Ui {
     depth: Option<CoverDepth>,
     /// The montage of the song playing now, for the visuals.
     montage: Option<SongMontage>,
+    /// The films of the song playing now and of the one up next.
+    films: Vec<SongFilm>,
     capture_timer: Timer,
     ok_down: Option<Instant>,
     ok_held: bool,
@@ -378,6 +398,7 @@ impl Ui {
             analysis: None,
             depth: None,
             montage: None,
+            films: Vec::new(),
             capture_timer: Timer::default(),
             ok_down: None,
             ok_held: false,
@@ -899,12 +920,41 @@ impl Ui {
             .as_deref()
             .and_then(|url| self.depth_for(url));
         let montage = self.montage_for(&entry.track.video_id);
+        let film = self.film_for(&entry.track.video_id, true);
+        // The next song's film, asked for once so the server makes it
+        // ahead; only once this one's render has started, since the server
+        // renders what the TV asked for latest first.
+        let next = self
+            .nav
+            .session
+            .current
+            .and_then(|index| {
+                crate::protocol::following_index(
+                    self.nav.session.queue.len(),
+                    index,
+                    self.nav.session.repeat,
+                )
+            })
+            .and_then(|index| self.nav.session.queue.get(index))
+            .map(|next| next.track.video_id.clone());
+        let started = film
+            .as_ref()
+            .is_some_and(|film| film.index().status != catalog::FilmStatus::Queued);
+        if let Some(next) = &next
+            && started
+        {
+            self.film_for(next, false);
+        }
+        let current = entry.track.video_id.as_str();
+        self.films
+            .retain(|song| song.video_id == current || next.as_deref() == Some(&song.video_id));
         Some(Stage {
             entry_id: entry.entry_id,
             cover: self.current_cover(),
             depth,
             analysis,
             montage,
+            film,
             playing: self.nav.session.playing,
             side,
         })
@@ -1092,6 +1142,103 @@ impl Ui {
             Err(message) => {
                 log::info!("no montage of {video_id} yet: {message}");
                 song.next_try = Instant::now() + MONTAGE_RETRY * song.tries;
+            }
+        }
+        self.update_visuals();
+    }
+
+    /// The song's film, as far as the server has said, asking it when due:
+    /// once for a song up next, and (`follow`) for the song playing about
+    /// every second until the film is whole.
+    fn film_for(&mut self, video_id: &str, follow: bool) -> Option<Arc<FilmSource>> {
+        let now = Instant::now();
+        if !self.films.iter().any(|song| song.video_id == video_id) {
+            self.films.push(SongFilm {
+                video_id: video_id.to_owned(),
+                source: None,
+                pending: false,
+                next_ask: now,
+                gone: false,
+            });
+        }
+        let song = self
+            .films
+            .iter_mut()
+            .find(|song| song.video_id == video_id)?;
+        let from = match &song.source {
+            None => Some(0),
+            Some(source) if follow => {
+                let index = source.index();
+                index.wants_more().then(|| index.ask_from())
+            }
+            Some(_) => None,
+        };
+        let source = song.source.clone();
+        if let Some(from) = from
+            && !song.pending
+            && !song.gone
+            && now >= song.next_ask
+        {
+            song.pending = true;
+            let catalog = self.catalog.clone();
+            let wanted = video_id.to_owned();
+            let video_id = video_id.to_owned();
+            self.spawn(
+                async move { catalog.film(&wanted, from as u64).await },
+                move |ui, result| ui.on_film(&video_id, result),
+            );
+        }
+        source
+    }
+
+    fn on_film(&mut self, video_id: &str, result: Result<Option<catalog::TvFilm>, String>) {
+        let catalog = self.catalog.clone();
+        let runtime = self.runtime.clone();
+        let Some(song) = self.films.iter_mut().find(|song| song.video_id == video_id) else {
+            return;
+        };
+        song.pending = false;
+        song.next_ask = Instant::now() + FILM_POLL;
+        match result {
+            Ok(Some(film)) => match &song.source {
+                Some(source) => match source.index().merge(&film) {
+                    Merged::Grew => {}
+                    Merged::Replaced => log::info!(
+                        "film of {video_id}: a new render ({:?}, {} frames ready)",
+                        film.status,
+                        film.ready_frames
+                    ),
+                    Merged::Refused => {
+                        log::info!(
+                            "film of {video_id}: the index didn't fit; asking for all of it"
+                        );
+                    }
+                },
+                None => match FilmIndex::new(&film) {
+                    Some(index) => {
+                        log::info!(
+                            "film of {video_id}: {:?}, {} of {} frames ready",
+                            film.status,
+                            film.ready_frames,
+                            film.frames
+                                .map_or("?".to_owned(), |frames| frames.to_string())
+                        );
+                        // The fetcher thread reads through the app's runtime.
+                        let fetch: Fetch = Arc::new(move |path, start, end| {
+                            runtime.block_on(catalog.film_bytes(path, start, end))
+                        });
+                        song.source = Some(Arc::new(FilmSource::new(index, fetch)));
+                    }
+                    None => log::warn!("film of {video_id}: an index the TV can't read"),
+                },
+            },
+            Ok(None) => {
+                log::info!("no film is coming for {video_id}: live scenes");
+                song.gone = true;
+            }
+            Err(message) => {
+                log::info!("no film of {video_id} yet: {message}");
+                song.next_ask = Instant::now() + FILM_RETRY;
             }
         }
         self.update_visuals();

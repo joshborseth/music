@@ -3,6 +3,82 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         compile_java();
     }
+    if std::env::var_os("CARGO_FEATURE_FILM").is_some() {
+        film_version();
+    }
+}
+
+/// `music-film --version`: a hash over everything that decides a film's
+/// pictures (the visuals' code and shaders, the analysis's decoding, the
+/// scope and FFT), so a film rendered by a different engine never passes
+/// for the same one. Only with `--features film`.
+fn film_version() {
+    use std::path::{Path, PathBuf};
+
+    fn walk(path: &Path, files: &mut Vec<PathBuf>) {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).expect("read a folder").flatten() {
+                walk(&entry.path(), files);
+            }
+        } else {
+            files.push(path.to_owned());
+        }
+    }
+    let inputs = [
+        "src/visuals",
+        "src/visualizer.rs",
+        "src/audio/scope.rs",
+        "src/catalog.rs",
+    ];
+    let mut files = Vec::new();
+    for input in inputs {
+        println!("cargo:rerun-if-changed={input}");
+        walk(Path::new(input), &mut files);
+    }
+    // The TV's film player draws no film's pictures: a change to it must
+    // not make every film render again.
+    files.retain(|file| {
+        let path = file.to_string_lossy();
+        !(path.ends_with("visuals/film.rs")
+            || path.contains("visuals/film/")
+            || path.ends_with("shaders/film.glsl"))
+    });
+    files.sort();
+    // FNV-1a, 64 bits, over each file's path and bytes.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for file in files {
+        let path = file.to_string_lossy().into_owned();
+        for byte in path
+            .bytes()
+            .chain([0])
+            .chain(std::fs::read(&file).unwrap_or_default())
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    println!("cargo:rustc-env=MUSIC_FILM_VERSION={hash:016x}");
+
+    // Every shader file's embedded text, by name, for `--shaders`
+    // (`visuals/offline/shaders.rs`).
+    let dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/visuals/shaders");
+    let mut shaders: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("the shaders folder")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    shaders.sort();
+    let mut table = String::from("&[\n");
+    for path in shaders {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        table.push_str(&format!(
+            "    ({name:?}, include_str!({:?})),\n",
+            path.display().to_string()
+        ));
+    }
+    table.push_str("]\n");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("film_shaders.rs");
+    std::fs::write(out, table).expect("write the shader table");
 }
 
 /// Compile `java/VoiceSearch.java` into `classes.dex` in `OUT_DIR`, which

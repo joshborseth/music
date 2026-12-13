@@ -2,7 +2,12 @@
 // `float` is mediump, which a TV's GPU (Mali) runs at twice the rate of
 // highp. See common.glsl for what has to stay highp.
 
+// A film (`FILM`, rendered ahead on a desktop GPU) keeps highp throughout.
+#ifdef FILM
+precision highp float;
+#else
 precision mediump float;
+#endif
 
 in highp vec2 vUv;
 // At location 0, so a pass may add a second output (the datamosh does).

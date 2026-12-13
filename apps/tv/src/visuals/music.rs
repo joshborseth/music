@@ -57,8 +57,10 @@ const BRIGHTNESS_COLUMN: usize = SPECTRUM_COLUMNS + 7;
 pub const AHEAD_ROWS: usize = 128;
 pub const AHEAD_BEHIND: usize = 8;
 /// How far each semitone the key moves turns the colors, and each step
-/// round the circle of fifths a chord lies from the key, in turns.
-const KEY_TURN: f32 = 20.0 / 360.0;
+/// round the circle of fifths a chord lies from the key, in turns. Small
+/// enough that the colors stay the cover's: at 20 degrees a semitone, a
+/// key a third away (or a key heard wrong) turned a blue cover lime.
+const KEY_TURN: f32 = 6.0 / 360.0;
 const CHORD_TURN: f32 = 5.0 / 360.0;
 
 /// The section playing now, as the director needs it.

@@ -19,6 +19,8 @@
 # The TV app is rebuilt when apps/tv or the Cargo files changed since the
 # last deploy. The TV downloads it after the switch, and installs it only
 # when someone picks Install update in its Settings.
+# music-film, the server's renderer of the TV's films, is rebuilt with it
+# into dist/music-film; a failed build never fails the deploy.
 #
 # Deploys run one at a time and fetch after taking the lock, so a slower
 # deploy cannot replace a newer merge with older code.
@@ -71,6 +73,29 @@ if [ "$force_tv" = true ] ||
   ./scripts/build-tv-apk.sh
 fi
 
+# music-film, the renderer of the TV's films (apps/server/src/film/), builds
+# in the checkout too, when the TV's code changed or there is none yet. A
+# failed build leaves the last good one in dist/, or none: the server then
+# makes no films and the TV draws its scenes live. It never fails the deploy.
+if [ "$force_tv" = true ] ||
+  ! git cat-file -e "$previous_rev^{commit}" 2>/dev/null ||
+  ! git diff --quiet "$previous_rev" "$rev" -- apps/tv Cargo.toml Cargo.lock ||
+  [ ! -f dist/music-film ]; then
+  build_music_film() {
+    local target_dir
+    cargo build --release -p music-tv --features film --example music-film &&
+      target_dir="$(cargo metadata --format-version 1 --no-deps | jq -er .target_directory)" &&
+      mkdir -p dist &&
+      cp "$target_dir/release/examples/music-film" dist/music-film.partial &&
+      mv -f dist/music-film.partial dist/music-film
+  }
+  echo "Building music-film..."
+  if ! build_music_film; then
+    rm -f dist/music-film.partial
+    echo "music-film did not build; the release keeps the last one built, if any." >&2
+  fi
+fi
+
 release="$releases/$rev"
 staging="$release.partial"
 rm -rf "$staging"
@@ -106,6 +131,10 @@ mkdir -p "$release/dist"
 cp dist/music-tv.apk "$release/dist/music-tv.apk.partial"
 mv -f "$release/dist/music-tv.apk.partial" "$release/dist/music-tv.apk"
 cp dist/music-tv.build "$release/dist/music-tv.build"
+if [ -f dist/music-film ]; then
+  cp dist/music-film "$release/dist/music-film.partial"
+  mv -f "$release/dist/music-film.partial" "$release/dist/music-film"
+fi
 ln -sfn "$release" "$music_home/pending.new"
 mv -T "$music_home/pending.new" "$music_home/pending"
 exec 8>&-

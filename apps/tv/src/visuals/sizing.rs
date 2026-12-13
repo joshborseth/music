@@ -11,6 +11,15 @@
 //! Under the smallest size there is one more step: the scene is drawn every
 //! other frame (30 a second) while the screen and the app's words keep 60.
 //!
+//! A scene is also too large when its frames are merely slow: a GPU that
+//! needs 20 ms a frame gives a steady 50 a second, no single frame late
+//! enough to count, while the TV shows every fifth frame twice (a judder).
+//! A steady 60 at a smaller size looks better than more pixels at 50, so
+//! slow seconds shrink a scene too, down to `SLOW_SMALLEST` at most. Each
+//! such step must make frames quicker; when it doesn't (a 50 Hz screen, or
+//! the time going on the CPU), the scene goes back up and slowness no longer
+//! shrinks it.
+//!
 //! Frames are only counted while a scene shows alone; see `Renderer::pace`.
 
 /// Sizes to step through, from full down.
@@ -41,12 +50,30 @@ const GROW_AFTER: f32 = 10.0;
 /// doubles the wait, up to the longest.
 const RETRY_AFTER: f32 = 180.0;
 const RETRY_LONGEST: f32 = 1800.0;
+/// A second with fewer frames than this is slow (94% of 60): bad, as a
+/// second with late frames is, though only ever a step at a time.
+const SLOW_RATE: f32 = 0.94 * 60.0;
+/// Slowness shrinks a scene to this step (0.6 of full size) at most:
+/// smaller, the picture gets too soft for the frames it would win.
+const SLOW_SMALLEST: usize = 3;
+/// A step down for slowness must make frames at least this much quicker.
+const SLOW_GAIN: f32 = 0.03;
 
 /// What changed after a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     Shrank,
     Grew,
+    /// A step down for slowness made frames no quicker: back up a step.
+    Back,
+}
+
+/// A scene's frames since the last report (`Sizing::take_seen`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Seen {
+    pub frames: u32,
+    pub seconds: f32,
+    pub late: u32,
 }
 
 /// One scene's size.
@@ -64,8 +91,14 @@ pub struct Sizing {
     frames: u32,
     late: u32,
     bad_run: u32,
+    /// Slowness shrinks the scene only from steps above (larger than) this.
+    slow_limit: usize,
+    /// After a step down for slowness: the step it came from, and the
+    /// seconds a frame took there, to see whether the step helped.
+    trial: Option<(usize, f32)>,
     /// Whether the scene has shown at all, for the report.
     shown: bool,
+    seen: Seen,
 }
 
 impl Default for Sizing {
@@ -79,7 +112,10 @@ impl Default for Sizing {
             frames: 0,
             late: 0,
             bad_run: 0,
+            slow_limit: SLOW_SMALLEST,
+            trial: None,
             shown: false,
+            seen: Seen::default(),
         }
     }
 }
@@ -99,9 +135,19 @@ impl Sizing {
         self.shown
     }
 
+    /// This scene's frames since the last call, for the report.
+    pub fn take_seen(&mut self) -> Seen {
+        std::mem::take(&mut self.seen)
+    }
+
     /// Count a frame of this scene alone that took `dt` seconds.
     pub fn frame(&mut self, dt: f32) -> Option<Change> {
         self.shown = true;
+        self.seen.frames += 1;
+        self.seen.seconds += dt;
+        if dt > LATE {
+            self.seen.late += 1;
+        }
         if self.settle > 0.0 {
             self.settle -= dt;
             return None;
@@ -115,16 +161,36 @@ impl Sizing {
             return None;
         }
         let seconds = self.window;
-        let share = self.late as f32 / self.frames.max(1) as f32;
-        let bad = self.late >= BAD_LATE && share >= BAD_SHARE;
+        let frames = self.frames.max(1) as f32;
+        let share = self.late as f32 / frames;
+        let late = self.late >= BAD_LATE && share >= BAD_SHARE;
         self.window = 0.0;
         self.frames = 0;
         self.late = 0;
-        if bad {
+        // The first second after a step down for slowness: if frames came
+        // no quicker, the time goes elsewhere, and smaller only loses
+        // pixels. Back up, and slowness shrinks it no more.
+        let per_frame = seconds / frames;
+        if let Some((from, before)) = self.trial.take()
+            && per_frame > before * (1.0 - SLOW_GAIN)
+        {
+            self.slow_limit = from;
+            self.step = from;
+            self.settled();
+            return Some(Change::Back);
+        }
+        let slow = frames / seconds < SLOW_RATE && self.step < self.slow_limit;
+        if late || slow {
             self.clean = 0.0;
             self.bad_run += 1;
-            if share >= VERY_BAD_SHARE || self.bad_run >= BAD_RUN {
+            if late && (share >= VERY_BAD_SHARE || self.bad_run >= BAD_RUN) {
                 return self.shrink(if share >= MOSTLY_LATE { 2 } else { 1 });
+            }
+            if self.bad_run >= BAD_RUN {
+                let from = self.step;
+                let change = self.shrink(1);
+                self.trial = Some((from, per_frame));
+                return change;
             }
             return None;
         }
@@ -261,6 +327,75 @@ mod tests {
         assert_eq!(sizing.step, START + 1);
         run(&mut sizing, 125.0, 0);
         assert_eq!(sizing.step, START);
+    }
+
+    /// Run `seconds` of frames each `dt` long.
+    fn steady(sizing: &mut Sizing, seconds: f32, dt: f32) -> Vec<Change> {
+        let mut changes = Vec::new();
+        let mut time = 0.0;
+        while time < seconds {
+            time += dt;
+            changes.extend(sizing.frame(dt));
+        }
+        changes
+    }
+
+    #[test]
+    fn steady_slow_frames_shrink_it_until_it_keeps_60() {
+        // A GPU-bound TV: 7 ms a frame whatever the size, and 13 ms for
+        // the scene at 85%, less as it shrinks; never quicker than 60 Hz.
+        // At 85% that is 20 ms a frame, none late enough to count.
+        let mut sizing = Sizing::default();
+        let mut changes = Vec::new();
+        for _ in 0..120 {
+            let pixels = (sizing.scale() / SCALES[START]).powi(2);
+            let dt = (0.007 + 0.013 * pixels).max(ON_TIME);
+            changes.extend(steady(&mut sizing, 1.0, dt));
+        }
+        // 72% keeps 60; 100% was never tried, as 85% was slow from the
+        // start, and 85% waits minutes before it is tried again.
+        assert_eq!(changes, [Change::Shrank]);
+        assert_eq!(sizing.step, START + 1);
+        assert_eq!(sizing.slow_limit, SLOW_SMALLEST);
+    }
+
+    #[test]
+    fn slowness_never_shrinks_it_below_its_smallest_or_to_half_rate() {
+        let mut sizing = Sizing::default();
+        // Each step quicker than the last, but never 60.
+        for _ in 0..120 {
+            let dt = 0.024 - 0.001 * sizing.step as f32;
+            steady(&mut sizing, 1.0, dt);
+        }
+        assert_eq!(sizing.step, SLOW_SMALLEST);
+        assert!(!sizing.half_rate());
+    }
+
+    #[test]
+    fn a_50_hz_screen_tries_each_smaller_size_once_and_comes_back() {
+        // Every frame takes 20 ms whatever the size: smaller never helps.
+        let mut sizing = Sizing::default();
+        let mut changes = Vec::new();
+        for _ in 0..600 {
+            changes.extend(steady(&mut sizing, 1.0, 0.02));
+        }
+        // A step down that didn't help, back; it grows as a scene that
+        // keeps time does, and the same once more at full size; then
+        // nothing in ten minutes.
+        use Change::*;
+        assert_eq!(changes, [Shrank, Back, Grew, Shrank, Back]);
+        assert_eq!(sizing.scale(), 1.0);
+    }
+
+    #[test]
+    fn the_report_counts_frames_and_starts_over() {
+        let mut sizing = Sizing::default();
+        steady(&mut sizing, 2.0, ON_TIME);
+        sizing.frame(DROPPED);
+        let seen = sizing.take_seen();
+        assert!((120..=122).contains(&seen.frames), "{seen:?}");
+        assert_eq!(seen.late, 1);
+        assert_eq!(sizing.take_seen(), Seen::default());
     }
 
     #[test]

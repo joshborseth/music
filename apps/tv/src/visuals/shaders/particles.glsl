@@ -32,12 +32,12 @@ uint packColor(vec4 color) {
   return bytes.r | (bytes.g << 8) | (bytes.b << 16) | (bytes.a << 24);
 }
 
-vec4 unpackColor(uint packed) {
+vec4 unpackColor(uint bits) {
   return vec4(
-    float(packed & 255u),
-    float((packed >> 8) & 255u),
-    float((packed >> 16) & 255u),
-    float(packed >> 24)
+    float(bits & 255u),
+    float((bits >> 8) & 255u),
+    float((bits >> 16) & 255u),
+    float(bits >> 24)
   ) / 255.0;
 }
 

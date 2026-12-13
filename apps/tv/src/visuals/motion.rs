@@ -1,6 +1,5 @@
-//! Values a scene would otherwise work out again at every pixel: where Ink
-//! pours, how Tunnel and Terrain sway, how the picture shakes, and how the
-//! screen pass punches, glows, flashes, and darkens its corners. They change
+//! Values a shader would otherwise work out again at every pixel: how the
+//! picture shakes, and how the screen pass punches, glows, flashes, and darkens its corners. They change
 //! once a frame, so they are worked out here once a frame and sent as
 //! uniforms. A TV's GPU has no time to spare for the same sines a million
 //! times over.
@@ -8,73 +7,18 @@
 //! The lab (`apps/tv/visuals-lab/lab.ts`, `motion` and `screenLook`) works
 //! out the same values; keep the two in step.
 
-use std::f32::consts::PI;
-
 use super::music::Music;
 
-/// Ink's pourers.
-pub const POURERS: usize = 3;
-
-/// One frame's values for one scene showing (some depend on its seed).
+/// One frame's values for the scene showing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion {
-    /// Ink: each pourer's place, size, and how much it pours (`uPour`).
-    pub pour: [[f32; 4]; POURERS],
-    /// Tunnel: how it bends (x, y), and the cosine and sine of its spin
-    /// (`uTurn`).
-    pub turn: [f32; 4],
-    /// Terrain: the eye's x and height, and the cosine and sine of its
-    /// roll (`uFlight`).
-    pub flight: [f32; 4],
     /// The whole picture's shake as a drop builds (`uShake`).
     pub shake: [f32; 2],
 }
 
 impl Motion {
-    /// The values for a scene with look `seed`, in `music`'s frame.
-    pub fn new(music: &Music, seed: f32) -> Self {
-        let drive = music.drive;
-
-        // Ink: three pourers circling, each fed by its slice of the music.
-        let mut pour = [[0.0; 4]; POURERS];
-        for (index, pourer) in pour.iter_mut().enumerate() {
-            let i = index as f32;
-            let phase = drive * (0.21 + 0.07 * i) + i * 2.1 + seed * 5.0;
-            let level = music.bands[index];
-            let first = if index == 0 { 1.0 } else { 0.0 };
-            // The second pours on each snare and drifts with the tune, the
-            // third spits on each hi-hat.
-            let parts = &music.parts;
-            let (lifted, hits) = match index {
-                1 => (0.25 * (parts.melody - 0.5) * parts.lead, 0.25 * parts.snare),
-                2 => (0.0, 0.2 * parts.hat),
-                _ => (0.0, 0.0),
-            };
-            *pourer = [
-                0.55 * (phase * 1.3).sin(),
-                0.32 * phase.cos() + lifted,
-                0.025 + 0.05 * level + 0.06 * music.beat_pulse * first,
-                0.02 + 0.22 * level + 0.35 * music.kick * first + hits,
-            ];
-        }
-
-        let spin = drive * 0.05 + 0.15 * (music.beats * PI * 0.25).sin();
-        let turn = [
-            (drive * 0.23).sin() * 0.08,
-            (drive * 0.17).cos() * 0.08,
-            spin.cos(),
-            spin.sin(),
-        ];
-
-        let bob = 0.04 * music.beat_pulse * music.energy - 0.12 * music.drop;
-        let roll = 0.04 * (drive * 0.09).sin();
-        let flight = [
-            0.12 * (drive * 0.11).sin(),
-            0.62 + bob + 0.15 * music.tension,
-            roll.cos(),
-            roll.sin(),
-        ];
-
+    /// The values in `music`'s frame.
+    pub fn new(music: &Music) -> Self {
         // A drum fill rattles the picture, harder on its snares; a build
         // shakes it more and more toward its landing, which jolts it.
         let parts = &music.parts;
@@ -83,17 +27,20 @@ impl Motion {
             + parts.fill * 0.003 * (0.5 + parts.snare)
             + build * build * 0.012
             + land * land * 0.014;
+        // Each snare jolts the picture sideways, left and right in turn
+        // (the kick punches in instead), in all but calm music.
+        let way = if (music.beats * 0.5).floor().rem_euclid(2.0) < 1.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let jolt = 0.012 * parts.snare * parts.snare * smoothstep(0.3, 0.85, music.intensity) * way;
         let shake = [
-            (smooth_noise(music.time * 23.0) - 0.5) * shake,
+            (smooth_noise(music.time * 23.0) - 0.5) * shake + jolt,
             (smooth_noise(music.time * 27.0 + 57.0) - 0.5) * shake,
         ];
 
-        Self {
-            pour,
-            turn,
-            flight,
-            shake,
-        }
+        Self { shake }
     }
 }
 
@@ -115,25 +62,19 @@ pub struct Screen {
     pub split: f32,
     /// How strong the glow is (`uGlow`).
     pub glow: f32,
+    /// How saturated the grade makes the picture: 1 as it is, above 1
+    /// further from grey (`uSat`).
+    pub saturation: f32,
     /// The flash in the cover's color the moment a drop lands (`uFlash`).
     pub flash: [f32; 3],
     /// The vignette: where its dark starts and where it ends, from the
     /// middle out, and how dark its corners are, closing in as a drop
     /// builds, to tunnel vision before a landing (`uVignette`).
     pub vignette: [f32; 3],
-    /// How far the colors drain toward the cover's deep shade through a
-    /// build, 0 to 1 (`uCueDrain`).
-    pub drain: f32,
-    /// The inhale, the half beat before a landing: the picture all but
-    /// black, a silhouette, 0 to 1 (`uCueInhale`).
+    /// The inhale, the beat before a landing: the dark closes in on the
+    /// picture as an iris, down to a point of light, 0 to 1
+    /// (`uCueInhale`).
     pub inhale: f32,
-    /// The glitch layer: how much (rows and blocks torn sideways, the
-    /// colors split apart), a new random pattern each sixteenth note, and
-    /// how far the colors are posterized, each 0 to 1 (`uGlitch`,
-    /// `uGlitchSeed`, `uGlitchPosterize`).
-    pub glitch: f32,
-    pub glitch_seed: f32,
-    pub posterize: f32,
     /// True when the scene should not draw this frame, so its last frame
     /// repeats: a stutter, or the picture frozen while the music stops.
     pub hold: bool,
@@ -193,13 +134,11 @@ impl Screen {
             4.0
         };
         let quicken = (-(music.beats * rate).rem_euclid(1.0) * 5.0).exp() * build;
-        // The half beat before the landing: an inhale, the screen all but
-        // black, then the hit.
-        let half = 0.5 * beat;
-        let inhale = if coming && cue.until < half {
-            smoothstep(half, 0.55 * half, cue.until)
-                * (0.4 + 0.6 * cue.strength)
-                * (0.3 + 0.7 * wild)
+        // The beat before the landing: an inhale, the dark closing in on
+        // the picture to a point, then the hit. A small landing or a calm
+        // song's closes only part of the way.
+        let inhale = if coming && cue.until < beat {
+            (1.0 - cue.until / beat) * (0.4 + 0.6 * cue.strength) * (0.3 + 0.7 * wild)
         } else {
             0.0
         };
@@ -226,20 +165,11 @@ impl Screen {
             }
         }
 
-        // The glitch layer: a drum fill tears the picture, the build's
-        // last bar more and more, and the climax in bursts, on the last
-        // beat of each two bars and now and then on others.
-        let beat_index = music.beats.floor() as i64;
-        let burst = if beat_index.rem_euclid(8) == 7 || unit(beat_index as u32 ^ 0x9e37) < 0.18 {
-            (-(music.beats.rem_euclid(1.0)) * 2.5).exp()
-        } else {
-            0.0
-        };
+        // A drum fill and a build's last bar stutter (below); neither
+        // tears the picture, which read as a broken one.
         let fill = parts.fill * smoothstep(0.4, 0.8, music.intensity);
         let edge = last_bar * cue.strength;
-        let glitch = (fill * 0.55).max(edge * 0.85).max(climax * burst * 0.8) * (0.3 + 0.7 * wild);
         let sixteenth = (music.beats * 4.0).floor() as i64;
-        let posterize = (edge * edge * 0.8).max(climax * burst * 0.6) * wild;
         // The picture repeats a frame (the scene doesn't draw): frozen
         // while the music stops, every other eighth through a fill, and
         // every other sixteenth through a wild build's last bar.
@@ -258,39 +188,64 @@ impl Screen {
         // The kick, the drop, and the landing each lift the light and the
         // glow; together, as when a drop lands, they add up less, so the
         // picture keeps its colors instead of burning white for a beat.
-        let lifted = ease_over(0.4 * hit + 0.45 * drop + 0.5 * land, 0.8, 0.4);
-        let glowed = ease_over(0.8 * hit + 0.7 * drop + 0.6 * land, 1.0, 0.3);
+        // The wilder the part, the harder the kick: a calm part's beat
+        // nods as it always did. The kick lifts the light only a little:
+        // the scenes move with it, and a whole picture that brightens on
+        // every beat reads as a pump, not as the music.
+        let hard = smoothstep(0.5, 0.9, music.intensity);
+        let lifted = ease_over(
+            (0.1 + 0.08 * hard) * hit + 0.45 * drop + 0.5 * land,
+            0.8,
+            0.4,
+        );
+        let glowed = ease_over(0.45 * hit + 0.7 * drop + 0.6 * land, 1.0, 0.3);
+        // What the snare, the hi-hats, and the bass do, in all but calm
+        // music: the snare splits the colors (the kick punches), the hats
+        // shimmer in the glow, the bass breathes the picture in and out.
+        let lively = smoothstep(0.3, 0.85, music.intensity);
         Self {
             // Through a build the camera pushes in, pulsing faster; the
             // landing snaps it back and punches.
             punch: 1.0
-                - (0.05 * hit + 0.05 * drop + 0.16 * build + 0.025 * quicken + 0.07 * land) * big,
-            bulge: (0.08 * hit + 0.08 * drop * drop + 0.3 * land * land) * big,
+                - ((0.05 + 0.03 * hard) * hit
+                    + 0.05 * drop
+                    + 0.18 * build
+                    + 0.03 * quicken
+                    + 0.1 * land
+                    + 0.012 * parts.bass * parts.bass * lively)
+                    * big,
+            bulge: ((0.08 + 0.04 * hard) * hit + 0.08 * drop * drop + 0.4 * land * land) * big,
             lift: (1.0 + lifted + 0.35 * build + 0.3 * quicken) * held * big * (1.0 - strobe_dim),
-            // Each snare splits the colors a hair, in wild music.
-            split: (0.006 * drop * drop * drop
-                + 0.0015 * parts.snare * music.intensity
-                + 0.01 * land * land)
+            // Each snare splits the colors, in wild music; a landing only
+            // a little, since fine detail (a grid of windows, lace) turns
+            // to rainbow fringes under a wide split.
+            split: (0.0015 * drop * drop * drop
+                + 0.002 * parts.snare * lively
+                + 0.002 * land * land)
                 * big,
             // The glow swells a little on each new chord, and more each
             // time a part of the song comes back.
-            glow: (0.3 + 0.5 * music.energy + glowed + 0.15 * parts.chord_change)
+            glow: (0.35
+                + 0.5 * music.energy
+                + glowed
+                + 0.15 * parts.chord_change
+                + (0.15 * parts.hat + 0.2 * parts.bass) * lively)
                 * held
                 * big
                 * (1.0 + 0.1 * parts.repeat.min(3.0)),
+            // Always more vivid than the scenes draw it, more as the music
+            // gets loud, when a drop lands, and through a build, which
+            // heats up toward its landing.
+            saturation: 1.2 + 0.12 * music.energy + 0.15 * drop + 0.1 * climax + 0.15 * build,
             flash: color.map(|channel| (channel + 0.3 * (1.0 - channel)) * flash),
             // Tunnel vision through a build: the dark closes in from the
             // corners to all but the middle.
             vignette: [
-                (1.05 - 0.4 * tension - 0.25 * build).max(0.5),
-                (0.25 - 0.1 * tension - 0.12 * build).max(0.14),
-                (0.55 - 0.25 * tension - 0.25 * build).max(0.08),
+                (1.1 - 0.3 * tension - 0.1 * build).max(0.6),
+                (0.3 - 0.08 * tension - 0.05 * build).max(0.16),
+                (0.72 - 0.2 * tension - 0.15 * build).max(0.3),
             ],
-            drain: 0.75 * build,
             inhale,
-            glitch,
-            glitch_seed: unit(sixteenth as u32 ^ 0x51ed) as f32,
-            posterize,
             hold,
         }
     }
@@ -368,28 +323,6 @@ mod tests {
     }
 
     #[test]
-    fn the_tunnel_turns_and_terrain_flies_within_bounds() {
-        for step in 0..400 {
-            let motion = Motion::new(
-                &Music {
-                    drive: step as f32 * 0.37,
-                    beats: step as f32 * 0.21,
-                    ..music()
-                },
-                0.3,
-            );
-            let [x, y, cos, sin] = motion.turn;
-            assert!(x.abs() <= 0.08 && y.abs() <= 0.08);
-            assert!((cos * cos + sin * sin - 1.0).abs() < 1e-4);
-            assert!(
-                (0.4..0.9).contains(&motion.flight[1]),
-                "{:?}",
-                motion.flight
-            );
-        }
-    }
-
-    #[test]
     fn the_screen_punches_flashes_and_closes_in_with_the_drop() {
         let quiet = Screen::new(
             &Music {
@@ -405,7 +338,8 @@ mod tests {
         assert_eq!(quiet.lift, 1.0);
         assert_eq!(quiet.split, 0.0);
         assert_eq!(quiet.flash, [0.0; 3]);
-        assert_eq!(quiet.vignette, [1.05, 0.25, 0.55]);
+        assert_eq!(quiet.vignette, [1.1, 0.3, 0.72]);
+        assert!(quiet.saturation > 1.1);
         let landing = Screen::new(
             &Music {
                 drop: 1.0,
@@ -416,7 +350,7 @@ mod tests {
         );
         assert!(landing.punch < 0.93);
         assert!(landing.lift > 1.4);
-        assert!((landing.split - 0.006).abs() < 1e-6);
+        assert!((landing.split - 0.0015).abs() < 1e-6);
         // The cover's color, a third of the way to white.
         let expected = [1.0, 0.65, 0.3].map(|channel: f32| channel * 0.8);
         for (got, want) in landing.flash.iter().zip(expected) {
@@ -441,10 +375,13 @@ mod tests {
         };
         let (wild, calm) = (beat(0.95), beat(0.3));
         // A wild part's kick punches in by a few percent and lifts the
-        // light by a third; a calm part's by a third as much.
-        assert!(wild.punch < 0.965 && wild.lift > 1.3, "{wild:?}");
-        assert!(calm.punch > 0.985 && calm.lift < 1.1, "{calm:?}");
-        assert!(wild.glow > calm.glow + 0.3);
+        // light by a seventh; a calm part's hardly at all.
+        assert!(
+            wild.punch < 0.965 && wild.lift > 1.1 && wild.lift < 1.2,
+            "{wild:?}"
+        );
+        assert!(calm.punch > 0.985 && calm.lift < 1.05, "{calm:?}");
+        assert!(wild.glow > calm.glow + 0.2);
     }
 
     /// The music `until` seconds before a full-strength landing, eight
@@ -469,18 +406,20 @@ mod tests {
     }
 
     #[test]
-    fn a_build_pushes_in_drains_and_closes_in_then_inhales_and_lands() {
+    fn a_build_pushes_in_heats_up_and_closes_in_then_inhales_and_lands() {
         let color = [1.0, 0.5, 0.0];
         let quiet = Screen::new(&building(super::super::cues::FAR), color);
         let early = Screen::new(&building(12.0), color);
         let late = Screen::new(&building(2.0), color);
-        // The camera pushes in, the colors drain, the corners close in.
+        // The camera pushes in, the colors heat up, the corners close in.
         assert!(late.punch < early.punch && early.punch <= quiet.punch);
-        assert!(late.drain > 0.5 && early.drain < 0.1, "{late:?}");
+        assert!(late.saturation > early.saturation && early.saturation > quiet.saturation);
         assert!(late.vignette[2] < quiet.vignette[2] - 0.2);
         assert_eq!(late.inhale, 0.0);
-        // The last half beat: all but black.
-        let inhale = Screen::new(&building(0.1), color);
+        // The last beat: the dark closes in, all the way by the landing.
+        let closing = Screen::new(&building(0.25), color);
+        assert!(closing.inhale > 0.3 && closing.inhale < 0.7, "{closing:?}");
+        let inhale = Screen::new(&building(0.02), color);
         assert!(inhale.inhale > 0.9, "{inhale:?}");
         // The landing frame: a flash in the cover's color and a punch.
         let mut landed = building(super::super::cues::FAR);
@@ -495,17 +434,15 @@ mod tests {
     }
 
     #[test]
-    fn the_last_bar_glitches_and_stutters_and_a_ballad_barely_does() {
+    fn a_wild_builds_last_bar_stutters_and_a_ballads_does_not() {
         let wild = (0..32)
             .map(|step| Screen::new(&building(2.0 - (step + 1) as f32 / 16.0), [1.0; 3]))
             .collect::<Vec<_>>();
-        assert!(wild.iter().all(|look| look.glitch > 0.0));
         let held = wild.iter().filter(|look| look.hold).count();
         assert!((12..=20).contains(&held), "{held} of 32 frames held");
         let mut ballad = building(0.6);
         ballad.ceiling = super::super::music::intensity_ceiling(0.05);
-        let calm = Screen::new(&ballad, [1.0; 3]);
-        assert!(calm.glitch < wild[22].glitch * 0.5 && !calm.hold);
+        assert!(!Screen::new(&ballad, [1.0; 3]).hold);
     }
 
     #[test]
@@ -548,6 +485,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_snare_jolts_sideways_the_hats_shimmer_and_a_ballad_keeps_still() {
+        let snare = |beats: f32, intensity: f32| {
+            let mut frame = Music {
+                beats,
+                intensity,
+                tension: 0.0,
+                ..music()
+            };
+            frame.parts.snare = 1.0;
+            Motion::new(&frame).shake[0]
+        };
+        let quiet = |beats: f32| {
+            Motion::new(&Music {
+                beats,
+                tension: 0.0,
+                ..music()
+            })
+            .shake[0]
+        };
+        // The snares on two and four jolt one way, then the other.
+        assert!(snare(1.0, 0.9) - quiet(1.0) > 0.01);
+        assert!(snare(3.0, 0.9) - quiet(3.0) < -0.01);
+        assert!((snare(1.0, 0.2) - quiet(1.0)).abs() < 1e-6);
+        let mut hats = Music {
+            intensity: 0.9,
+            ..music()
+        };
+        let still = Screen::new(&hats, [1.0; 3]).glow;
+        hats.parts.hat = 1.0;
+        assert!(Screen::new(&hats, [1.0; 3]).glow > still + 0.1);
     }
 
     #[test]

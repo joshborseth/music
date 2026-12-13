@@ -53,10 +53,18 @@ glow = "0.18"
 [features]
 # Renders the screens to PNG files on a computer: see src/screenshots.rs.
 screenshots = ["slint/renderer-software", "slint/software-renderer-systemfonts"]
+# Renders a song's visuals ahead on this computer's GPU, headless through
+# EGL, for the TV to play as a video: see src/visuals/offline/mod.rs.
+film = []
 
 [[example]]
 name = "screens"
 required-features = ["screenshots"]
+
+[[example]]
+name = "music-film"
+path = "examples/music-film.rs"
+required-features = ["film"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"

@@ -19,12 +19,16 @@ mod coral;
 mod cues;
 mod diorama;
 mod director;
+/// The film player: plays a song's film from the server in place of the
+/// scenes (not the film renderer, which is `offline`).
+mod film;
 mod gpu;
 mod look;
 mod montage;
 mod motion;
 mod music;
 mod particles;
+mod scenes;
 mod sims;
 mod sizing;
 mod swarm;
@@ -32,6 +36,9 @@ mod transition;
 
 #[cfg(test)]
 mod lab;
+/// The film renderer, `music-film` (host only, `--features film`).
+#[cfg(feature = "film")]
+pub mod offline;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -42,6 +49,7 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, GraphicsAPI, RenderingState};
 
 pub use diorama::Depth;
+pub use film::{Fetch, FilmFrames, FilmIndex, FilmSource, Merged};
 pub use look::Cover;
 pub use montage::MontageAtlas;
 
@@ -49,7 +57,8 @@ use crate::App;
 use crate::catalog::Analysis;
 use crate::view::PlayClock;
 use director::{Director, Shot};
-use gpu::{Renderer, Shade};
+use film::FilmShow;
+use gpu::{FilmLook, Renderer, Shade};
 use music::{Listener, Song};
 
 /// Seconds the visuals take to fade in.
@@ -76,6 +85,9 @@ pub struct Stage {
     pub analysis: Option<Arc<Analysis>>,
     /// The song's own pictures (`montage.rs`), once loaded.
     pub montage: Option<Arc<MontageAtlas>>,
+    /// The song's film (`film.rs`), once the server has said where it is:
+    /// it shows in place of the scenes when it can.
+    pub film: Option<Arc<FilmSource>>,
     pub playing: bool,
     /// The lyrics show on the right, beside the song.
     pub side: bool,
@@ -106,11 +118,20 @@ struct State {
     capture: Option<Capture>,
     shade: Shade,
     pace: Pace,
+    /// When our part of the frame ended, for timing the UI's after it.
+    ui_from: Option<Instant>,
     scene_reports: SceneReports,
     shown_scene: Option<usize>,
     /// GL errors already sent to the server's log, so each goes once.
     errors_reported: Vec<(&'static str, u32)>,
+    /// The song's film, when it shows (`film.rs`).
+    film: FilmShow,
 }
+
+/// The longest a frame takes, in seconds, to fall in each of `Pace::spans`:
+/// on time at 60 Hz, slow (no frame dropped, but the GPU or CPU needs more
+/// than a vsync: a steady 50 fps lands here), one frame dropped, more.
+const SPANS: [f32; 3] = [0.0175, sizing::LATE, 0.042];
 
 /// How smoothly frames come, between two reports to the server.
 #[derive(Default)]
@@ -121,24 +142,58 @@ struct Pace {
     late: u32,
     worst: f32,
     reports: u32,
+    /// Frames by how long they took (`SPANS`, then longer).
+    spans: [u32; 4],
+    /// Seconds between frames, summed: the frame time on average.
+    seconds: f64,
+    /// CPU seconds inside our part of each frame (`State::draw`: the
+    /// director, uploads, every GL call of the visuals), summed, and the
+    /// most one frame took. The GPU runs behind; this is only its orders.
+    ours: f64,
+    ours_worst: f32,
+    /// CPU seconds Slint's UI took after us (Skia issuing the words and
+    /// controls), summed, and over how many frames.
+    ui: f64,
+    ui_frames: u32,
+    /// The song's film's frames as the screen showed them (`film.rs`).
+    film: FilmFrames,
 }
 
 impl Pace {
-    /// Count a frame that took `dt` seconds. Returns a line for the server
-    /// when one is due.
+    /// Add what the screen showed of the film since the last call.
+    fn film(&mut self, frames: FilmFrames) {
+        self.film.shown += frames.shown;
+        self.film.dropped += frames.dropped;
+        self.film.repeated += frames.repeated;
+    }
+
+    /// Slint's UI took `seconds` on the CPU after our part of a frame.
+    fn ui(&mut self, seconds: f32) {
+        self.ui += f64::from(seconds);
+        self.ui_frames += 1;
+    }
+
+    /// Count a frame that took `dt` seconds, `ours` of them in our part on
+    /// the CPU, at `now`. Returns a line for the server when one is due.
     fn frame(
         &mut self,
+        now: Instant,
         dt: f32,
+        ours: f32,
         size: (u32, u32),
         sizes: impl FnOnce() -> String,
     ) -> Option<String> {
-        let now = Instant::now();
         let since = *self.since.get_or_insert(now);
         self.frames += 1;
         if dt > sizing::LATE {
             self.late += 1;
         }
         self.worst = self.worst.max(dt);
+        let span = SPANS.iter().take_while(|longest| dt > **longest).count();
+        self.spans[span] += 1;
+        self.seconds += f64::from(dt);
+        self.ours += f64::from(ours);
+        self.ours_worst = self.ours_worst.max(ours);
         let due = if self.reports == 0 {
             FIRST_PACE_REPORT
         } else {
@@ -148,15 +203,44 @@ impl Pace {
         if elapsed < due {
             return None;
         }
-        let line = format!(
-            "visuals: {}×{} screen, {:.1} fps, {:.1}% of frames late, worst {:.0} ms; scenes at {}",
+        let frames = f64::from(self.frames.max(1));
+        let share = |count: u32| f64::from(count) * 100.0 / frames;
+        let ms = |seconds: f64| seconds * 1000.0;
+        let frame = self.seconds / frames;
+        let ours = self.ours / frames;
+        let ui = self.ui / f64::from(self.ui_frames.max(1));
+        // What the CPU didn't spend on us or the UI: mostly waiting for the
+        // GPU to free a buffer (the swap), so a GPU-bound TV shows it here.
+        let waiting = (frame - ours - ui).max(0.0);
+        let [on_time, slow, dropped, more] = self.spans;
+        let mut line = format!(
+            "visuals: {}×{} screen, {:.1} fps, {:.1}% of frames late, worst {:.0} ms; \
+             frames {:.0}% on time, {:.0}% slow, {:.0}% one dropped, {:.0}% more; \
+             CPU a frame {:.1} ms: visuals {:.1} (worst {:.0}), UI {:.1}, waiting {:.1}; \
+             scenes at {}",
             size.0,
             size.1,
-            f64::from(self.frames) / elapsed.as_secs_f64(),
-            f64::from(self.late) * 100.0 / f64::from(self.frames.max(1)),
+            frames / elapsed.as_secs_f64(),
+            share(self.late),
             self.worst * 1000.0,
+            share(on_time),
+            share(slow),
+            share(dropped),
+            share(more),
+            ms(frame),
+            ms(ours),
+            self.ours_worst * 1000.0,
+            ms(ui),
+            ms(waiting),
             sizes(),
         );
+        let film = self.film;
+        if film.shown > 0 {
+            line.push_str(&format!(
+                "; film {} frames shown, {} dropped, {} repeated",
+                film.shown, film.dropped, film.repeated
+            ));
+        }
         *self = Self {
             reports: self.reports + 1,
             since: Some(now),
@@ -267,9 +351,11 @@ impl Visuals {
             capture: None,
             shade: Shade::default(),
             pace: Pace::default(),
+            ui_from: None,
             scene_reports: SceneReports::default(),
             shown_scene: None,
             errors_reported: Vec::new(),
+            film: FilmShow::default(),
         }));
         let notified = state.clone();
         let window = app.as_weak();
@@ -289,6 +375,9 @@ impl Visuals {
                     }
                 }
                 RenderingState::AfterRendering => {
+                    if let Some(from) = state.ui_from.take() {
+                        state.pace.ui(from.elapsed().as_secs_f32());
+                    }
                     if let (Some(capture), Some(gl), Some(app)) =
                         (state.capture.take(), state.gl.as_ref(), window.upgrade())
                     {
@@ -318,6 +407,8 @@ impl Visuals {
         };
         let starting = state.stage.is_none() && stage.is_some();
         if stage.is_none() {
+            let State { film, gl, .. } = &mut *state;
+            film.stop(gl.as_ref());
             state.fade = 0.0;
             state.last_frame = None;
             state.pace.pause();
@@ -361,6 +452,7 @@ impl State {
         // A new context (the app came back): nothing from the old one is
         // valid. Drop it without GL calls, since its names could now belong
         // to Skia's objects in the new context.
+        self.film.stop(None);
         self.renderer = None;
         self.gl = None;
         self.failed = false;
@@ -402,6 +494,7 @@ impl State {
     }
 
     fn tear_down(&mut self) {
+        self.film.stop(self.gl.as_ref());
         if let (Some(renderer), Some(gl)) = (self.renderer.take(), self.gl.as_ref()) {
             renderer.delete(gl);
         }
@@ -425,7 +518,8 @@ impl State {
         let dt = took.unwrap_or(1.0 / 60.0).clamp(0.001, 0.1);
         self.last_frame = Some(now);
         self.fade = (self.fade + dt / FADE_IN).min(1.0);
-        if took.is_some() {
+        // Only frames of the scenes alone size them, not the film's.
+        if took.is_some() && self.film.mix() == 0.0 {
             renderer.pace(dt);
         }
 
@@ -464,10 +558,30 @@ impl State {
                 playing: stage.playing,
             });
         let music = self.listener.hear(dt, song);
+        // The song's film, when it shows: over the scenes while one gives
+        // way to the other, alone once it is in.
+        let mut film_lines = Vec::new();
+        let plan = self.film.update(
+            gl,
+            renderer.can_draw_film(),
+            &stage.entry_id,
+            stage.film.as_ref(),
+            seconds,
+            (music.on_beat, music.on_downbeat),
+            dt,
+            &mut film_lines,
+        );
+        for (level, line) in film_lines {
+            log::log!(level, "{line}");
+            (self.report)(level, line);
+        }
+        // The director goes on under the film, so the scenes pick up where
+        // the song is when they come back; its changes aren't seen then.
         self.director
             .set_available(std::array::from_fn(|scene| renderer.can_draw(scene)));
         let mut shot: Shot = self.director.direct(&music, Some(stage.entry_id.as_str()));
         let scene_report = match self.director.take_change() {
+            Some(_) if !plan.live() => None,
             Some(change) => self.scene_reports.change(scene_line(change, seconds), now),
             None => self.scene_reports.due(now),
         };
@@ -492,7 +606,7 @@ impl State {
             shot.next = None;
         }
         let latest = shot.next.map_or(shot.current.scene, |(next, _)| next.scene);
-        if self.shown_scene != Some(latest) {
+        if plan.live() && self.shown_scene != Some(latest) {
             self.shown_scene = Some(latest);
             log::info!(
                 "visuals: {} ({:?})",
@@ -500,17 +614,35 @@ impl State {
                 music.section.map(|section| section.kind)
             );
         }
-        renderer.release_unused(&shot);
         let before = gl_errors(gl);
-        renderer.draw(
-            gl,
-            &music,
-            &mut self.listener,
-            &shot,
-            self.fade,
-            self.shade,
-            size,
+        if plan.live() {
+            renderer.release_unused(&shot);
+            renderer.draw(
+                gl,
+                &music,
+                &mut self.listener,
+                &shot,
+                self.fade,
+                self.shade,
+                size,
+            );
+        }
+        let look = plan.picture.map(|picture| FilmLook {
+            picture,
+            mix: plan.mix,
+            fade: self.fade,
+            shade: self.shade,
+            width: size.0,
+            height: size.1,
+        });
+        let (current, leaving) = self.film.players();
+        let latched = renderer.film_frame(gl, current, leaving, look);
+        self.film.latched(
+            latched,
+            look.is_some_and(|look| look.picture == film::Picture::Current),
+            stage.playing,
         );
+        self.pace.film(self.film.take_frames());
         let after = gl_errors(gl);
         for (when, codes) in [("before the visuals", before), ("in the visuals", after)] {
             for code in codes {
@@ -523,12 +655,18 @@ impl State {
             }
         }
 
+        let end = Instant::now();
         if let Some(took) = took
-            && let Some(line) = self.pace.frame(took, size, || renderer.sizes())
+            && let Some(line) = self
+                .pace
+                .frame(end, took, (end - now).as_secs_f32(), size, || {
+                    renderer.sizes()
+                })
         {
             log::info!("{line}");
             (self.report)(log::Level::Info, line);
         }
+        self.ui_from = Some(Instant::now());
         true
     }
 }
@@ -583,15 +721,54 @@ mod tests {
     }
 
     #[test]
+    fn the_pace_report_says_where_the_time_goes() {
+        let start = Instant::now();
+        let mut pace = Pace {
+            since: Some(start),
+            ..Pace::default()
+        };
+        let mut at = start;
+        let mut lines = Vec::new();
+        // 20 s of a GPU-bound TV: most frames take 20 ms, none late enough
+        // to count; a tenth on time, a fiftieth with one dropped.
+        for frame in 1..=1000u32 {
+            let ms = match frame % 50 {
+                0 => 40,
+                1..=5 => 16,
+                _ => 20,
+            };
+            at += Duration::from_millis(ms);
+            pace.ui(0.001);
+            let dt = ms as f32 / 1000.0;
+            lines.extend(pace.frame(at, dt, 0.004, (1920, 1080), || "Ink 85% (50 fps)".into()));
+        }
+        assert_eq!(
+            lines,
+            [
+                "visuals: 1920×1080 screen, 50.0 fps, 2.0% of frames late, worst 40 ms; \
+                 frames 10% on time, 88% slow, 2% one dropped, 0% more; \
+                 CPU a frame 20.0 ms: visuals 4.0 (worst 4), UI 1.0, waiting 15.0; \
+                 scenes at Ink 85% (50 fps)"
+            ]
+        );
+        // It starts over, and the next comes five minutes on.
+        assert_eq!(pace.frames, 0);
+        assert_eq!(pace.reports, 1);
+    }
+
+    #[test]
     fn a_scene_change_line_says_what_why_and_when() {
         let change = director::Change {
-            scene: director::scene_index("Tunnel"),
+            scene: 0,
             kind: crate::catalog::TransitionKind::Wipe,
             reason: director::Reason::Section,
         };
         assert_eq!(
             scene_line(change, Some(21.96)),
-            "visuals: scene Tunnel by Wipe (section) at 22.0 s"
+            format!(
+                "visuals: scene {} by Wipe (section) at 22.0 s",
+                director::SCENES[0].name
+            )
         );
     }
 }

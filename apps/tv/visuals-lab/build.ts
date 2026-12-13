@@ -7,13 +7,19 @@
  *                                        dist/sheet.html  every scene, still, side by side
  *                                        dist/sheet-<moment>.html  one moment of the song
  *                                        dist/bench.html  times each scene
- *                                        dist/moments.html  changes of scene, builds, glitch
+ *                                        dist/moments.html  changes of scene, builds, fills
+ *                                        dist/review.html  filmstrips and numbers (review.ts)
+ *
+ * LAB_OUT=<dir> writes the pages there instead of dist/.
  */
 
 import { readdir } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 const here = import.meta.dir
+// LAB_OUT: where to write the pages (default dist/), so several builds can
+// run at once without clobbering each other.
+const out = resolve(process.env.LAB_OUT ?? join(here, 'dist'))
 const shaderDir = join(here, '../src/visuals/shaders')
 
 const shaders: Record<string, string> = {}
@@ -63,23 +69,22 @@ const page = (mode: string) => `<!doctype html>
 </html>
 `
 
-await Bun.write(join(here, 'dist/index.html'), page('live'))
-await Bun.write(join(here, 'dist/sheet.html'), page('sheet'))
-await Bun.write(join(here, 'dist/bench.html'), page('bench'))
+await Bun.write(join(out, 'index.html'), page('live'))
+await Bun.write(join(out, 'sheet.html'), page('sheet'))
+await Bun.write(join(out, 'bench.html'), page('bench'))
 // A real song, played through the TV's own listener: see `song` in lab.ts.
-await Bun.write(join(here, 'dist/song.html'), page('song'))
-// The moments: each change of scene, a build into its drop, the glitch,
+await Bun.write(join(out, 'song.html'), page('song'))
+// The moments: each change of scene, a build into its drop, a fill,
 // and what a change costs (moments.ts).
-await Bun.write(join(here, 'dist/moments.html'), page('moments'))
+await Bun.write(join(out, 'moments.html'), page('moments'))
 // Diorama through the made-up song, with a real cover and depth: diorama.ts.
-await Bun.write(join(here, 'dist/diorama.html'), page('diorama'))
+await Bun.write(join(out, 'diorama.html'), page('diorama'))
 // The Montage scene with a real montage from the server: see montage.ts.
-await Bun.write(join(here, 'dist/montage.html'), page('montage'))
+await Bun.write(join(out, 'montage.html'), page('montage'))
+// Filmstrips and numbers for judging a scene: see review.ts.
+await Bun.write(join(out, 'review.html'), page('review'))
 // One moment of the made-up song each, quicker to render.
 for (const moment of ['verse', 'build', 'drop']) {
-  await Bun.write(
-    join(here, `dist/sheet-${moment}.html`),
-    page(`sheet:${moment}`),
-  )
+  await Bun.write(join(out, `sheet-${moment}.html`), page(`sheet:${moment}`))
 }
-console.log(`Wrote ${join(here, 'dist')}`)
+console.log(`Wrote ${out}`)

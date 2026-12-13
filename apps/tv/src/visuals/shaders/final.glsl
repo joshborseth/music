@@ -1,16 +1,19 @@
 // THE PICTURE: the scene, its glow, and the camera tricks that tie it all
 // to the music: a punch in on the kick, the light lifting with it, a shake
 // and the light closing in as a drop builds, a flash in the cover's color
-// and split colors when it lands. Then the tone, the vignette, and the
-// shade the app's words need, which the UI would otherwise paint as three
-// more full-screen layers on top: a light shade everywhere, then either a
-// band behind the lyrics on the right (`uSide`) or a pool behind the song
-// in the middle (`uCentre`), whose stops match the Slint gradients they
-// replace (`ui/app.slint`, NOW PLAYING). Where the lyrics run, the light is
-// also held down, so a bright line never crosses the words: a thin line is
-// pulled toward how bright its neighborhood is (it softens to a haze),
-// bright light is held down past a dim knee, and the drop's flash is kept
-// low there, so the dim lines of the lyrics stay readable.
+// and split colors when it lands. Then the grade (saturation, and a
+// filmic curve whose highlights burn white-hot), the vignette, and what
+// the app's words need, which the UI would otherwise paint as full-screen
+// layers on top (`ui/app.slint`, NOW PLAYING, draws them only without
+// visuals). The picture is never dimmed as a whole: with lyrics on the
+// right (`uSide`), only where words are is the light held down, and only
+// what is brighter than they stand out from, so a bright line never
+// crosses the words: a thin line is pulled toward how bright its
+// neighborhood is (it softens to a haze), light past a dim knee of
+// lightness is compressed (a full color keeps most of itself, a white
+// glare falls to grey), and the drop's flash is kept low there. The song's
+// words on the left get half of that and a little shade; the song alone in
+// the middle (`uCentre`) a light pool.
 //
 // THE MOMENTS. While one scene takes over from another, the old one has
 // stopped drawing and its last frame waits, frozen, in `uSceneB`; the new
@@ -19,11 +22,8 @@
 // into shards flying at the camera, melts away in drips, rushes past the
 // camera through a hole that opens in it, is dragged along the new scene's
 // shapes until it smears (a datamosh), or is swept away by an edge in the
-// cover's color. Through a build the colors drain toward the cover's deep
-// shade (`uCueDrain`), the half beat before its landing all but goes dark
-// (`uCueInhale`), and fills, a build's last bar, and the climax tear the
-// picture (`uGlitch`): rows and blocks pushed sideways, the colors split,
-// and posterized.
+// cover's color. The beat before a build's landing the dark closes in to a
+// point (`uCueInhale`).
 //
 // Each change is its own program, this file compiled with `TRANSITION`
 // defined as its number (1 shatter, 2 melt, 3 zoom through, 4 datamosh,
@@ -33,8 +33,7 @@
 // Drawn at the scenes' size, never the screen's: the scenes are drawn
 // small, so everything that works on them happens at their size, where a
 // pixel costs a half to a fifth of one at the screen's. `present.glsl`
-// stretching it loses little: the glitch's tears are a few pixels wide at
-// the least.
+// stretching it loses little.
 
 // The scene showing (the one coming in, during a change), and the frozen
 // last frame of the one leaving.
@@ -61,18 +60,11 @@ uniform float uSplit;
 uniform float uGlow;
 uniform vec3 uFlash;
 uniform vec3 uVignette;
-// The moments (motion.rs, `Screen`): the colors drained through a build,
-// the inhale before its landing, and the glitch layer: how much, its
-// pattern (new each sixteenth note), and how far it posterizes.
-uniform float uCueDrain;
+// The inhale before a build's landing (motion.rs, `Screen`).
 uniform float uCueInhale;
-uniform float uGlitch;
-uniform float uGlitchSeed;
-uniform float uGlitchPosterize;
 // The shake as a drop builds (motion.rs, `Motion`).
 uniform vec2 uShake;
-// How much light shows at all: the fade in when the visuals start, under
-// the light shade the app's words always need.
+// How much light shows at all: the fade in when the visuals start.
 uniform float uKeep;
 // How much of the lyrics band and of the pool behind the song in the
 // middle show, 0 to 1; and the picture in units of the pool's reach.
@@ -80,25 +72,13 @@ uniform float uSide;
 uniform float uCentre;
 uniform vec2 uPool;
 
-// The lyrics band's opacity across the screen, left to right.
-float sideShade(float x) {
-  if (x < 0.30) return mix(0.40, 0.078, x / 0.30);
-  if (x < 0.46) return mix(0.078, 0.50, (x - 0.30) / 0.16);
-  return mix(0.50, 0.60, (x - 0.46) / 0.54);
-}
+// How much more saturated the grade makes the picture (motion.rs,
+// `Screen`): 1 leaves it, above 1 pushes every color away from grey.
+uniform float uSat;
 
-// Where the lyrics run, 1 to 0: the column `lyrics-box` holds in
-// `ui/app.slint` (from 37 of its 54ths of the height across to 5 short of
-// the right edge, from 4 down to 14 above the bottom), where the lines
-// gather around the one being sung, two fifths of the way down. Its edge
-// fades over a tenth of the screen's width, round at the corners, so the
-// calm has no edge to see.
-float wordsZone(vec2 uv) {
-  vec2 d = max(abs(uv - vec2(0.68, 0.57)) - vec2(0.25, 0.25), 0.0);
-  // In widths of the screen, so the fade is as wide up as across.
-  d.y *= uRes.y / uRes.x;
-  return 1.0 - smoothstep(0.0, 0.1, length(d));
-}
+// The words' shade (`sideShade`, `songZone`, `wordsZone`, `holdForWords`,
+// `wordsKeep`) is in helpers.glsl: the song's film (film.glsl) is shaded
+// the same way.
 
 float luma(vec3 color) {
   return dot(color, vec3(0.3, 0.55, 0.15));
@@ -113,22 +93,6 @@ vec3 live(highp vec2 uv) {
 vec3 frozen(highp vec2 uv) {
   vec2 inside = step(vec2(0.0), uv) * step(uv, vec2(1.0));
   return texture(uSceneB, uv).rgb * inside.x * inside.y;
-}
-
-// THE GLITCH: where to read the picture from, torn. Bands of rows slide
-// sideways, and a few blocks jump, a new pattern each sixteenth note.
-highp vec2 torn(highp vec2 uv) {
-  highp float seed = uGlitchSeed * 97.0;
-  float rows = 14.0 + floor(uGlitchSeed * 4.0) * 9.0;
-  highp float row = floor(uv.y * rows);
-  if (hash12(vec2(row, seed)) < 0.55 * uGlitch) {
-    uv.x += (hash12(vec2(row + 0.5, seed + 3.1)) - 0.5) * 0.22 * uGlitch;
-  }
-  highp vec2 block = floor(uv * vec2(9.0, 5.0) * (1.0 + floor(uGlitchSeed * 2.99)));
-  if (hash12(block + seed) < 0.3 * uGlitch) {
-    uv += (vec2(hash12(block + 7.1 + seed), hash12(block + 3.3 + seed)) - 0.5) * 0.18 * uGlitch;
-  }
-  return uv;
 }
 
 #if TRANSITION == 1
@@ -338,21 +302,19 @@ void main() {
   // shake as a drop builds.
   c = c * (uPunch - uBulge * dot(c, c)) + uShake;
   highp vec2 uv = c + 0.5;
-  if (uGlitch > 0.0) uv = torn(uv);
 
-  // Split the colors outward when a drop builds and lands, and sideways
-  // when the picture glitches. Until the split reaches half a pixel in
-  // the corners, the scene is read once.
+  // Split the colors outward when a drop builds and lands. Until the
+  // split reaches half a pixel in the corners, the scene is read once.
   // While a change runs, its own reads take the place of the split's: the
   // change is the show, and a change costs no more than a scene alone
   // plus a few reads.
   vec4 bloom = texture(uBloom, uv);
   vec3 color;
 #if TRANSITION == 0
-  if (uSplit < 0.0005 && uGlitch <= 0.0) {
+  if (uSplit < 0.0005) {
     color = live(uv);
   } else {
-    highp vec2 dir = c * uSplit + vec2(0.018 * uGlitch * (uGlitchSeed - 0.3), 0.0);
+    highp vec2 dir = c * uSplit;
     color = vec3(live(uv + dir).r, live(uv).g, live(uv - dir).b);
   }
 #elif TRANSITION != 3
@@ -375,70 +337,94 @@ void main() {
 #endif
 
   // The light lifts on the kick and through a drop, and glows.
-  color = color * uLift + bloom.rgb * uGlow;
+  // The glow lights the dark around a bright shape; over what is lit
+  // already it would only lay a pale veil, the blur of every color
+  // around, so it falls away there.
+  color *= uLift;
+  // How broad the light here is, 0 to 1: its neighborhood (the glow's
+  // blur of the picture's brightness) against its own, before the flash
+  // and the glow change either. A beam's core is far brighter than its
+  // surroundings; a field of one color is as bright as them.
+  float broad = min(bloom.a * uLift / max(max(color.r, max(color.g, color.b)), 1e-4), 1.0);
+  color += bloom.rgb * uGlow * (1.0 - 0.85 * smoothstep(0.3, 1.1, luma(color)));
 
-  // Through a build the colors drain to the cover's deep shade, as if
-  // the light were being drawn in.
-  if (uCueDrain > 0.0) color = mix(color, uColorC * luma(color) * 2.2, uCueDrain);
+  // THE GRADE, first the color: every color pushed away from grey, so a
+  // haze reads as colored light, never as grey.
+  float grey = luma(color);
+  color = max(grey + (color - grey) * uSat, 0.0);
 
-  // Where the lyrics run, the light is calmed, and out of the words' way
-  // nothing changes. (Every pixel takes the same side of a branch on a
-  // uniform, so the pixels without lyrics on screen skip it for free.)
+  // Where the words are (the lyrics, and the song's own words on the
+  // left, half as much), 0 elsewhere. (Every pixel takes the same side of
+  // a branch on a uniform, so without lyrics on screen it costs nothing.)
   float calm = 0.0;
-  if (uSide > 0.0) {
-    calm = uSide * wordsZone(vUv);
-    float lit = max(color.r, max(color.g, color.b));
-    // A thin bright line is far brighter than its neighborhood on average
-    // (the glow's alpha, the picture's brightness blurred), so it loses
-    // the more the brighter it stands out: by the square of how much of
-    // its neighborhood's light it has. A line fades into the haze around
-    // it, while broad light, as bright as its neighborhood, keeps its
-    // level, and the calm shows no edge.
-    float around = bloom.a * uLift + max(bloom.r, max(bloom.g, bloom.b)) * uGlow;
-    float stands = min(around / max(lit, 1e-4), 1.0);
-    float soft = lit * (1.0 - 0.9 * calm * (1.0 - stands * stands));
-    // Past a dim knee, the brighter it is the more it loses, so a ray
-    // crossing the words fades to a glimmer, while the dark and the dim
-    // keep their shades.
-    float over = max(soft - 0.1, 0.0);
-    color *= (soft - over + over / (1.0 + 8.0 * calm * over)) / max(lit, 1e-4);
-  }
+  if (uSide > 0.0) calm = uSide * max(wordsZone(vUv), 0.5 * songZone(vUv));
 
-  // The inhale before a landing: all but black, only the brightest
-  // shapes left, as a silhouette rimmed in the cover's color.
+  // The inhale, the beat before a landing: the dark closes in on the
+  // picture as an iris, slowly and then all at once, down to a point of
+  // light that the landing bursts out of. What is left inside keeps its
+  // colors and brightens, as if the light were pressed together, and as
+  // it gets small its rim burns white-hot in the cover's color.
   if (uCueInhale > 0.0) {
-    float shape = smoothstep(0.12, 0.6, luma(color));
-    color = mix(color, color * 0.04 + mix(uColorA, vec3(1.0), 0.2) * shape * shape * 0.45, uCueInhale);
+    highp vec2 q = (vUv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
+    float r = length(q);
+    float open = 1.25 * pow(1.0 - uCueInhale, 1.6) + 0.03 * uCueInhale;
+    float soft = 0.015 + 0.1 * open;
+    float rim = (r - open) / (0.01 + 0.035 * open);
+    color *= (1.0 - smoothstep(open - soft, open, r)) * (1.0 + 0.6 * uCueInhale);
+    color += mix(uColorA, uColorHot, 0.5 + 0.5 * uCueInhale) * exp(-rim * rim) * 1.8 * smoothstep(0.45, 0.9, uCueInhale);
   }
 
   // When a drop lands, a flash in the cover's color, everywhere but
-  // behind the lyrics, where it would wash out their dim lines, and less
-  // on what is bright already, which it would only burn white. It is over
-  // in half a beat; the rest of the drop lives in the lift, the glow, and
-  // the scenes.
-  color += uFlash * (1.0 - 0.75 * calm) * (1.0 - 0.6 * smoothstep(0.4, 1.4, luma(color)));
-
-  // A soft curve so bright light rolls off instead of clipping, worked on
-  // the brightest channel and applied to all three: a channel clipping on
-  // its own would turn orange to yellow and teal to green. What the curve
-  // takes past white burns toward white, as a hot light does.
-  float peak = max(color.r, max(color.g, color.b));
-  float rolled = 1.2 * peak / (1.0 + 0.3 * peak);
-  color *= rolled / max(peak, 1e-4) / max(rolled, 1.0);
-  color = mix(color, vec3(1.0), 0.35 * clamp(rolled - 1.0, 0.0, 1.0));
-
-  // The glitch posterizes: the colors fall to a few steps.
-  if (uGlitchPosterize > 0.0) {
-    float steps = mix(24.0, 3.0, uGlitchPosterize);
-    color = floor(color * steps + 0.5) / steps;
+  // behind the lyrics, where it would wash out their dim lines. Most of
+  // it is the picture's own light turned up, so the shapes and their
+  // colors flash rather than drown in one flat pastel, and the shadows
+  // between them stay deep, with only a breath of the cover's color. A
+  // broad lit area (gas, fog, a wall of light) is turned up less than a
+  // thin shape, or a scene that fills the frame flashes to one flat sheet.
+  // It is over in half a beat; the rest of the drop lives in the lift, the
+  // glow, and the scenes.
+  float flash = max(uFlash.r, max(uFlash.g, uFlash.b)) * (1.0 - 0.75 * calm);
+  if (flash > 0.0) {
+    float lit = luma(color);
+    color *= 1.0 + 1.1 * flash * smoothstep(0.03, 0.45, lit) * (1.0 - 0.6 * broad);
+    color += uFlash * (1.0 - 0.75 * calm) * 0.04 * (1.0 - smoothstep(0.1, 0.6, lit));
   }
 
-  // Dark corners, closing in as a drop builds, then the shade for the
-  // app's words; each covers what is under it, as the UI's layers did.
+  // Then the light, a filmic curve on the brightest channel, applied to
+  // all three (a channel clipping on its own would turn orange to yellow
+  // and teal to green): a toe that sinks the faint haze to black, so a
+  // black scene stays black, straight through the middle, and a shoulder
+  // that rolls highlights off. What the curve takes past white burns
+  // toward a white-hot core through the color's own hue.
+  float peak = max(color.r, max(color.g, color.b));
+  float toned = 1.3 * peak * peak / ((peak + 0.04) * (1.0 + 0.25 * peak));
+  color *= toned / max(peak, 1e-4) / max(toned, 1.0);
+  // Only a thin shape burns white (a beam's core, a spark): a broad
+  // field of one color that did would be a pastel wash, so it keeps its
+  // color the broader it is.
+  color = mix(color, vec3(1.0), clamp(0.4 * (toned - 1.2), 0.0, 0.45) * (1.0 - 0.9 * broad));
+
+  // Behind the words, only the light they can't stand over is held down,
+  // and only as much as they need: the picture stays as alive and as
+  // colored as it is elsewhere.
+  if (calm > 0.0) {
+    // A thin bright line is far brighter than its neighborhood on average
+    // (the glow's alpha, the picture's brightness blurred), and crossing
+    // a word it breaks it up: it fades the more it stands out, toward the
+    // haze around it, while broad light keeps its level.
+    float lit = max(peak, 1e-4);
+    float around = bloom.a * uLift + max(bloom.r, max(bloom.g, bloom.b)) * uGlow;
+    float stands = min(around / lit, 1.0);
+    color *= 1.0 - 0.6 * calm * (1.0 - stands * stands);
+    // Then whatever is brighter than white words stand out from.
+    color = holdForWords(color, calm);
+  }
+
+  // Dark corners, closing in as a drop builds, then the little shade the
+  // app's words need; each covers what is under it, as the UI's layers
+  // did.
   float vignette = smoothstep(uVignette.x, uVignette.y, length(vec2(c) * vec2(1.0, 0.8)));
   float keep = mix(uVignette.z, 1.0, vignette) * uKeep;
-  if (uSide > 0.0) keep *= 1.0 - uSide * sideShade(vUv.x);
-  // Slint's radial gradient reaches half the diagonal.
-  if (uCentre > 0.0) keep *= 1.0 - uCentre * 0.50 * max(0.0, 1.0 - length((vUv - 0.5) * uPool));
+  keep *= wordsKeep(vUv, uSide, uCentre, uPool, calm);
   fragColor = vec4(color * keep, 1.0);
 }

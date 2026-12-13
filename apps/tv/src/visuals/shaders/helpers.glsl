@@ -49,26 +49,72 @@ vec2 fbmSlope(highp vec2 p) {
   return (textureLod(uFbm, p / 8.0, 0.0).gb - 0.5) * 8.0;
 }
 
-// The cover's colors, swinging as t goes 0 to 1 and on: the strong color,
-// the second color a little deep, the strong color deeper, and back,
-// easing in and out of each. Only the pair it is between is mixed.
-vec3 palette(highp float t) {
-  float s = fract(t) * 3.0;
-  float f = fract(s);
-  f = f * f * (3.0 - 2.0 * f);
-  vec3 second = uColorD * 0.8;
-  vec3 from = s < 1.0 ? uColorA : (s < 2.0 ? second : uColorB);
-  vec3 to = s < 1.0 ? second : (s < 2.0 ? uColorB : uColorA);
-  return mix(from, to, f);
+float peakOf3(vec3 c) {
+  return max(c.r, max(c.g, c.b));
 }
 
-// Light in the color `hue` (one at full strength), 0 to 1: near black,
-// through its deep shade and the full color, to a pale, hot core. One hue
-// throughout, so a scene shaded with it looks lit rather than painted.
+// `a` to `b` as `f` goes 0 to 1, keeping the light of the two: a plain mix
+// of two hues dims and greys in the middle; this lifts it back to the
+// brightness the ends have, so the middle stays a color.
+vec3 mixVivid(vec3 a, vec3 b, float f) {
+  vec3 c = mix(a, b, f);
+  return c * (mix(peakOf3(a), peakOf3(b), f) / max(peakOf3(c), 1e-3));
+}
+
+// The cover's colors, swinging as t goes 0 to 1 and on: the anchor, the
+// second color a little deep, the anchor deeper, an accent a little deep,
+// and back, easing in and out of each. Mostly the anchor, so a scene
+// stays its own color; only the pair it is between is mixed.
+vec3 palette(highp float t) {
+  float s = fract(t) * 4.0;
+  float f = fract(s);
+  f = f * f * (3.0 - 2.0 * f);
+  vec3 second = uColorD * 0.85;
+  vec3 accent = uColorE * 0.85;
+  vec3 from = s < 1.0 ? uColorA : (s < 2.0 ? second : (s < 3.0 ? uColorB : accent));
+  vec3 to = s < 1.0 ? second : (s < 2.0 ? uColorB : (s < 3.0 ? accent : uColorA));
+  return mixVivid(from, to, f);
+}
+
+// THE WHOLE PALETTE as a gradient, t 0 to 1 and on: the anchor, then the
+// other three in order round the color wheel, and back, so neighbors mix
+// and it never greys through an opposite. `uPalShift` drifts it with the
+// music; use `pal(t)` for anything that should span every color (bands,
+// rings, particles by index), `palette(t)` to stay near the anchor.
+vec3 pal(highp float t) {
+  highp float s = fract(t + uPalShift) * 4.0;
+  int i = int(s);
+  float f = fract(s);
+  f = f * f * (3.0 - 2.0 * f);
+  return mixVivid(uPalette[i], uPalette[(i + 1) & 3], f);
+}
+
+// `c` turned `turns` round the color wheel, keeping its brightness: a
+// rotation about the grey axis (cheap: one sine and cosine).
+vec3 hueTurn(vec3 c, float turns) {
+  float a = turns * TAU;
+  vec3 k = vec3(0.57735);
+  float co = cos(a);
+  return c * co + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - co);
+}
+
+// Thin-film iridescence, like oil on water or a soap bubble: as `x` (a
+// thickness, a slope, an angle; 0 to 1 and on) changes, the color cycles
+// through the palette and flares toward the hot white where it peaks.
+vec3 film(highp float x) {
+  vec3 c = pal(x * 1.7);
+  float flare = 0.5 + 0.5 * cos(float(x) * TAU * 2.3);
+  return mix(c, uColorHot, 0.35 * flare * flare);
+}
+
+// Light in the color `hue` (one at full strength), 0 to 1: black, through
+// its deep shade and the full color, to a white-hot core tinted by the
+// palette's hot. One hue throughout, so a scene shaded with it looks lit
+// rather than painted, and the brightest of it burns.
 vec3 glowIn(float x, vec3 hue) {
-  vec3 color = mix(hue * 0.03, hue * 0.525, smoothstep(0.0, 0.45, x));
-  color = mix(color, hue, smoothstep(0.35, 0.8, x));
-  return mix(color, mix(hue, vec3(1.0), 0.3), smoothstep(0.8, 1.0, x));
+  vec3 color = mix(hue * 0.02, hue * 0.5, smoothstep(0.0, 0.45, x));
+  color = mix(color, hue, smoothstep(0.35, 0.78, x));
+  return mix(color, mix(hue, uColorHot, 0.55), smoothstep(0.78, 1.0, x));
 }
 
 // Light in the cover's strong color.
@@ -173,4 +219,59 @@ ivec2 shardShift(float seed) {
 // turn, its tilt.
 vec4 shard(highp vec2 n, ivec2 shift) {
   return texelFetch(uNoise, (ivec2(n) + shift) & 255, 0);
+}
+
+// THE WORDS' SHADE, which final.glsl puts over the scenes and film.glsl
+// over the song's film, alike.
+// The shade beside the lyrics, left to right: a little under the song's
+// own words on the left, fading out before the middle. The lyrics get
+// their own, local calm (`wordsZone`), not a band of dark.
+float sideShade(float x) {
+  return 0.22 * (1.0 - smoothstep(0.0, 0.38, x));
+}
+
+// Where the song's words are on the left (its title, artists, and times
+// under the cover, what it plays from above it), 1 to 0.
+float songZone(vec2 uv) {
+  return 1.0 - smoothstep(0.3, 0.4, uv.x);
+}
+
+// Where the lyrics run, 1 to 0: the column `lyrics-box` holds in
+// `ui/app.slint` (from 37 of its 54ths of the height across to 5 short of
+// the right edge, from 4 down to 14 above the bottom), where the lines
+// gather around the one being sung, two fifths of the way down. Its edge
+// fades over a fifth of the screen's width, round at the corners, so the
+// calm has no edge to see.
+float wordsZone(vec2 uv) {
+  vec2 d = max(abs(uv - vec2(0.68, 0.57)) - vec2(0.21, 0.2), 0.0);
+  // In widths of the screen, so the fade is as wide up as across.
+  d.y *= uRes.y / uRes.x;
+  return 1.0 - smoothstep(0.0, 0.2, length(d));
+}
+
+// Behind the words (`calm`, 0 to 1), whatever is brighter than white
+// words stand out from is held down, by its lightness (luma), not its
+// strongest channel: a white glare falls furthest, a full red or blue,
+// dark to the eye already, keeps most of itself, and the dark and the dim
+// keep their shades. What is held down grows more saturated as it
+// darkens, as through tinted glass, so a pale haze turns a deep color
+// rather than grey.
+vec3 holdForWords(vec3 color, float calm) {
+  float bright = dot(color, vec3(0.3, 0.55, 0.15));
+  float over = max(bright - 0.2, 0.0);
+  float held = (bright - over + over / (1.0 + 6.0 * calm * over)) / max(bright, 1e-4);
+  color *= held;
+  float left = dot(color, vec3(0.3, 0.55, 0.15));
+  return max(left + (color - left) * (1.0 + 1.5 * (1.0 - held)), 0.0);
+}
+
+// How much light the words' shade keeps at `uv`: a little beside the
+// lyrics (`side`) and under the words (`calm`), and a pool behind the song
+// in the middle (`centre`; `pool` is the picture in units of its reach), as
+// Slint's radial gradient was (it reaches half the diagonal), lighter.
+float wordsKeep(vec2 uv, float side, float centre, vec2 pool, float calm) {
+  float keep = 1.0;
+  if (side > 0.0) keep *= (1.0 - side * sideShade(uv.x)) * (1.0 - 0.1 * calm);
+  if (centre > 0.0) keep *= 1.0 - centre * 0.38 * max(0.0, 1.0 - length((uv - 0.5) * pool));
+  return keep;
 }

@@ -1,14 +1,14 @@
 /*
  * The moments in the lab: the song's choreography (the TV's `cues.rs`),
- * the picture's values for builds, landings, strobes, and the glitch (the
+ * the picture's values for builds, landings, strobes, and fills (the
  * TV's `Screen` in motion.rs), the changes of scene `final.glsl` draws
  * from the frozen frame (`transition.rs`), and a page to look at them:
  * each change at several points of its way, a whole build into its drop,
- * the glitch, and what each change costs.
+ * a fill and the strobes, and what each change costs.
  *
  *   dist/moments.html?show=transitions   each change, step by step
  *   dist/moments.html?show=build         a build, its inhale, the landing
- *   dist/moments.html?show=glitch        a fill, a strobe, the climax
+ *   dist/moments.html?show=fill          a fill, a strobe, the climax
  *   dist/moments.html?show=bench         a change's cost against a scene's
  */
 
@@ -72,19 +72,6 @@ export const smoothstep = (from: number, to: number, x: number): number => {
   return t * t * (3 - 2 * t)
 }
 
-/** A well-mixed 32-bit hash: the TV's `motion::hash`. */
-const hash = (input: number): number => {
-  let x = input >>> 0
-  x ^= x >>> 16
-  x = Math.imul(x, 0x7feb352d)
-  x ^= x >>> 15
-  x = Math.imul(x, 0x846ca68b)
-  x ^= x >>> 16
-  return x >>> 0
-}
-
-const unit = (x: number): number => (hash(x) >>> 8) / (1 << 24)
-
 /** What the moments read of a frame of music (the lab's `Music`). */
 export interface MomentMusic {
   readonly beats: number
@@ -99,6 +86,8 @@ export interface MomentMusic {
   readonly cue?: Cues
   readonly parts: {
     readonly snare: number
+    readonly hat: number
+    readonly bass: number
     readonly stop: number
     readonly fill: number
     readonly chordChange: number
@@ -130,13 +119,10 @@ export interface ScreenLook {
   readonly lift: number
   readonly split: number
   readonly glow: number
+  readonly saturation: number
   readonly flash: Rgb
   readonly vignette: Rgb
-  readonly drain: number
   readonly inhale: number
-  readonly glitch: number
-  readonly glitchSeed: number
-  readonly posterize: number
   readonly hold: boolean
 }
 
@@ -161,12 +147,9 @@ export const screenLook = (music: MomentMusic, color: Rgb): ScreenLook => {
   const lastBar = coming && cue.until < bar ? 1 - cue.until / bar : 0
   const rate = !coming || cue.until >= 2 * bar ? 1 : cue.until >= bar ? 2 : 4
   const quicken = Math.exp(-fract(music.beats * rate) * 5) * build
-  const half = 0.5 * beat
   const inhale =
-    coming && cue.until < half
-      ? smoothstep(half, 0.55 * half, cue.until) *
-        (0.4 + 0.6 * cue.strength) *
-        (0.3 + 0.7 * wild)
+    coming && cue.until < beat
+      ? (1 - cue.until / beat) * (0.4 + 0.6 * cue.strength) * (0.3 + 0.7 * wild)
       : 0
   const climax = cue.climax * wild
 
@@ -180,18 +163,9 @@ export const screenLook = (music: MomentMusic, color: Rgb): ScreenLook => {
     else if (inBar % 2 === 1) strobeDim = pulse * 0.55
   }
 
-  const beatIndex = Math.floor(music.beats)
-  const burst =
-    ((beatIndex % 8) + 8) % 8 === 7 || unit((beatIndex >>> 0) ^ 0x9e37) < 0.18
-      ? Math.exp(-fract(music.beats) * 2.5)
-      : 0
   const fill = parts.fill * smoothstep(0.4, 0.8, music.intensity)
   const edge = lastBar * cue.strength
-  const glitch =
-    Math.max(fill * 0.55, edge * 0.85, climax * burst * 0.8) *
-    (0.3 + 0.7 * wild)
   const sixteenth = Math.floor(music.beats * 4)
-  const posterize = Math.max(edge * edge * 0.8, climax * burst * 0.6) * wild
   const hold =
     parts.stop > 0.5 ||
     (fill > 0.5 && (music.beats * 2) % 2 >= 1) ||
@@ -203,48 +177,63 @@ export const screenLook = (music: MomentMusic, color: Rgb): ScreenLook => {
   // `ease_over`: past the knee, only some of the rest.
   const easeOver = (x: number, knee: number, rate: number) =>
     Math.min(x, knee) + rate * Math.max(0, x - knee)
-  const lifted = easeOver(0.4 * beatHit + 0.45 * drop + 0.5 * land, 0.8, 0.4)
-  const glowed = easeOver(0.8 * beatHit + 0.7 * drop + 0.6 * land, 1, 0.3)
+  // The wilder the part, the harder the kick.
+  const hard = smoothstep(0.5, 0.9, music.intensity)
+  const lifted = easeOver(
+    (0.1 + 0.08 * hard) * beatHit + 0.45 * drop + 0.5 * land,
+    0.8,
+    0.4,
+  )
+  const glowed = easeOver(0.45 * beatHit + 0.7 * drop + 0.6 * land, 1, 0.3)
+  // The snare splits, the hats shimmer, the bass breathes.
+  const lively = smoothstep(0.3, 0.85, music.intensity)
   return {
     punch:
       1 -
-      (0.05 * beatHit +
+      ((0.05 + 0.03 * hard) * beatHit +
         0.05 * drop +
-        0.16 * build +
-        0.025 * quicken +
-        0.07 * land) *
+        0.18 * build +
+        0.03 * quicken +
+        0.1 * land +
+        0.012 * parts.bass * parts.bass * lively) *
         big,
-    bulge: (0.08 * beatHit + 0.08 * drop * drop + 0.3 * land * land) * big,
+    bulge:
+      ((0.08 + 0.04 * hard) * beatHit +
+        0.08 * drop * drop +
+        0.4 * land * land) *
+      big,
     lift:
       (1 + lifted + 0.35 * build + 0.3 * quicken) *
       held *
       big *
       (1 - strobeDim),
     split:
-      (0.006 * drop * drop * drop +
-        0.0015 * parts.snare * music.intensity +
-        0.01 * land * land) *
+      (0.0015 * drop * drop * drop +
+        0.002 * parts.snare * lively +
+        0.002 * land * land) *
       big,
     glow:
-      (0.3 + 0.5 * music.energy + glowed + 0.15 * parts.chordChange) *
+      (0.35 +
+        0.5 * music.energy +
+        glowed +
+        0.15 * parts.chordChange +
+        (0.15 * parts.hat + 0.2 * parts.bass) * lively) *
       held *
       big *
       (1 + 0.1 * Math.min(parts.repeat, 3)),
+    saturation:
+      1.2 + 0.12 * music.energy + 0.15 * drop + 0.1 * climax + 0.15 * build,
     flash: [
       (color[0] + 0.3 * (1 - color[0])) * flash,
       (color[1] + 0.3 * (1 - color[1])) * flash,
       (color[2] + 0.3 * (1 - color[2])) * flash,
     ],
     vignette: [
-      Math.max(0.5, 1.05 - 0.4 * tension - 0.25 * build),
-      Math.max(0.14, 0.25 - 0.1 * tension - 0.12 * build),
-      Math.max(0.08, 0.55 - 0.25 * tension - 0.25 * build),
+      Math.max(0.6, 1.1 - 0.3 * tension - 0.1 * build),
+      Math.max(0.16, 0.3 - 0.08 * tension - 0.05 * build),
+      Math.max(0.3, 0.72 - 0.2 * tension - 0.15 * build),
     ],
-    drain: 0.75 * build,
     inhale,
-    glitch,
-    glitchSeed: unit((sixteenth >>> 0) ^ 0x51ed),
-    posterize,
     hold,
   }
 }
@@ -366,9 +355,9 @@ export const momentsPage = <M>(lab: MomentLab<M>) => {
   const dt = 1 / 60
 
   if (show === 'transitions') {
-    // Each change, from Halo to Tunnel in the drop, at five points.
-    const from = scene(params.get('from') ?? 'Halo')
-    const to = scene(params.get('to') ?? 'Tunnel')
+    // Each change, from Mandala to Lasers in the drop, at five points.
+    const from = scene(params.get('from') ?? 'Mandala')
+    const to = scene(params.get('to') ?? 'Lasers')
     const points = [0, 0.12, 0.3, 0.55, 0.8]
     const start = BAR * 21
     for (const name of TRANSITIONS.slice(1)) {
@@ -397,11 +386,11 @@ export const momentsPage = <M>(lab: MomentLab<M>) => {
       }
     }
   } else if (show === 'build') {
-    // The build over bars 16 to 20 and the drop on bar 20, on Stars, which
-    // shatters into Tunnel on the landing (or `?from=` into `?to=`). Picks
-    // in bars from the start.
-    const from = scene(params.get('from') ?? 'Stars')
-    const to = scene(params.get('to') ?? 'Tunnel')
+    // The build over bars 16 to 20 and the drop on bar 20, on Skyline,
+    // which shatters into Lasers on the landing (or `?from=` into `?to=`).
+    // Picks in bars from the start.
+    const from = scene(params.get('from') ?? 'Skyline')
+    const to = scene(params.get('to') ?? 'Lasers')
     const picks: Array<[number, string]> = [
       [15.5, 'before the build'],
       [17, 'build, bar 1'],
@@ -443,10 +432,10 @@ export const momentsPage = <M>(lab: MomentLab<M>) => {
         next++
       }
     }
-  } else if (show === 'glitch') {
+  } else if (show === 'fill') {
     // A fill (the second half of bar 19), and the climax's bursts.
     const picks = [19.55, 19.62, 19.7, 19.86, 21.75, 21.8, 23.75, 23.8]
-    for (const name of ['Halo', 'Terrain']) {
+    for (const name of ['Mandala', 'Skyline']) {
       engine.clearScenes()
       const song = lab.song(BPM)
       let next = 0
@@ -469,7 +458,7 @@ export const momentsPage = <M>(lab: MomentLab<M>) => {
 
 /**
  * What a change of scene costs, against the scene alone: each change from
- * Halo into each heavy scene, the whole frame, `FRAMES` frames between
+ * Mandala into each heavy scene, the whole frame, `FRAMES` frames between
  * two reads of a pixel, the median of `?runs=` (5). The dissolve it
  * replaced drew both scenes in turn, so it cost about one scene too, plus
  * reading both in `final`.
@@ -496,13 +485,13 @@ const benchChanges = <M>(
   // oxlint-disable-next-line foldkit/no-impure-call-at-decision-time
   const clock = () => performance.now()
   const rows: Array<[string, number, number, SceneChange | undefined]> = []
-  for (const into of ['Tunnel', 'Terrain']) {
+  for (const into of ['Lasers', 'Skyline']) {
     const to = lab.scenes.findIndex(name => name === into)
-    const from = lab.scenes.findIndex(name => name === 'Halo')
+    const from = lab.scenes.findIndex(name => name === 'Mandala')
     rows.push([`${into} alone`, to, to, undefined])
     for (const name of TRANSITIONS.slice(1))
       rows.push([
-        `Halo → ${into} ${name}`,
+        `Mandala → ${into} ${name}`,
         from,
         to,
         { kind: transitionCode(name), seed: 0.37 },

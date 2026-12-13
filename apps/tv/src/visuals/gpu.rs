@@ -10,8 +10,9 @@
 //!    size, reading its last frame from the other (trails, ink, echoes).
 //!    While one scene takes over from another, only the one coming in
 //!    draws; the one leaving keeps its last frame, frozen, so a change of
-//!    scene costs no more than one scene (`transition.rs`). Terrain draws
-//!    its land on top, as a mesh over the sky. Swarm and Coral first run a
+//!    scene costs no more than one scene (`transition.rs`). A scene's mesh
+//!    layers (`scenes.rs`) go on top, into the same target: Skyline's towers
+//!    over its sky, Lasers' beams over the haze. Swarm and Coral first run a
 //!    simulation on the GPU, in integer textures (`sims.rs`), and Swarm
 //!    adds its particles on top as points. Diorama draws its relief first,
 //!    with a depth buffer, and its backdrop behind it.
@@ -20,8 +21,8 @@
 //!    drawn over a thirty-second as many pixels as a scene.
 //! 3. `final.glsl` destroys the frozen scene (shatters, melts, rushes
 //!    through, datamoshes, or wipes it) to show the next, and adds the
-//!    glow, the camera tricks, the build-ups and landings, the glitch
-//!    layer, the tone, the vignette, and the shade the app's words need,
+//!    glow, the camera tricks, the build-ups and landings, the tone,
+//!    the vignette, and the shade the app's words need,
 //!    into a picture the scenes' size. A shatter first works out its
 //!    shards once (`shards.glsl`); a datamosh also writes the frozen frame
 //!    back, dragged a step on, as a second output, so its smears build up.
@@ -32,7 +33,8 @@
 //!    size, where a pixel costs a half to a fifth of one at the screen's.
 //!
 //! Each scene's size follows the TV (`sizing.rs`): it shrinks when its
-//! frames come late, and settles on the largest size it can hold.
+//! frames come late, or steadily under 60 a second, and settles on the
+//! largest size it can hold.
 //!
 //! Every pass covers its whole target, and says so before it draws
 //! (`begin_pass`): a tiled GPU like the TV's Mali then skips loading the
@@ -45,48 +47,33 @@ use glow::HasContext;
 
 use super::diorama::{self, Camera, Depth, Shatter};
 use super::director::{MONTAGE, SCENES, Shot, Showing, scene_index};
-use super::look::{COVER_SIDE, Cover, DEFAULT_COLORS, turned};
+use super::film::{Picture, Player};
+use super::look::{COVER_SIDE, Cover, Mood, Palette};
 use super::montage::{Cutter, MontageAtlas, MontageShot};
 use super::motion::{Motion, Screen, hash, hit, unit};
 use super::music::{
     AHEAD_BEHIND, AHEAD_ROWS, BANDS, HISTORY_ROWS, LEVELS, Listener, Music, SCORE_COLUMNS, WAVE,
 };
+use super::scenes::{Blend, Layer, SceneSpec};
 use super::sims::Sims;
-use super::sizing::{Change, Sizing};
+use super::sizing::{Change, Seen, Sizing};
 use super::transition::{SceneChange, TRANSITIONS};
 
 pub(super) const COMMON: &str = include_str!("shaders/common.glsl");
 pub(super) const FRAGMENT: &str = include_str!("shaders/fragment.glsl");
 pub(super) const HELPERS: &str = include_str!("shaders/helpers.glsl");
 pub(super) const FULLSCREEN: &str = include_str!("shaders/fullscreen.vert");
+/// What comes before a mesh layer's own vertex and fragment shaders
+/// (`scenes::Layer`), after `common.glsl` and, for the vertex shader,
+/// `helpers.glsl`.
+const LAYER_VERTEX: &str = include_str!("shaders/layer_vertex.glsl");
+const LAYER_FRAGMENT: &str = include_str!("shaders/layer_fragment.glsl");
 
-/// Each scene's shader, in the order of `director::SCENES`.
-const SCENE_SHADERS: [(&str, &str); SCENES.len()] = [
-    ("silk.glsl", include_str!("shaders/silk.glsl")),
-    ("ink.glsl", include_str!("shaders/ink.glsl")),
-    ("terrain.glsl", include_str!("shaders/terrain.glsl")),
-    ("halo.glsl", include_str!("shaders/halo.glsl")),
-    ("tunnel.glsl", include_str!("shaders/tunnel.glsl")),
-    ("aurora.glsl", include_str!("shaders/aurora.glsl")),
-    ("stars.glsl", include_str!("shaders/stars.glsl")),
-    ("swarm.glsl", include_str!("shaders/swarm.glsl")),
-    ("coral.glsl", include_str!("shaders/coral.glsl")),
-    ("diorama.glsl", include_str!("shaders/diorama.glsl")),
-    ("montage.glsl", include_str!("shaders/montage.glsl")),
-];
 /// The montage's atlas (`montage.rs`).
 const MONTAGE_UNIT: u32 = 9;
 /// Rows of the montage's atlas uploaded a frame: a 1080-row atlas goes up
 /// over eight frames, about 1.4 MB each.
 const MONTAGE_STRIP_ROWS: u32 = 136;
-/// The scene whose land is drawn as a mesh on top of its sky.
-const TERRAIN: usize = 2;
-/// Terrain's mesh (`terrain.vert`, which works out the same): a column on
-/// each band of the history, the road's middle and edge, and five far
-/// columns (`FAR_COLUMNS`), each side; a row for each history row and the
-/// far edge. One triangle strip a pair of rows, joined by empty triangles.
-const LAND_COLUMNS: i32 = 2 * (1 + BANDS as i32 + 5) + 1;
-const LAND_VERTICES: i32 = HISTORY_ROWS as i32 * (2 * LAND_COLUMNS + 2) - 2;
 /// The scene whose relief is drawn as a mesh, before its backdrop.
 const DIORAMA: usize = scene_index("Diorama");
 
@@ -107,6 +94,15 @@ const STEADY_AFTER: u32 = 3;
 /// (`uDepth` on 8, `uMontage` on 9, `particles::STATE_UNIT` and
 /// `STATE2_UNIT`).
 const UNITS: usize = 13;
+/// The unit the film's external texture binds to (`film.glsl`): past the
+/// scenes' units, and only its external target is touched, saved and put
+/// back by `film_frame` itself (querying that binding needs the extension).
+const FILM_UNIT: u32 = UNITS as u32;
+/// `GL_TEXTURE_EXTERNAL_OES` and its binding, for the film.
+const TEXTURE_EXTERNAL: u32 = 0x8D65;
+const TEXTURE_BINDING_EXTERNAL: u32 = 0x8D67;
+/// The extension the film's shader needs.
+const FILM_EXTENSION: &str = "GL_OES_EGL_image_external_essl3";
 
 pub(super) type Gl = glow::Context;
 
@@ -114,6 +110,38 @@ pub(super) type Gl = glow::Context;
 pub(super) struct Program {
     pub(super) program: glow::Program,
     uniforms: HashMap<String, glow::UniformLocation>,
+}
+
+/// How the renderer draws: for the TV, live, or for a film rendered ahead
+/// on a desktop GPU, as long as each frame takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Quality {
+    /// Scenes sized to keep the TV's frames on time (`sizing.rs`), at most
+    /// `BASE_HEIGHT` tall; mediump pixels.
+    #[default]
+    Live,
+    /// Every shader gets `#define FILM 1` (right after `#version`), and
+    /// highp pixels (`fragment.glsl`), so a scene can do more under
+    /// `#ifdef FILM`; scenes are drawn at the screen's full size, never
+    /// shrunk; layers draw their `film_vertices`.
+    Film,
+}
+
+impl Quality {
+    /// `source` (a whole shader, starting `#version 300 es`) for this tier.
+    fn define(self, source: &str) -> String {
+        match (self, source.strip_prefix("#version 300 es\n")) {
+            (Self::Film, Some(rest)) => format!("#version 300 es\n#define FILM 1\n{rest}"),
+            _ => source.to_owned(),
+        }
+    }
+}
+
+/// A scene's programs: its full-screen pass (none for a scene of layers
+/// alone, `SceneSpec::shader`) and each of its layers', in order.
+struct ScenePrograms {
+    main: Option<Program>,
+    layers: Vec<Program>,
 }
 
 /// A texture to draw into.
@@ -147,6 +175,20 @@ pub struct Shade {
     pub centre: f32,
 }
 
+/// How a frame shows the film (`Renderer::film_frame`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FilmLook {
+    pub(super) picture: Picture,
+    /// How much it covers the scenes, 0 to 1.
+    pub(super) mix: f32,
+    /// The visuals' own fade in, as `uKeep` is for the scenes.
+    pub(super) fade: f32,
+    pub(super) shade: Shade,
+    /// The screen's size.
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
 /// What happened when the renderer started, for the server's log.
 pub struct Report {
     pub renderer: String,
@@ -155,9 +197,11 @@ pub struct Report {
 }
 
 pub struct Renderer {
+    quality: Quality,
     vao: glow::VertexArray,
-    scenes: Vec<Option<Program>>,
-    land: Option<Program>,
+    /// Each scene's programs, in the order of `SCENES`; none for a scene
+    /// any of whose shaders failed to compile.
+    scenes: Vec<Option<ScenePrograms>>,
     bright: Program,
     blur: Program,
     final_pass: Program,
@@ -175,6 +219,9 @@ pub struct Renderer {
     /// Which buffers it draws is its own state, not Skia's.
     mosh: glow::Framebuffer,
     present: Program,
+    /// The song's film in place of the scenes (`film.glsl`, `film.rs`),
+    /// when the GPU can sample the video decoder's pictures.
+    film: Option<Program>,
     slots: [Slot; 2],
     /// The finished picture, the scenes' size, before `present` stretches it.
     picture: Target,
@@ -201,7 +248,8 @@ pub struct Renderer {
     depth_shown: Option<Arc<Depth>>,
     depth_buffer: Option<(glow::Renderbuffer, i32, i32)>,
     shatter: Shatter,
-    colors: [[f32; 3]; 4],
+    /// The cover's palette (look.rs), painted each frame by the music.
+    colors: Palette,
     has_cover: bool,
     /// Each scene's size, in the order of `SCENES`.
     sizing: [Sizing; SCENES.len()],
@@ -226,9 +274,15 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Compile everything. A scene that fails to compile is left out; the
-    /// passes every frame needs must compile or there are no visuals.
+    /// Compile everything for the TV (`Quality::Live`). A scene that fails
+    /// to compile is left out; the passes every frame needs must compile or
+    /// there are no visuals.
     pub fn new(gl: &Gl) -> Result<(Self, Report), Report> {
+        Self::new_with(gl, Quality::Live)
+    }
+
+    /// Compile everything for `quality`: see `Quality`.
+    pub fn new_with(gl: &Gl, quality: Quality) -> Result<(Self, Report), Report> {
         let report = |errors| Report {
             renderer: unsafe { gl.get_parameter_string(glow::RENDERER) },
             version: unsafe { gl.get_parameter_string(glow::VERSION) },
@@ -240,7 +294,7 @@ impl Renderer {
             return Err(report(errors));
         }
         let saved = Saved::save(gl);
-        let built = unsafe { Self::build(gl, &mut errors) };
+        let built = unsafe { Self::build(gl, quality, &mut errors) };
         saved.restore(gl);
         match built {
             Some(renderer) => Ok((renderer, report(errors))),
@@ -248,34 +302,51 @@ impl Renderer {
         }
     }
 
-    unsafe fn build(gl: &Gl, errors: &mut Vec<String>) -> Option<Self> {
+    unsafe fn build(gl: &Gl, quality: Quality, errors: &mut Vec<String>) -> Option<Self> {
         unsafe {
             let fragment = |body: &str| {
                 format!("#version 300 es\n{COMMON}\n{FRAGMENT}\n{HELPERS}\n#line 1\n{body}")
             };
             let vertex = format!("#version 300 es\n{FULLSCREEN}");
+            // Every program goes through here, so a film's `FILM` reaches
+            // them all, the simulations' too.
             let mut compile = |name: &str, vertex: &str, fragment: &str| {
-                program(gl, vertex, fragment)
+                let (vertex, fragment) = (quality.define(vertex), quality.define(fragment));
+                program(gl, &vertex, &fragment)
                     .map_err(|error| errors.push(format!("{name}: {error}")))
                     .ok()
             };
-            let scenes = SCENE_SHADERS
+            // Each scene: its full-screen pass and its layers, all or none.
+            let scenes = SCENES
                 .iter()
-                .map(|(name, body)| compile(name, &vertex, &fragment(body)))
+                .map(|spec| {
+                    let main = match &spec.shader {
+                        Some(shader) => {
+                            Some(compile(shader.file, &vertex, &fragment(shader.source))?)
+                        }
+                        None => None,
+                    };
+                    let mut layers = Vec::new();
+                    for layer in spec.layers {
+                        let (vertex, fragment) = layer_sources(spec, layer);
+                        let name = format!(
+                            "{} layer ({} + {})",
+                            spec.name, layer.vertex.file, layer.fragment.file
+                        );
+                        match compile(&name, &vertex, &fragment) {
+                            Some(program) => layers.push(program),
+                            None => {
+                                for program in main.iter().chain(&layers) {
+                                    gl.delete_program(program.program);
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                    Some(ScenePrograms { main, layers })
+                })
                 .collect();
-            let terrain = SCENE_SHADERS[TERRAIN].1;
-            let land = compile(
-                "terrain.vert",
-                &format!(
-                    "#version 300 es\n#define TERRAIN_LAND\n{COMMON}\n{HELPERS}\n#line 1\n{terrain}\n#line 1\n{}",
-                    include_str!("shaders/terrain.vert")
-                ),
-                &format!(
-                    "#version 300 es\n{COMMON}\n#line 1\n{}",
-                    include_str!("shaders/terrain.frag")
-                ),
-            );
-            let diorama = SCENE_SHADERS[DIORAMA].1;
+            let diorama = SCENES[DIORAMA].shader.map_or("", |shader| shader.source);
             let relief_vertex = format!(
                 "#version 300 es\n#define DIORAMA_MESH\n{COMMON}\n{HELPERS}\n#line 1\n{diorama}\n#line 1\n{}",
                 include_str!("shaders/diorama.vert")
@@ -321,6 +392,25 @@ impl Renderer {
                 &vertex,
                 &fragment(include_str!("shaders/present.glsl")),
             );
+            // The song's film (`film.rs`) samples the video decoder's
+            // pictures as an external texture, which needs an extension in
+            // the shader. Only the TV plays films.
+            let film = (quality == Quality::Live
+                && gl.supported_extensions().contains(FILM_EXTENSION))
+            .then(|| {
+                compile(
+                    "film.glsl",
+                    &vertex,
+                    &format!(
+                        "#version 300 es\n#extension {FILM_EXTENSION} : require\n\
+                         precision mediump samplerExternalOES;\n\
+                         #define FILM_SAMPLER samplerExternalOES\n\
+                         {COMMON}\n{FRAGMENT}\n{HELPERS}\n#line 1\n{}",
+                        include_str!("shaders/film.glsl")
+                    ),
+                )
+            })
+            .flatten();
             // The shatter reads its shards from a texture this works out;
             // without it, a shatter cuts.
             let shards = compile(
@@ -377,12 +467,13 @@ impl Renderer {
             let shard_field = target(gl, 4, 4)?;
             let mosh = gl.create_framebuffer().ok()?;
             Some(Self {
+                quality,
                 vao,
                 scenes,
-                land,
                 bright,
                 blur,
                 present,
+                film,
                 slots,
                 final_pass,
                 changes,
@@ -406,9 +497,10 @@ impl Renderer {
                 depth_shown: None,
                 depth_buffer: None,
                 shatter: Shatter::default(),
-                colors: DEFAULT_COLORS,
+                colors: Palette::joshify(),
                 has_cover: false,
-                sizing: Default::default(),
+                // (`Default` for arrays stops at 32 scenes.)
+                sizing: std::array::from_fn(|_| Sizing::default()),
                 frame: 0,
                 alone: None,
                 steady: 0,
@@ -423,14 +515,13 @@ impl Renderer {
         }
     }
 
-    /// Whether `scene` compiled, and has what it needs: a simulation's
-    /// textures, for Diorama the cover and its depth, and for Montage the
-    /// song's montage.
+    /// Whether `scene` compiled (its full-screen pass and every layer), and
+    /// has what it needs: a simulation's textures, for Diorama the cover
+    /// and its depth, and for Montage the song's montage.
     pub fn can_draw(&self, scene: usize) -> bool {
         ready(
             scene,
             self.scenes.get(scene).is_some_and(Option::is_some),
-            self.land.is_some(),
             self.relief.is_some(),
             self.has_cover && self.depth_shown.is_some(),
         ) && self.sims.ready(scene)
@@ -523,17 +614,25 @@ impl Renderer {
         saved.restore(gl);
     }
 
-    /// Each scene shown so far and its size, for the server's log:
-    /// "Silk 100%, Halo 60%, Terrain 35% at 30 fps".
-    pub fn sizes(&self) -> String {
+    /// Each scene shown so far and its size, for the server's log, with
+    /// how its frames came alone since the last report (and starts that
+    /// count over): "Silk 100% (60 fps), Halo 60% (52 fps, 4% late),
+    /// Terrain 35% at 30 fps".
+    pub fn sizes(&mut self) -> String {
         let sizes: Vec<String> = self
             .sizing
-            .iter()
+            .iter_mut()
             .zip(SCENES.iter())
             .filter(|(sizing, _)| sizing.shown())
             .map(|(sizing, spec)| {
                 let rate = if sizing.half_rate() { " at 30 fps" } else { "" };
-                format!("{} {:.0}%{rate}", spec.name, sizing.scale() * 100.0)
+                let seen = sizing.take_seen();
+                format!(
+                    "{} {:.0}%{rate}{}",
+                    spec.name,
+                    sizing.scale() * 100.0,
+                    seen_line(seen)
+                )
             })
             .collect();
         if sizes.is_empty() {
@@ -555,7 +654,7 @@ impl Renderer {
         }
         self.cover_shown = cover.cloned();
         self.has_cover = cover.is_some();
-        self.colors = cover.map_or(DEFAULT_COLORS, |cover| cover.colors);
+        self.colors = cover.map_or_else(Palette::joshify, |cover| cover.palette);
         if let Some(cover) = cover {
             let saved = Saved::save(gl);
             unsafe {
@@ -608,6 +707,10 @@ impl Renderer {
         let Some(scene) = self.alone else {
             return;
         };
+        // A film takes as long as it takes: always the full size.
+        if self.quality == Quality::Film {
+            return;
+        }
         if self.steady < STEADY_AFTER {
             return;
         }
@@ -626,6 +729,12 @@ impl Renderer {
             Some(Change::Grew) => {
                 log::info!(
                     "visuals: {name} has room to grow, drawing it at {}",
+                    sizing.scale()
+                );
+            }
+            Some(Change::Back) => {
+                log::info!(
+                    "visuals: {name} was no quicker smaller, drawing it at {} again",
                     sizing.scale()
                 );
             }
@@ -718,7 +827,7 @@ impl Renderer {
                 self.ensure_slot(gl, next, Some(shot.current.scene), screen, false)
             });
             let mix = shot.next.map_or(0.0, |(_, progress)| progress);
-            let look = Screen::new(music, self.colors[0]);
+            let look = Screen::new(music, self.colors.paint(&Mood::of(music)).anchor());
 
             // Which scenes move this frame.
             let even = self.frame.is_multiple_of(2);
@@ -775,16 +884,134 @@ impl Renderer {
 
             // The screen. Skia cleared it and has moved on to our passes,
             // so a tiled GPU would load it back from memory before this
-            // draw: clearing it again says the picture covers it all.
+            // draw: clearing it again says the picture covers it all. Its
+            // depth and stencil too, if the surface has them: cleared
+            // colour alone, a Mali still reads those back in, a whole
+            // screen's worth. Skia doesn't keep anything in them across
+            // its flush before our call, so it loses nothing.
             gl.bind_framebuffer(glow::FRAMEBUFFER, saved.framebuffer);
             gl.viewport(0, 0, width as i32, height as i32);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.depth_mask(true);
+            gl.clear_depth_f32(1.0);
+            gl.stencil_mask(!0);
+            gl.clear_stencil(0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
             gl.use_program(Some(self.present.program));
             bind_texture(gl, &self.present, "uPicture", 0, self.picture.texture);
             fullscreen(gl);
         }
         saved.restore(gl);
+    }
+
+    /// Whether this GPU can show a song's film.
+    pub fn can_draw_film(&self) -> bool {
+        self.film.is_some()
+    }
+
+    /// The film's part of a frame, after the scenes (if they drew): take
+    /// the `current` player's newest frame into its texture (every frame,
+    /// or its decoder stalls with nowhere to put the next), then, if
+    /// asked, draw a film picture over the whole screen (`film.glsl`):
+    /// over the scenes at `look.mix`, or alone. Returns the frame the
+    /// current player's texture holds, once it holds one.
+    pub(super) fn film_frame(
+        &mut self,
+        gl: &Gl,
+        mut current: Option<&mut Player>,
+        leaving: Option<&Player>,
+        look: Option<FilmLook>,
+    ) -> Option<usize> {
+        let Some(film) = &self.film else {
+            return None;
+        };
+        if current.is_none() && look.is_none() {
+            return None;
+        }
+        let saved = Saved::save(gl);
+        let latched = unsafe {
+            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
+            let bound = gl.get_parameter_texture(TEXTURE_BINDING_EXTERNAL);
+            let sampler = gl.get_parameter_sampler(glow::SAMPLER_BINDING);
+            gl.bind_sampler(FILM_UNIT, None);
+            // Taking the newest frame binds its texture to this unit's
+            // external target.
+            let latched = current.as_deref_mut().and_then(Player::latch);
+            let picture = look.and_then(|look| {
+                let player = match look.picture {
+                    Picture::Current => current.as_deref(),
+                    Picture::Leaving => leaving,
+                }?;
+                Some((look, player.texture(), player.transform()?))
+            });
+            if let Some((look, texture, transform)) = picture
+                && look.width > 0
+                && look.height > 0
+            {
+                let (width, height) = (look.width as i32, look.height as i32);
+                gl.bind_vertex_array(Some(self.vao));
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::STENCIL_TEST);
+                gl.disable(glow::CULL_FACE);
+                gl.disable(glow::DITHER);
+                gl.color_mask(true, true, true, true);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, saved.framebuffer);
+                gl.viewport(0, 0, width, height);
+                if look.mix >= 1.0 {
+                    // The film alone: the screen as `draw` leaves it for a
+                    // tiled GPU, cleared so nothing is read back.
+                    gl.disable(glow::BLEND);
+                    gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                    gl.depth_mask(true);
+                    gl.clear_depth_f32(1.0);
+                    gl.stencil_mask(!0);
+                    gl.clear_stencil(0);
+                    gl.clear(
+                        glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT,
+                    );
+                } else {
+                    // Over the scenes, keeping the screen's alpha.
+                    gl.enable(glow::BLEND);
+                    gl.blend_equation(glow::FUNC_ADD);
+                    gl.blend_func_separate(
+                        glow::SRC_ALPHA,
+                        glow::ONE_MINUS_SRC_ALPHA,
+                        glow::ZERO,
+                        glow::ONE,
+                    );
+                }
+                gl.use_program(Some(film.program));
+                gl.bind_texture(TEXTURE_EXTERNAL, Some(texture));
+                if let Some(at) = film.uniforms.get("uFilm") {
+                    gl.uniform_1_i32(Some(at), FILM_UNIT as i32);
+                }
+                if let Some(at) = film.uniforms.get("uFilmTransform") {
+                    gl.uniform_matrix_4_f32_slice(Some(at), false, &transform);
+                }
+                set_vec2(gl, film, "uRes", width as f32, height as f32);
+                set_f32(gl, film, "uMix", look.mix.clamp(0.0, 1.0));
+                set_f32(gl, film, "uKeep", look.fade);
+                set_f32(gl, film, "uSide", look.shade.side);
+                set_f32(gl, film, "uCentre", look.shade.centre);
+                // As `compose` sets it, at the screen's size.
+                let reach = 0.3 * (width as f32).hypot(height as f32);
+                set_vec2(
+                    gl,
+                    film,
+                    "uPool",
+                    width as f32 / reach,
+                    height as f32 / reach,
+                );
+                fullscreen(gl);
+            }
+            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
+            gl.bind_texture(TEXTURE_EXTERNAL, bound);
+            gl.bind_sampler(FILM_UNIT, sampler);
+            latched
+        };
+        saved.restore(gl);
+        latched
     }
 
     /// The glow, then the picture: the scenes in slots `a` and `b` (if
@@ -958,22 +1185,20 @@ impl Renderer {
             set_f32(gl, program, "uMix", mix);
             set_f32(gl, program, "uTransStep", (music.dt * 60.0).clamp(0.0, 3.0));
             // The change of scene (`transition.rs`) and the moments
-            // (`Screen`): the build, the inhale, the glitch.
+            // (`Screen`): the build and the inhale.
             set_f32(gl, program, "uTransSeed", change.seed);
-            set_f32(gl, program, "uCueDrain", look.drain);
             set_f32(gl, program, "uCueInhale", look.inhale);
-            set_f32(gl, program, "uGlitch", look.glitch);
-            set_f32(gl, program, "uGlitchSeed", look.glitch_seed);
-            set_f32(gl, program, "uGlitchPosterize", look.posterize);
             set_f32(gl, program, "uPunch", look.punch);
             set_f32(gl, program, "uBulge", look.bulge);
             set_f32(gl, program, "uLift", look.lift);
             set_f32(gl, program, "uSplit", look.split);
             set_f32(gl, program, "uGlow", look.glow);
+            set_f32(gl, program, "uSat", look.saturation);
             set_vec3(gl, program, "uFlash", look.flash);
             set_vec3(gl, program, "uVignette", look.vignette);
-            // The light shade the app's words always need (`final.glsl`).
-            set_f32(gl, program, "uKeep", fade * (1.0 - 0.227));
+            // The fade in; the words' shade is only where they are
+            // (`final.glsl`).
+            set_f32(gl, program, "uKeep", fade);
             set_f32(gl, program, "uSide", shade.side);
             set_f32(gl, program, "uCentre", shade.centre);
             // Slint's radial gradient reaches half the diagonal; the pool
@@ -991,6 +1216,9 @@ impl Renderer {
 
     /// The size `scene` draws at on a `width` × `height` screen.
     fn scene_size(&self, scene: usize, (width, height): (u32, u32)) -> (i32, i32) {
+        if self.quality == Quality::Film {
+            return (width as i32, height as i32);
+        }
         let tall = (BASE_HEIGHT.min(height) as f32 * self.sizing[scene].scale())
             .round()
             .max(90.0);
@@ -1090,6 +1318,13 @@ impl Renderer {
                 slot.fresh = false;
                 return;
             }
+            // Layers that depth-test get the depth buffer, the target's size.
+            let spec = &SCENES[scene];
+            let depth = spec.layers.iter().any(|layer| layer.depth);
+            if depth {
+                let target = &self.slots[slot].targets[1];
+                self.ensure_depth_buffer(gl, target.width, target.height);
+            }
             let [read, write] = &self.slots[slot].targets;
             let fresh = self.slots[slot].fresh;
             // A scene that simulates runs its simulation first, from the
@@ -1101,36 +1336,66 @@ impl Renderer {
                 self.bind_inputs(gl, program, None);
             };
             sims.before(gl, scene, music, showing.seed, fresh, &prepare);
-            begin_pass(gl, write);
-            if let Some(program) = self.scenes.get(scene).and_then(Option::as_ref) {
-                gl.use_program(Some(program.program));
-                self.set_music(
-                    gl,
-                    program,
-                    music,
-                    (write.width, write.height),
-                    Some(showing),
-                    listener,
-                );
-                self.bind_inputs(gl, program, Some(read.texture));
-                sims.bind(gl, scene, program);
-                fullscreen(gl);
+            // The depth buffer goes on before the first draw, not between
+            // the passes: a tiled GPU would write the picture out and read
+            // it back in to change what the target has.
+            let depth_buffer = self.depth_buffer.filter(|_| depth);
+            begin_scene_pass(gl, write, depth_buffer.map(|(buffer, _, _)| buffer));
+            let programs = self.scenes.get(scene).and_then(Option::as_ref);
+            match programs.map(|programs| &programs.main) {
+                Some(Some(program)) => {
+                    gl.use_program(Some(program.program));
+                    self.set_music(gl, program, music, size, Some(showing), listener);
+                    self.bind_inputs(gl, program, Some(read.texture));
+                    sims.bind(gl, scene, program);
+                    fullscreen(gl);
+                }
+                // A scene of layers alone starts from black.
+                Some(None) => {
+                    gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+                None => {}
             }
             sims.after(gl, scene, write, &prepare);
-            if scene == TERRAIN
-                && let Some(land) = &self.land
-            {
-                gl.use_program(Some(land.program));
-                self.set_music(
-                    gl,
-                    land,
-                    music,
-                    (write.width, write.height),
-                    Some(showing),
-                    listener,
+            if let Some(programs) = programs {
+                for (layer, program) in spec.layers.iter().zip(&programs.layers) {
+                    // A layer whose depth buffer couldn't be made is left out.
+                    if layer.depth && depth_buffer.is_none() {
+                        continue;
+                    }
+                    set_layer_state(gl, layer);
+                    gl.use_program(Some(program.program));
+                    self.set_music(gl, program, music, size, Some(showing), listener);
+                    self.bind_inputs(gl, program, Some(read.texture));
+                    let mode = layer.primitive.gl();
+                    let vertices = layer.count(self.quality == Quality::Film);
+                    // The vertex shader normalises `gl_VertexID` by these.
+                    if let Some(at) = program.uniforms.get("uVertices") {
+                        gl.uniform_1_i32(Some(at), vertices);
+                    }
+                    if let Some(at) = program.uniforms.get("uInstances") {
+                        gl.uniform_1_i32(Some(at), layer.instances);
+                    }
+                    if layer.instances > 1 {
+                        gl.draw_arrays_instanced(mode, 0, vertices, layer.instances);
+                    } else {
+                        gl.draw_arrays(mode, 0, vertices);
+                    }
+                }
+                gl.disable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                gl.depth_mask(true);
+            }
+            if depth_buffer.is_some() {
+                // The depth is not needed after the frame: don't write it out.
+                gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::DEPTH_ATTACHMENT]);
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    glow::DEPTH_ATTACHMENT,
+                    glow::RENDERBUFFER,
+                    None,
                 );
-                self.bind_inputs(gl, land, None);
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, LAND_VERTICES);
             }
             self.sims = sims;
             let slot = &mut self.slots[slot];
@@ -1176,8 +1441,13 @@ impl Renderer {
     ) {
         unsafe {
             let [read, write] = &self.slots[slot].targets;
-            let (Some(Some(backdrop)), Some(relief), Some((buffer, _, _))) =
-                (self.scenes.get(DIORAMA), &self.relief, self.depth_buffer)
+            let backdrop = self
+                .scenes
+                .get(DIORAMA)
+                .and_then(Option::as_ref)
+                .and_then(|programs| programs.main.as_ref());
+            let (Some(backdrop), Some(relief), Some((buffer, _, _))) =
+                (backdrop, &self.relief, self.depth_buffer)
             else {
                 begin_pass(gl, write);
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
@@ -1314,37 +1584,37 @@ impl Renderer {
             f("uRiser", parts.riser);
             f("uFill", parts.fill);
             f("uRepeat", parts.repeat);
+            f(
+                "uSection",
+                music
+                    .section
+                    .as_ref()
+                    .map_or(0.0, |section| section.group as f32),
+            );
             // The choreography (`cues.rs`): seconds until the build under
             // way lands, how far into it, and the climax.
             f("uCueIn", parts.cue.until);
             f("uCueBuild", parts.cue.build);
             f("uCueClimax", parts.cue.climax);
+            f("uCueSince", parts.cue.since);
+            f("uCueLanded", parts.cue.landed);
+            f("uDt", music.dt.clamp(1.0 / 240.0, 0.1));
             f("uScoreRate", listener.ahead_rate);
             f("uScoreShift", listener.ahead_shift);
             f("uScoreBehind", AHEAD_BEHIND as f32);
-            // The harmony turns the cover's colors, and a minor chord
-            // deepens them a little.
-            let colors = self
-                .colors
-                .map(|color| turned(color, parts.turn, 0.12 * parts.minor));
-            for (name, color) in ["uColorA", "uColorB", "uColorC", "uColorD"]
-                .iter()
-                .zip(colors)
-            {
-                if let Some(at) = program.uniforms.get(*name) {
-                    gl.uniform_3_f32(Some(at), color[0], color[1], color[2]);
-                }
+            // The cover's palette as the music moves it (look.rs): the
+            // harmony turns it, a minor chord cools it, a new chord lights
+            // it, and the walk along it drifts.
+            let painted = self.colors.paint(&Mood::of(music));
+            for (name, color) in painted.named {
+                set_vec3(gl, program, name, color);
             }
+            if let Some(at) = program.uniforms.get("uPalette") {
+                gl.uniform_3_f32_slice(Some(at), painted.ring.as_flattened());
+            }
+            f("uPalShift", painted.shift);
 
-            let motion = Motion::new(music, seed);
-            if let Some(at) = program.uniforms.get("uPour") {
-                gl.uniform_4_f32_slice(Some(at), motion.pour.as_flattened());
-            }
-            for (name, [x, y, z, w]) in [("uTurn", motion.turn), ("uFlight", motion.flight)] {
-                if let Some(at) = program.uniforms.get(name) {
-                    gl.uniform_4_f32(Some(at), x, y, z, w);
-                }
-            }
+            let motion = Motion::new(music);
             let [x, y] = motion.shake;
             set_vec2(gl, program, "uShake", x, y);
 
@@ -1405,9 +1675,10 @@ impl Renderer {
                 .scenes
                 .into_iter()
                 .flatten()
-                .chain(self.land)
+                .flat_map(|programs| programs.main.into_iter().chain(programs.layers))
                 .chain(self.relief)
-                .chain([self.bright, self.blur, self.final_pass, self.present]);
+                .chain([self.bright, self.blur, self.final_pass, self.present])
+                .chain(self.film);
             let programs = programs
                 .chain(self.changes.into_iter().flatten())
                 .chain(self.shards);
@@ -1443,10 +1714,25 @@ impl Renderer {
     }
 }
 
-/// Whether `scene` can show: its shader `compiled`; Terrain's `land` mesh
-/// too; Diorama's `relief` mesh too, and the cover with its `depth`.
-fn ready(scene: usize, compiled: bool, land: bool, relief: bool, depth: bool) -> bool {
-    compiled && (scene != TERRAIN || land) && (scene != DIORAMA || (relief && depth))
+/// How a scene's frames came alone since the last report, for its entry
+/// in `Renderer::sizes`: " (52 fps, 4% late)", or nothing if none did.
+fn seen_line(seen: Seen) -> String {
+    if seen.frames == 0 || seen.seconds <= 0.0 {
+        return String::new();
+    }
+    let fps = seen.frames as f32 / seen.seconds;
+    let late = seen.late as f32 * 100.0 / seen.frames as f32;
+    if seen.late > 0 {
+        format!(" ({fps:.0} fps, {late:.0}% late)")
+    } else {
+        format!(" ({fps:.0} fps)")
+    }
+}
+
+/// Whether `scene` can show: its shaders `compiled`, its layers' too;
+/// Diorama's `relief` mesh too, and the cover with its `depth`.
+fn ready(scene: usize, compiled: bool, relief: bool, depth: bool) -> bool {
+    compiled && (scene != DIORAMA || (relief && depth))
 }
 
 /// The GL state Skia may rely on, saved before we draw and put back after.
@@ -1466,6 +1752,9 @@ struct Saved {
     depth_mask: bool,
     depth_clear: f32,
     depth_range: [f32; 2],
+    /// Front and back stencil write masks, and the stencil clear value.
+    stencil_mask: [u32; 2],
+    stencil_clear: i32,
     blend: bool,
     blend_func: [u32; 4],
     blend_equation: [u32; 2],
@@ -1518,6 +1807,11 @@ impl Saved {
                 depth_mask: gl.get_parameter_bool(glow::DEPTH_WRITEMASK),
                 depth_clear: depth_clear[0],
                 depth_range,
+                stencil_mask: [
+                    enum_of(glow::STENCIL_WRITEMASK),
+                    enum_of(glow::STENCIL_BACK_WRITEMASK),
+                ],
+                stencil_clear: gl.get_parameter_i32(glow::STENCIL_CLEAR_VALUE),
                 blend: gl.is_enabled(glow::BLEND),
                 blend_func: [
                     enum_of(glow::BLEND_SRC_RGB),
@@ -1565,6 +1859,10 @@ impl Saved {
             gl.clear_depth_f32(self.depth_clear);
             let [near, far] = self.depth_range;
             gl.depth_range_f32(near, far);
+            let [front, back] = self.stencil_mask;
+            gl.stencil_mask_separate(glow::FRONT, front);
+            gl.stencil_mask_separate(glow::BACK, back);
+            gl.clear_stencil(self.stencil_clear);
             let toggle = |capability, on: bool| {
                 if on {
                     gl.enable(capability);
@@ -1593,6 +1891,14 @@ impl Saved {
 }
 
 unsafe fn program(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String> {
+    // A film's `--shaders`: the files an author is editing, read at run time.
+    #[cfg(feature = "film")]
+    let rewritten = (
+        super::offline::shaders::rewrite(vertex),
+        super::offline::shaders::rewrite(fragment),
+    );
+    #[cfg(feature = "film")]
+    let (vertex, fragment) = (&*rewritten.0, &*rewritten.1);
     unsafe {
         let shader = |kind, source: &str| {
             let shader = gl.create_shader(kind)?;
@@ -1763,6 +2069,79 @@ pub(super) unsafe fn begin_pass(gl: &Gl, target: &Target) {
         bind_target(gl, target);
         gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::COLOR_ATTACHMENT0]);
     }
+}
+
+/// Draw a scene into `target`, all of it, with `depth` lent to it as its
+/// depth buffer for the frame (cleared), if given.
+unsafe fn begin_scene_pass(gl: &Gl, target: &Target, depth: Option<glow::Renderbuffer>) {
+    unsafe {
+        let Some(depth) = depth else {
+            begin_pass(gl, target);
+            return;
+        };
+        bind_target(gl, target);
+        gl.framebuffer_renderbuffer(
+            glow::FRAMEBUFFER,
+            glow::DEPTH_ATTACHMENT,
+            glow::RENDERBUFFER,
+            Some(depth),
+        );
+        gl.invalidate_framebuffer(
+            glow::FRAMEBUFFER,
+            &[glow::COLOR_ATTACHMENT0, glow::DEPTH_ATTACHMENT],
+        );
+        gl.depth_mask(true);
+        gl.clear_depth_f32(1.0);
+        gl.clear(glow::DEPTH_BUFFER_BIT);
+    }
+}
+
+/// The blending and depth test `layer` draws with. The renderer's saved
+/// state (`Saved`) covers all of it; `draw_scene` turns both off after.
+unsafe fn set_layer_state(gl: &Gl, layer: &Layer) {
+    unsafe {
+        // The target's alpha stays as the scene drew it, except opaque.
+        let blend = match layer.blend {
+            Blend::Opaque => None,
+            Blend::Add => Some((glow::ONE, glow::ONE)),
+            Blend::Alpha => Some((glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)),
+            Blend::Screen => Some((glow::ONE, glow::ONE_MINUS_SRC_COLOR)),
+        };
+        match blend {
+            Some((source, destination)) => {
+                gl.enable(glow::BLEND);
+                gl.blend_equation(glow::FUNC_ADD);
+                gl.blend_func_separate(source, destination, glow::ZERO, glow::ONE);
+            }
+            None => gl.disable(glow::BLEND),
+        }
+        if layer.depth {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LESS);
+            gl.depth_mask(layer.blend == Blend::Opaque);
+        } else {
+            gl.disable(glow::DEPTH_TEST);
+        }
+    }
+}
+
+/// A layer's vertex and fragment shaders, whole (`scenes::Layer`): the
+/// lab's `layerSources` puts them together the same way.
+fn layer_sources(spec: &SceneSpec, layer: &Layer) -> (String, String) {
+    let scene = match (&spec.shader, layer.with_scene) {
+        (Some(shader), true) => format!("#line 1\n{}\n", shader.source),
+        _ => String::new(),
+    };
+    (
+        format!(
+            "#version 300 es\n#define LAYER\n{COMMON}\n{HELPERS}\n{LAYER_VERTEX}\n{scene}#line 1\n{}",
+            layer.vertex.source
+        ),
+        format!(
+            "#version 300 es\n#define LAYER\n{COMMON}\n{LAYER_FRAGMENT}\n{HELPERS}\n#line 1\n{}",
+            layer.fragment.source
+        ),
+    )
 }
 
 pub(super) unsafe fn bind_texture(
@@ -1940,26 +2319,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_scene_has_a_shader() {
-        assert_eq!(SCENE_SHADERS.len(), SCENES.len());
-        for ((file, _), spec) in SCENE_SHADERS.iter().zip(SCENES.iter()) {
-            assert!(
-                file.starts_with(&spec.name.to_lowercase()),
-                "{file} vs {}",
-                spec.name
-            );
-        }
+    fn diorama_waits_for_the_cover_depth() {
+        assert_eq!(SCENES[DIORAMA].name, "Diorama");
+        assert!(!ready(DIORAMA, true, true, false));
+        assert!(!ready(DIORAMA, true, false, true));
+        assert!(ready(DIORAMA, true, true, true));
+        // Every other scene goes on without it, but not uncompiled.
+        let other = (DIORAMA + 1) % SCENES.len();
+        assert!(ready(other, true, false, false));
+        assert!(!ready(other, false, true, true));
     }
 
     #[test]
-    fn diorama_waits_for_the_cover_depth() {
-        assert_eq!(SCENES[DIORAMA].name, "Diorama");
-        assert!(!ready(DIORAMA, true, true, true, false));
-        assert!(!ready(DIORAMA, true, true, false, true));
-        assert!(ready(DIORAMA, true, true, true, true));
-        // Every other scene goes on without it.
-        assert!(ready(0, true, false, false, false));
-        assert!(!ready(TERRAIN, true, false, true, true));
+    fn a_scene_report_says_how_its_frames_came() {
+        assert_eq!(seen_line(Seen::default()), "");
+        let seen = Seen {
+            frames: 1560,
+            seconds: 30.0,
+            late: 62,
+        };
+        assert_eq!(seen_line(seen), " (52 fps, 4% late)");
+        let seen = Seen {
+            frames: 600,
+            seconds: 10.0,
+            late: 0,
+        };
+        assert_eq!(seen_line(seen), " (60 fps)");
+    }
+
+    #[test]
+    fn a_layer_gets_what_a_scene_gets() {
+        for spec in SCENES {
+            for layer in spec.layers {
+                let (vertex, fragment) = layer_sources(spec, layer);
+                for source in [&vertex, &fragment] {
+                    assert!(source.starts_with("#version 300 es\n#define LAYER\n"));
+                    assert!(source.contains(COMMON) && source.contains(HELPERS));
+                }
+                assert!(vertex.contains(LAYER_VERTEX) && vertex.ends_with(layer.vertex.source));
+                assert!(fragment.contains(LAYER_FRAGMENT));
+                assert!(fragment.ends_with(layer.fragment.source));
+                // The scene's own file, in the vertex shader alone.
+                if let Some(shader) = spec.shader {
+                    let scene = shader.source;
+                    assert_eq!(vertex.contains(scene), layer.with_scene, "{}", spec.name);
+                    assert!(!fragment.contains(scene), "{}", spec.name);
+                }
+            }
+        }
     }
 
     #[test]
