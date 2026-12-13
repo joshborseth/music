@@ -10,10 +10,11 @@
 //! camera (each shape has its own vantage, which the camera flies to with
 //! it), the kick's push of the camera and blast of the flock, the snare's
 //! twist, the build's squeeze and spin, the stream behind the lead melody,
-//! and the landing, which throws the flock onto a shockwave just ahead of
-//! the camera, swelling past the frame's edges, with the lens punched
-//! wide, until the second beat after, when the particles snap into the
-//! next shape. It works only from the music's values, so the lab
+//! and the landing, which throws the flock into a shockwave round the
+//! camera's view (rings swelling past the frame's edges, debris flying
+//! past the lens, the sky turned to warp), with the lens punched wide,
+//! until the fourth beat after, when the particles snap into the next
+//! shape. It works only from the music's values, so the lab
 //! (`apps/tv/visuals-lab/particles.ts`, `choreography`) makes the same
 //! moves from the same frames; keep the two in step.
 
@@ -51,8 +52,8 @@ const DROP_RISE: f32 = 0.3;
 const BURST_AHEAD: f32 = 1.7;
 const BIG_LANDING: f32 = 0.3;
 /// Beats a drop holds the swarm blown apart, at the least: it snaps back
-/// on the first beat after (the second beat after the drop's).
-const APART_BEATS: f32 = 1.5;
+/// on the first beat after (the fourth beat after the drop's).
+const APART_BEATS: f32 = 3.5;
 /// Without a beat to count, seconds a drop holds it apart.
 const APART_SECONDS: f32 = 1.2;
 /// The longest step the simulation takes; a longer frame is cut to it.
@@ -411,19 +412,25 @@ impl Choreography {
         let scatter = if self.scattered.is_some() { 1.0 } else { 0.0 };
         let snap = (-(time - self.reformed).max(0.0) * 2.5).exp();
         let morph = ((time - self.changed) / self.morph).clamp(0.0, 1.0);
-        // Apart, a spring holds each particle on its place on the swelling
-        // burst (`swarm_targets.glsl`), damped enough that the shockwave
-        // grows as one crisp shell rather than overshooting into a haze.
+        // Apart, the update pass puts each particle on its place in the
+        // burst (the stream's flag below); back together, a stiff, damped
+        // spring snaps it into the new shape within a few frames.
         let pull = if scatter > 0.0 {
             30.0
         } else {
-            20.0 * (1.0 + 5.0 * snap)
+            20.0 * (1.0 + 15.0 * snap)
         };
         let swirl =
             (0.25 + 1.2 * parts.snare + 0.5 * parts.fill) * (1.0 - 0.8 * tight) + 1.0 * scatter;
-        let drag = if scatter > 0.0 { 6.0 } else { 4.2 + 8.0 * snap };
+        let drag = if scatter > 0.0 {
+            6.0
+        } else {
+            4.2 + 24.0 * snap
+        };
         self.stream_clock += dt * (0.5 + 0.7 * music.energy);
-        let keep = 0.7 + 0.08 * scatter;
+        // Short trails: they add onto the particles drawn over them, and
+        // light past 1 would clip channel by channel, washing a color out.
+        let keep = 0.5 + 0.1 * scatter;
 
         // The camera: the two shapes' vantages, eased, then the music's
         // moves on top.
@@ -440,8 +447,7 @@ impl Choreography {
         let roll = a.roll + (b.roll - a.roll) * ease + 0.3 * land * side;
         let mut focal = a.focal + (b.focal - a.focal) * ease;
         let toward = sub(look, eye);
-        let dolly =
-            0.06 * self.push + 0.15 * tight * (1.0 - rush) - 0.12 * self.lunge - 0.15 * land;
+        let dolly = 0.2 * self.push + 0.15 * tight * (1.0 - rush) - 0.12 * self.lunge - 0.15 * land;
         eye = mix3(eye, look, dolly);
         focal *=
             (1.0 - 0.07 * self.push) * (1.0 + 0.25 * tight * (1.0 - rush)) * (1.0 - 0.2 * land);
@@ -474,11 +480,14 @@ impl Choreography {
                 } else {
                     [0.0, 0.0, 0.0, blast]
                 },
+                // The stream's last value is 2 while apart: then every
+                // particle sits exactly on its place in the burst
+                // (`particles_update.glsl`), which moves too fast to chase.
                 stream: [
                     self.stream_clock,
                     (parts.melody - 0.5) * 1.6,
                     parts.lead,
-                    0.5,
+                    if self.scattered.is_some() { 2.0 } else { 0.5 },
                 ],
             },
             moves: [
@@ -607,7 +616,7 @@ impl Swarm {
             let Some(cues) = self.cues else { return };
             // Sized for 612 rows (the scene at 85% of 720p), larger or
             // smaller with the scene; as bright in all, however many.
-            let size = 2.4 * target.height as f32 / 612.0;
+            let size = 3.0 * target.height as f32 / 612.0;
             let gain = 0.55 * 32_768.0 / self.particles.count() as f32;
             let draw = |program: &Program| {
                 prepare(program);
@@ -742,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_blows_the_shape_apart_for_two_beats() {
+    fn a_drop_blows_the_shape_apart_for_four_beats() {
         let mut choreography = Choreography::new(0.7);
         // Land a drop on a downbeat, at 10 s (bar 5).
         let frames = play(&mut choreography, 0.0, 14.0, |frame| {
@@ -767,15 +776,15 @@ mod tests {
             "only a soft spring while apart"
         );
         // Still apart through the next beat, the seconds counting...
-        let apart = at(10.9);
-        assert!((apart.form[3] - 1.9).abs() < 0.02, "{apart:?}");
-        // ...and back together on the second beat after, pulling hard,
+        let apart = at(11.9);
+        assert!((apart.form[3] - 2.9).abs() < 0.02, "{apart:?}");
+        // ...and back together on the fourth beat after, pulling hard,
         // into a new shape, all at once.
-        let back = at(11.0);
+        let back = at(12.0);
         assert_eq!(back.form[3], 0.0);
         assert_ne!(back.form[1], landed.form[1]);
         assert!(back.forces.force[0] > 40.0, "{back:?}");
-        assert!(at(11.3).form[2] >= 1.0);
+        assert!(at(12.3).form[2] >= 1.0);
     }
 
     #[test]

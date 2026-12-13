@@ -11,6 +11,8 @@ flat out float vLand;
 flat out float vDz;
 flat out float vSideSign;
 out vec2 vFace;
+out float vWz;  // how far across the ground from the camera
+out float vWy;  // how high
 out float vFog;
 
 void hide() {
@@ -24,6 +26,8 @@ void hide() {
   vDz = 0.0;
   vSideSign = 1.0;
   vFace = vec2(0.0);
+  vWz = 0.0;
+  vWy = 0.0;
   vFog = 0.0;
 }
 
@@ -130,6 +134,8 @@ void main() {
   }
 
   gl_Position = project(c, w);
+  vWz = float(length(w.xz - c.pos.xz));
+  vWy = float(w.y);
   vBox = vec4(width, top, kind, t.hash);
   // The avenue's chart rows marked by the size: windows there keep the
   // cover's accent while the city behind takes its other colours.

@@ -26,7 +26,6 @@ const NEUTRAL_CHROMA = 0.03
 const NEUTRAL_BRIGHT = 0.65
 const MAX_NEUTRAL_CHROMA = 0.015
 const MAX_TURN = 8 / 360
-const MINOR_COOL = 4 / 360
 
 /** A color in OKLCH: [lightness, chroma, hue in turns]. */
 export type Oklch = [number, number, number]
@@ -350,8 +349,9 @@ export const paletteOf = (pixels: Uint8ClampedArray | Uint8Array): Palette => {
 /** The colors for this frame of music: the TV's `Palette::paint`. */
 export const paint = (palette: Palette, mood: Mood): Painted => {
   const turn = clamp(mood.turn, -MAX_TURN, MAX_TURN)
-  const minorCool = -MINOR_COOL * mood.minor
-  const moved = (hue: number) => rem1(hue + turn + minorCool)
+  // Lightness and chroma move with the music, never the hue: a few
+  // degrees turn a crimson cover hot pink.
+  const moved = (hue: number) => rem1(hue)
   const lighter = 1 - 0.06 * mood.minor + 0.06 * mood.chordChange
   const chromaScale = 0.92 + 0.1 * clamp(mood.intensity, 0, 1)
   const paintSwatch = ([l, c, h]: Oklch): Rgb => {
@@ -373,7 +373,7 @@ export const paint = (palette: Palette, mood: Mood): Painted => {
   ]
   const shade = (depth: number, goldShift: number): Rgb => {
     const [l0, c0, h0] = palette.swatches[0]
-    const shift = isGold(h0) ? goldShift : goldShift * 0.35
+    const shift = isGold(h0) ? goldShift : 0
     const hue = moved(h0 + shift)
     const outL = clamp(l0 * lighter * depth, 0.08, 0.95)
     const outC =

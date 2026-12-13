@@ -41,11 +41,11 @@ export interface MontageMusic {
   readonly dropLanded?: boolean
 }
 
-/** The grades `montage.glsl` knows (montage.rs). */
-const DUOTONE = 0
-const TRITONE = 1
-const HALFTONE = 2
-const POSTER = 3
+/** The looks `montage.glsl` knows (montage.rs). */
+const FRONT = 0
+const ANGLED = 1
+const RELIEF = 2
+const MOSAIC = 3
 const SHORTEST_CUT = 0.16
 const FLASH_EVERY = 0.34
 const BURST_BEATS = 8
@@ -74,21 +74,106 @@ interface Picture {
   readonly brightRank: number
   readonly busyRank: number
   readonly brightness: number
+  /** How much it shows (`montage::showing`), 1 until measured. */
+  readonly showing: number
+  readonly showRank: number
+}
+
+const rankOf = (values: ReadonlyArray<number>) => {
+  const last = Math.max(values.length, 2) - 1
+  return values.map(mine => values.filter(other => other < mine).length / last)
+}
+
+/**
+ * How much a picture shows, 0 to 1 (`montage::showing`): less the more of
+ * its changes of light are hard edges, and less with few middle tones; a
+ * blank one (a white card, an empty sky) nothing.
+ */
+const showingOf = (
+  pixels: Uint8ClampedArray,
+  width: number,
+  x0: number,
+  y0: number,
+  w: number,
+  h: number,
+): number => {
+  const light = (x: number, y: number) => {
+    const i = (y * width + x) * 4
+    return (
+      (0.299 * (pixels[i] ?? 0) +
+        0.587 * (pixels[i + 1] ?? 0) +
+        0.114 * (pixels[i + 2] ?? 0)) /
+      255
+    )
+  }
+  let soft = 0
+  let hard = 0
+  let middle = 0
+  let seen = 0
+  for (let y = y0; y < y0 + h - 2; y += 2) {
+    for (let x = x0; x < x0 + w - 2; x += 2) {
+      const here = light(x, y)
+      for (const there of [light(x + 2, y), light(x, y + 2)]) {
+        const change = Math.abs(here - there)
+        if (change > 0.03) soft++
+        if (change > 0.3) hard++
+      }
+      if (here >= 0.12 && here < 0.88) middle++
+      seen++
+    }
+  }
+  const hardness = hard / Math.max(soft, 1)
+  const detail = Math.min(1, soft / Math.max(2 * seen, 1) / 0.08)
+  return (
+    Math.min(1, Math.max(0, 1 - 4 * hardness)) *
+    (0.6 + (0.4 * middle) / Math.max(seen, 1)) *
+    detail
+  )
+}
+
+/** Each picture's `showing`, measured from the atlas when it can be read. */
+const measured = (
+  meta: MontageMeta,
+  image: TexImageSource,
+  ranks: ReadonlyArray<Picture>,
+): ReadonlyArray<Picture> => {
+  if (typeof document === 'undefined') return ranks
+  const width = meta.columns * meta.cellWidth
+  const height = meta.rows * meta.cellHeight
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d')
+  if (context === null || image instanceof ImageData) return ranks
+  context.drawImage(image, 0, 0, width, height)
+  const pixels = context.getImageData(0, 0, width, height).data
+  const shows = ranks.map((_, index) =>
+    showingOf(
+      pixels,
+      width,
+      (index % meta.columns) * meta.cellWidth,
+      Math.floor(index / meta.columns) * meta.cellHeight,
+      meta.cellWidth,
+      meta.cellHeight,
+    ),
+  )
+  const shown = rankOf(shows)
+  return ranks.map((picture, index) => ({
+    ...picture,
+    showing: shows[index] ?? 1,
+    showRank: shown[index] ?? 1,
+  }))
 }
 
 const pictures = (meta: MontageMeta): ReadonlyArray<Picture> => {
-  const rank = (values: ReadonlyArray<number>) => {
-    const last = Math.max(values.length, 2) - 1
-    return values.map(
-      mine => values.filter(other => other < mine).length / last,
-    )
-  }
-  const bright = rank(meta.frames.map(frame => frame.brightness))
-  const busy = rank(meta.frames.map(frame => frame.busyness))
+  const bright = rankOf(meta.frames.map(frame => frame.brightness))
+  const busy = rankOf(meta.frames.map(frame => frame.busyness))
   return meta.frames.map((_, index) => ({
     brightRank: bright[index] ?? 0,
     busyRank: busy[index] ?? 0,
     brightness: meta.frames[index]?.brightness ?? 0.2,
+    showing: 1,
+    showRank: 1,
   }))
 }
 
@@ -100,7 +185,9 @@ interface Cut {
   readonly to: readonly [number, number, number]
   readonly strength: number
   readonly look: number
-  readonly strips: number
+  readonly grid: number
+  /** The wing screens' pictures, left and right: the next best. */
+  readonly wings: readonly [number, number]
 }
 
 type Vec4 = [number, number, number, number]
@@ -143,17 +230,27 @@ const makeCutter = () => {
 
   const pace = (music: MontageMusic): number | undefined => {
     if (music.parts.stop > 0.5) return undefined
-    if (music.beats < burstUntil || music.parts.fill > 0.5 || strobing(music))
-      return 0.5
-    if (
-      music.intensity > 0.72 ||
-      music.drop > 0.25 ||
-      (music.cue?.climax ?? 0) > 0
-    )
-      return 1
-    if (music.intensity > 0.45) return 2
-    if (music.intensity > 0.2) return 4
-    return 8
+    // A bar in a verse, half a bar in a chorus or after a drop, faster only
+    // where the music asks (`Cutter::pace`).
+    const beat = Math.max(music.beatSeconds, 0.2)
+    const left = (music.cue?.until ?? FAR) / beat
+    let pace =
+      strobing(music) || left < 1
+        ? 0.5
+        : music.parts.fill > 0.5 || (music.cue?.climax ?? 0) > 0 || left < 8
+          ? 1
+          : music.beats < burstUntil ||
+              music.intensity > 0.6 ||
+              music.drop > 0.25
+            ? 2
+            : music.intensity > 0.2
+              ? 4
+              : 8
+    // A tempo counted double: outside a build's last two bars a picture
+    // holds 0.9 seconds or more, or 0.45 in strobe bars, fills and climax.
+    const least = left < 8 ? 0 : pace < 2 ? 0.45 : 0.9
+    while (pace * beat < least) pace *= 2
+    return pace
   }
 
   const cut = (music: MontageMusic, ranks: ReadonlyArray<Picture>) => {
@@ -162,23 +259,29 @@ const makeCutter = () => {
     const burst = music.beats < burstUntil
     const intensity = Math.min(1, Math.max(0, music.intensity))
     const strobe = strobing(music)
+    const landing =
+      (music.cue?.since ?? FAR) < 0.1 || (music.dropLanded ?? false)
     const target =
-      burst || strobe || (music.cue?.climax ?? 0) > 0 ? 1 : intensity
+      burst || landing || strobe || (music.cue?.climax ?? 0) > 0 ? 1 : intensity
     const remember = Math.min(16, Math.max(1, Math.floor(count / 2)))
-    let best = 0
-    let bestCost = Number.POSITIVE_INFINITY
+    const costs: Array<number> = []
     ranks.forEach((picture, index) => {
       const fit =
         Math.abs(picture.busyRank - (0.25 + 0.75 * target)) +
         0.6 * Math.abs(picture.brightRank - (0.35 + 0.55 * target))
       const ago = recent.slice(-remember).reverse().indexOf(index)
       const lately = ago < 0 ? 0 : 2 - ago / remember
-      const cost = 1.5 * fit + lately + 0.3 * random(index + 1)
-      if (cost < bestCost) {
-        bestCost = cost
-        best = index
-      }
+      // A graphic (pixel art, liner notes) only on the small screens.
+      const graphic =
+        5 * Math.max(0, 0.55 - picture.showing) +
+        2 * Math.max(0, 1 - picture.showRank / 0.3)
+      costs.push(1.5 * fit + lately + graphic + 0.3 * random(index + 1))
     })
+    const order = costs
+      .map((_, index) => index)
+      .sort((x, y) => (costs[x] ?? 0) - (costs[y] ?? 0))
+    const best = order[0] ?? 0
+    const wings: [number, number] = [order[1] ?? best, order[2] ?? best]
     const beatsApart = pace(music) ?? 4
     const calm = beatsApart >= 4
     const length = Math.max(0.5, beatsApart * Math.max(music.beatSeconds, 0.2))
@@ -200,18 +303,25 @@ const makeCutter = () => {
     let group = 0
     for (const char of music.section) group = hash(group ^ char.charCodeAt(0))
     const base =
-      hash((seed ^ Math.imul(group, 31)) >>> 0) % 2 === 0 ? DUOTONE : TRITONE
+      hash((seed ^ Math.imul(group, 31)) >>> 0) % 2 === 0 ? FRONT : ANGLED
     let look = base
-    let strips = 1
     if (burst) {
-      look = [HALFTONE, POSTER, TRITONE, DUOTONE][cuts % 4] ?? base
-      strips = [1, 2, 3, 1, 2][cuts % 5] ?? 1
+      look = [RELIEF, MOSAIC, ANGLED, FRONT][cuts % 4] ?? base
     } else if (intensity > 0.6) {
-      look = cuts % 6 === 2 ? HALFTONE : cuts % 6 === 5 ? POSTER : base
-      strips = random(107) < 0.18 ? 2 : 1
+      look = cuts % 6 === 2 ? RELIEF : cuts % 6 === 5 ? MOSAIC : base
     } else if (intensity > 0.4 && cuts % 5 === 4) {
-      look = POSTER
+      look = RELIEF
     }
+    // One big screen in calm music, a wall of them as it gets busier; a
+    // build tiles it finer as it winds up.
+    const until = music.cue?.until ?? FAR
+    const winding = until < FAR ? (music.cue?.build ?? 0) : 0
+    const grid =
+      burst || beatsApart <= 2 || winding > 0.6
+        ? 3
+        : intensity > 0.4 || winding > 0.2
+          ? 2
+          : 1
     previous = current
     current = {
       picture: best,
@@ -221,7 +331,8 @@ const makeCutter = () => {
       to: [reach(zoomTo, 105), reach(zoomTo, 106), zoomTo],
       strength,
       look,
-      strips,
+      grid,
+      wings,
     }
     recent.push(best)
     if (recent.length > 32) recent.shift()
@@ -288,25 +399,12 @@ const makeCutter = () => {
     }
     const before = previous ?? shown
     const intensity = Math.min(1, Math.max(0, music.intensity))
-    const burst = music.beats < burstUntil
-    const echo = Math.min(
-      0.85,
-      Math.max(
-        0,
-        0.32 - 0.26 * intensity + 0.5 * music.parts.fill + (burst ? 0.1 : 0),
-      ),
-    )
-    const barsOn = burst || ((Math.floor(music.beats / 4) % 2) + 2) % 2 < 1
-    const spectrum = barsOn
-      ? Math.min(1, Math.max(0, (intensity - 0.55) * 2.5)) *
-        (0.5 + 0.5 * music.energy)
-      : 0
     const target = 0.33 + 0.05 * intensity
     const gain = (cut: Cut) =>
       Math.min(
         2.6,
         Math.max(
-          0.7,
+          0.45,
           target / Math.max(ranks[cut.picture]?.brightness ?? target, 0.03),
         ),
       )
@@ -325,8 +423,8 @@ const makeCutter = () => {
       ],
       a: camera(shown, music.time),
       b: camera(before, music.time),
-      cut: [music.time - shown.at, shown.strength, shown.look, shown.strips],
-      mix: [echo, 0.04 + 0.16 * intensity, spectrum, 0.6 - 0.42 * intensity],
+      cut: [music.time - shown.at, shown.strength, shown.look, shown.grid],
+      mix: [shown.wings[0], shown.wings[1], before.wings[0], before.wings[1]],
     }
   }
 }
@@ -425,7 +523,7 @@ export const makeMontage = (gl: WebGL2RenderingContext) => {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     meta = next
-    ranks = pictures(next)
+    ranks = measured(next, image, pictures(next))
   }
 
   const madeUp = madeUpMontage()

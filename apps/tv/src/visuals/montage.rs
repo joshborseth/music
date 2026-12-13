@@ -8,14 +8,19 @@
 //! (`shaders/montage.glsl`) only once the song playing has one.
 //!
 //! `Cutter` decides, once a frame, which picture shows and how: hard cuts
-//! on the beat, a bar apart in calm music (with a slow pan and zoom across
-//! the picture, Ken Burns), every two beats, every beat when it is
-//! intense, every half beat through a drum fill and the two bars after a
-//! drop lands, which slam through the busiest pictures. Dark, calm
+//! on the beat, a bar apart in a verse (two in the calmest music, with a
+//! slow pan and zoom across the picture, Ken Burns), half a bar apart in a
+//! chorus and the two bars after a drop lands, which go through the
+//! busiest pictures, so the drums move a wall that stays; every beat
+//! through a fill, the climax, and a build's last two bars, every half
+//! beat over its last beat. Graphics (pixel art, liner notes: `showing`)
+//! stay off the main wall. Dark, calm
 //! pictures suit calm music and busy, bright ones the loudest, as the
-//! server measured them. Each cut also picks the grade the shader puts on
-//! the picture: a duotone or tritone in the cover's colors, a halftone or a
-//! posterized print, sometimes split into strips of different pictures.
+//! server measured them. The shader hangs the picture in a room as a wall
+//! of screens; each cut also picks how finely the wall is tiled (one big
+//! screen in calm music, a wall of them as it gets busier) and its look:
+//! the camera square on or at an angle (a section keeps one), the picture
+//! pushed out of the wall in relief, or a mosaic of different pictures.
 //!
 //! It follows the server's choreography too (`cues.rs`): it cuts on the
 //! frame a build lands, slams through the busiest pictures every half beat
@@ -32,11 +37,13 @@ use super::cues::FAR;
 use super::motion::{hash, unit};
 use super::music::Music;
 
-/// The grades `montage.glsl` knows, in its numbering.
-pub const DUOTONE: f32 = 0.0;
-pub const TRITONE: f32 = 1.0;
-pub const HALFTONE: f32 = 2.0;
-pub const POSTER: f32 = 3.0;
+/// The looks `montage.glsl` knows, in its numbering: the camera square on
+/// the wall or at an angle to it, the picture pushed out in relief, a
+/// mosaic of different pictures.
+pub const FRONT: f32 = 0.0;
+pub const ANGLED: f32 = 1.0;
+pub const RELIEF: f32 = 2.0;
+pub const MOSAIC: f32 = 3.0;
 
 /// Cuts never come closer than this, in seconds, whatever the tempo.
 const SHORTEST_CUT: f32 = 0.16;
@@ -78,6 +85,10 @@ pub struct Picture {
     /// calmest) to 1.
     pub bright_rank: f32,
     pub busy_rank: f32,
+    /// How much it shows (`showing`; 1 until measured from its pixels), and
+    /// where that stands among the montage's.
+    pub showing: f32,
+    pub show_rank: f32,
 }
 
 impl MontageAtlas {
@@ -101,31 +112,90 @@ impl MontageAtlas {
                 montage.cell_height
             ));
         }
+        let rgba = image.into_raw();
+        let mut pictures = pictures(montage);
+        for (index, picture) in pictures.iter_mut().enumerate() {
+            let index = index as u32;
+            picture.showing = showing(
+                &rgba,
+                width,
+                index % montage.columns * montage.cell_width,
+                index / montage.columns * montage.cell_height,
+                montage.cell_width,
+                montage.cell_height,
+            );
+        }
+        let shown = ranks(
+            &pictures
+                .iter()
+                .map(|picture| picture.showing)
+                .collect::<Vec<f32>>(),
+        );
+        for (picture, rank) in pictures.iter_mut().zip(shown) {
+            picture.show_rank = rank;
+        }
         Ok(Self {
             video_id: montage.video_id.clone(),
             width,
             height,
-            rgba: image.into_raw(),
+            rgba,
             columns: montage.columns,
             rows: montage.rows,
             cell_aspect: match montage.source {
                 MontageSource::Video => montage.cell_width as f32 / montage.cell_height as f32,
                 MontageSource::Artist => 1.0,
             },
-            pictures: pictures(montage),
+            pictures,
         })
     }
+}
+
+/// How much a picture shows, 0 to 1, from its pixels (`width` across, the
+/// picture at `x0`, `y0`, `w` × `h`): less the more of its changes of light
+/// are hard edges, and less with few middle tones. A photograph (soft
+/// light, faces) shows a lot; a graphic (pixel art, a sheet of text: flat
+/// areas between hard edges, mostly paper or black) little, and is kept off
+/// the main wall. A blank one (a white card, an empty sky) shows nothing.
+pub fn showing(rgba: &[u8], width: u32, x0: u32, y0: u32, w: u32, h: u32) -> f32 {
+    let light = |x: u32, y: u32| {
+        let i = ((y * width + x) * 4) as usize;
+        rgba.get(i..i + 3).map_or(0.0, |p| {
+            (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])) / 255.0
+        })
+    };
+    let (mut soft, mut hard, mut middle, mut seen) = (0u32, 0u32, 0u32, 0u32);
+    for y in (y0..y0 + h.saturating_sub(2)).step_by(2) {
+        for x in (x0..x0 + w.saturating_sub(2)).step_by(2) {
+            let here = light(x, y);
+            for there in [light(x + 2, y), light(x, y + 2)] {
+                let change = (here - there).abs();
+                soft += u32::from(change > 0.03);
+                hard += u32::from(change > 0.3);
+            }
+            middle += u32::from((0.12..0.88).contains(&here));
+            seen += 1;
+        }
+    }
+    let hardness = hard as f32 / soft.max(1) as f32;
+    let middle = middle as f32 / seen.max(1) as f32;
+    // A blank frame (a white card, a fade, an empty sky) changes nowhere.
+    let detail = (soft as f32 / (2 * seen).max(1) as f32 / 0.08).min(1.0);
+    (1.0 - 4.0 * hardness).clamp(0.0, 1.0) * (0.6 + 0.4 * middle) * detail
+}
+
+/// Where each value of `values` stands among them, 0 (the least) to 1.
+fn ranks(values: &[f32]) -> Vec<f32> {
+    let last = (values.len().max(2) - 1) as f32;
+    values
+        .iter()
+        .map(|mine| values.iter().filter(|other| *other < mine).count() as f32 / last)
+        .collect()
 }
 
 /// Each picture's light and its ranks among the montage's.
 pub fn pictures(montage: &Montage) -> Vec<Picture> {
     let rank = |value: fn(&crate::catalog::MontageFrame) -> f32| {
-        let values: Vec<f32> = montage.frames.iter().map(value).collect();
-        let last = (values.len().max(2) - 1) as f32;
-        values
-            .iter()
-            .map(|mine| values.iter().filter(|other| *other < mine).count() as f32 / last)
-            .collect::<Vec<f32>>()
+        ranks(&montage.frames.iter().map(value).collect::<Vec<f32>>())
     };
     let bright = rank(|frame| frame.brightness);
     let busy = rank(|frame| frame.busyness);
@@ -137,6 +207,8 @@ pub fn pictures(montage: &Montage) -> Vec<Picture> {
             brightness: frame.brightness,
             bright_rank: bright[index],
             busy_rank: busy[index],
+            showing: 1.0,
+            show_rank: 1.0,
         })
         .collect()
 }
@@ -154,8 +226,11 @@ pub struct Cut {
     /// How hard it lands, 0 to 1: lights up and punches in.
     pub strength: f32,
     pub look: f32,
-    /// Strips across the screen, each a different picture: 1 to 3.
-    pub strips: f32,
+    /// How finely the wall of screens is tiled: 1 (one screen) to 3.
+    pub grid: f32,
+    /// The pictures on the two wing screens, left and right: the next best
+    /// after `picture`, so a graphic shows there only when nothing else can.
+    pub wings: [usize; 2],
 }
 
 impl Cut {
@@ -175,10 +250,10 @@ pub struct MontageShot {
     /// The picture showing and the one before: index, x, y, zoom.
     pub a: [f32; 4],
     pub b: [f32; 4],
-    /// Seconds since the cut, how hard it landed, the grade, the strips.
+    /// Seconds since the cut, how hard it landed, the look, the grid.
     pub cut: [f32; 4],
-    /// The echo of past frames, how far blacks are crushed, how much the
-    /// spectrum is cut into the picture, how much of its own color shows.
+    /// The wing screens' pictures: the left and right of the picture
+    /// showing, then of the one before.
     pub mix: [f32; 4],
     /// How much the light of the picture showing and of the one before is
     /// raised or lowered, so every picture grades at about the same level;
@@ -235,24 +310,44 @@ impl Cutter {
         ) as f32
     }
 
-    /// How many beats apart cuts come now; none while the music stops.
+    /// How many beats apart cuts come now; none while the music stops: a
+    /// bar in a verse, half a bar in a chorus or after a drop (two bars in
+    /// the calmest music), so the drums move a wall that stays; faster only
+    /// where the music asks, every beat through a fill, the climax, and a
+    /// build's last two bars, every half beat in strobe bars and a build's
+    /// last beat. Counts too quick for their seconds (a tempo counted
+    /// double) are doubled.
     fn pace(&self, music: &Music) -> Option<f32> {
         if music.parts.stop > 0.5 {
             return None;
         }
-        Some(
-            if music.beats < self.burst_until || music.parts.fill > 0.5 || strobing(music) {
-                0.5
-            } else if music.intensity > 0.72 || music.drop > 0.25 || music.parts.cue.climax > 0.0 {
-                1.0
-            } else if music.intensity > 0.45 {
-                2.0
-            } else if music.intensity > 0.2 {
-                4.0
-            } else {
-                8.0
-            },
-        )
+        let beat = music.beat_seconds.max(0.2);
+        let left = music.parts.cue.until / beat;
+        let mut pace = if strobing(music) || left < 1.0 {
+            0.5
+        } else if music.parts.fill > 0.5 || music.parts.cue.climax > 0.0 || left < 8.0 {
+            1.0
+        } else if music.beats < self.burst_until || music.intensity > 0.6 || music.drop > 0.25 {
+            2.0
+        } else if music.intensity > 0.2 {
+            4.0
+        } else {
+            8.0
+        };
+        // A tempo counted double (hip-hop read at 175) halves every
+        // count: outside a build's last two bars a picture holds 0.9
+        // seconds or more, or 0.45 in strobe bars, fills and the climax.
+        let least = if left < 8.0 {
+            0.0
+        } else if pace < 2.0 {
+            0.45
+        } else {
+            0.9
+        };
+        while pace * beat < least {
+            pace *= 2.0;
+        }
+        Some(pace)
     }
 
     /// This frame's shot of `atlas`, cutting when the beat says to.
@@ -307,8 +402,10 @@ impl Cutter {
         let burst = music.beats < self.burst_until;
         let intensity = music.intensity.clamp(0.0, 1.0);
         let strobe = strobing(music);
-        // A burst, a strobe bar, and the climax cut through the busiest.
-        let target = if burst || strobe || music.parts.cue.climax > 0.0 {
+        // A burst, a landing, a strobe bar, and the climax cut through the
+        // busiest.
+        let landing = music.parts.cue.since < 0.1 || music.drop_landed;
+        let target = if burst || landing || strobe || music.parts.cue.climax > 0.0 {
             1.0
         } else {
             intensity
@@ -316,8 +413,7 @@ impl Cutter {
         // Pictures shown lately cost more the more lately, so a song of a
         // few pictures still runs through them all.
         let remember = (count / 2).clamp(1, 16);
-        let mut best = 0;
-        let mut best_cost = f32::INFINITY;
+        let mut costs = Vec::with_capacity(count);
         for (index, picture) in atlas.pictures.iter().enumerate() {
             let fit = (picture.busy_rank - (0.25 + 0.75 * target)).abs()
                 + 0.6 * (picture.bright_rank - (0.35 + 0.55 * target)).abs();
@@ -328,12 +424,16 @@ impl Cutter {
                 .take(remember)
                 .position(|shown| *shown == index)
                 .map_or(0.0, |ago| 2.0 - ago as f32 / remember as f32);
-            let cost = 1.5 * fit + lately + 0.3 * self.random(index as u32 + 1);
-            if cost < best_cost {
-                best_cost = cost;
-                best = index;
-            }
+            // A graphic (pixel art, liner notes) only on the small screens.
+            let graphic = 5.0 * (0.55 - picture.showing).max(0.0)
+                + 2.0 * (1.0 - picture.show_rank / 0.3).max(0.0);
+            costs.push(1.5 * fit + lately + graphic + 0.3 * self.random(index as u32 + 1));
         }
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by(|a, b| costs[*a].total_cmp(&costs[*b]));
+        let best = order[0];
+        let wing = |n: usize| order.get(n).copied().unwrap_or(best);
+        let wings = [wing(1), wing(2)];
         let pace = self.pace(music).unwrap_or(4.0);
         let calm = pace >= 4.0;
         let length = (pace * music.beat_seconds.max(0.2)).max(0.5);
@@ -370,27 +470,34 @@ impl Cutter {
         };
         let group = music.section.map_or(0, |section| section.group);
         let base = if hash(self.seed ^ group.wrapping_mul(31)).is_multiple_of(2) {
-            DUOTONE
+            FRONT
         } else {
-            TRITONE
+            ANGLED
         };
-        let (look, strips) = if burst {
-            (
-                [HALFTONE, POSTER, TRITONE, DUOTONE][(self.cuts % 4) as usize],
-                [1.0, 2.0, 3.0, 1.0, 2.0][(self.cuts % 5) as usize],
-            )
+        let look = if burst {
+            [RELIEF, MOSAIC, ANGLED, FRONT][(self.cuts % 4) as usize]
         } else if intensity > 0.6 {
-            let look = match self.cuts % 6 {
-                2 => HALFTONE,
-                5 => POSTER,
+            match self.cuts % 6 {
+                2 => RELIEF,
+                5 => MOSAIC,
                 _ => base,
-            };
-            let strips = if self.random(107) < 0.18 { 2.0 } else { 1.0 };
-            (look, strips)
+            }
         } else if intensity > 0.4 && self.cuts % 5 == 4 {
-            (POSTER, 1.0)
+            RELIEF
         } else {
-            (base, 1.0)
+            base
+        };
+        // One big screen in calm music, a wall of them as it gets busier,
+        // the finest through a burst; a build tiles it finer as it winds
+        // up, for its screens to close like blinds.
+        let cue = &music.parts.cue;
+        let winding = if cue.until < FAR { cue.build } else { 0.0 };
+        let grid = if burst || pace <= 2.0 || winding > 0.6 {
+            3.0
+        } else if intensity > 0.4 || winding > 0.2 {
+            2.0
+        } else {
+            1.0
         };
         self.previous = self.current;
         self.current = Some(Cut {
@@ -401,7 +508,8 @@ impl Cutter {
             to,
             strength,
             look,
-            strips,
+            grid,
+            wings,
         });
         self.recent.push(best);
         if self.recent.len() > 32 {
@@ -420,17 +528,6 @@ impl Cutter {
             [cut.picture as f32, x, y, zoom]
         };
         let intensity = music.intensity.clamp(0.0, 1.0);
-        let burst = music.beats < self.burst_until;
-        let echo =
-            (0.32 - 0.26 * intensity + 0.5 * music.parts.fill + if burst { 0.1 } else { 0.0 })
-                .clamp(0.0, 0.85);
-        // The spectrum is cut in every other bar, and all through a burst.
-        let bars_on = burst || (music.beats / 4.0).floor().rem_euclid(2.0) < 1.0;
-        let spectrum = if bars_on {
-            ((intensity - 0.55) * 2.5).clamp(0.0, 1.0) * (0.5 + 0.5 * music.energy)
-        } else {
-            0.0
-        };
         // Each picture's light is evened out toward the same level, a little
         // brighter the louder the music.
         let target = 0.33 + 0.05 * intensity;
@@ -439,7 +536,7 @@ impl Cutter {
                 .pictures
                 .get(cut.picture)
                 .map_or(target, |picture| picture.brightness);
-            (target / light.max(0.03)).clamp(0.7, 2.6)
+            (target / light.max(0.03)).clamp(0.45, 2.6)
         };
         MontageShot {
             grid: [
@@ -454,13 +551,13 @@ impl Cutter {
                 music.time - current.at,
                 current.strength,
                 current.look,
-                current.strips,
+                current.grid,
             ],
             mix: [
-                echo,
-                0.04 + 0.16 * intensity,
-                spectrum,
-                0.6 - 0.42 * intensity,
+                current.wings[0] as f32,
+                current.wings[1] as f32,
+                previous.wings[0] as f32,
+                previous.wings[1] as f32,
             ],
             tone: [
                 gain(&current),
@@ -571,6 +668,33 @@ mod tests {
     }
 
     #[test]
+    fn a_photograph_shows_more_than_a_graphic_or_a_blank_card() {
+        // Soft light across the picture, and big flat blocks of black and
+        // white (pixel art).
+        let (w, h) = (64u32, 36u32);
+        let mut photo = Vec::new();
+        let mut blocks = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let soft =
+                    (40.0 + 150.0 * (x as f32 / w as f32) + 30.0 * (y as f32 * 0.3).sin()) as u8;
+                photo.extend_from_slice(&[soft, soft, soft, 255]);
+                let block = if (x / 8 + y / 8) % 2 == 0 { 20 } else { 235 };
+                blocks.extend_from_slice(&[block, block, block, 255]);
+            }
+        }
+        let blank = vec![228u8; (w * h * 4) as usize];
+        let photo = showing(&photo, w, 0, 0, w, h);
+        let graphic = showing(&blocks, w, 0, 0, w, h);
+        // A white card shows nothing.
+        let blank = showing(&blank, w, 0, 0, w, h);
+        assert!(
+            photo > 0.7 && graphic < 0.3 && blank < 0.05,
+            "{photo} {graphic} {blank}"
+        );
+    }
+
+    #[test]
     fn ranks_pictures_by_light_and_detail() {
         let pictures = pictures(&montage(&[(0.1, 0.9), (0.5, 0.1), (0.3, 0.5)]));
         assert_eq!(pictures[0].bright_rank, 0.0);
@@ -581,27 +705,58 @@ mod tests {
     }
 
     #[test]
-    fn cuts_on_the_bar_when_calm_and_on_the_beat_when_intense() {
+    fn cuts_on_the_bar_in_a_verse_and_the_half_bar_in_a_chorus() {
         let atlas = mixed_atlas();
         let (_, calm) = cuts_over(&atlas, 16.0, |beats| music(beats, 0.3));
         // The first picture at once, then one each bar.
         assert_eq!(calm, vec![0.0, 4.0, 8.0, 12.0]);
-        let (_, intense) = cuts_over(&atlas, 6.0, |beats| music(beats, 0.9));
-        assert_eq!(intense, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        let (_, intense) = cuts_over(&atlas, 8.0, |beats| music(beats, 0.9));
+        assert_eq!(intense, vec![0.0, 2.0, 4.0, 6.0]);
+        // Through the climax and a fill, every beat.
+        let (_, climax) = cuts_over(&atlas, 4.0, |beats| {
+            let mut music = music(beats, 0.9);
+            music.parts.cue.climax = 1.0;
+            music
+        });
+        assert_eq!(climax, vec![0.0, 1.0, 2.0, 3.0]);
+        // A tempo counted double (a third of a second a beat): a chorus
+        // holds each picture a bar, not under a second.
+        let (_, doubled) = cuts_over(&atlas, 8.0, |beats| {
+            let mut music = music(beats, 0.9);
+            music.beat_seconds = 0.34;
+            music.time = beats * 0.34;
+            music
+        });
+        assert_eq!(doubled, vec![0.0, 4.0]);
     }
 
     #[test]
-    fn a_drop_slams_through_pictures_every_half_beat() {
+    fn a_build_tightens_to_every_beat_then_every_half_beat() {
         let atlas = mixed_atlas();
+        // A build landing at beat 12 (half a second a beat), in a verse.
         let (_, cuts) = cuts_over(&atlas, 12.0, |beats| {
-            let mut music = music(beats, 0.9);
-            music.drop_landed = (beats - 2.0).abs() < 1e-3;
+            let mut music = music(beats, 0.3);
+            music.parts.cue.until = (12.0 - beats) * 0.5;
             music
         });
-        let after: Vec<f32> = cuts.into_iter().filter(|beat| *beat >= 2.0).collect();
-        assert_eq!(after[..5], [2.0, 2.5, 3.0, 3.5, 4.0]);
-        // The burst lasts two bars, then it is every beat again.
-        assert!(after.contains(&9.5) && !after.contains(&10.5) && after.contains(&11.0));
+        assert_eq!(
+            cuts,
+            vec![0.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 11.5]
+        );
+    }
+
+    #[test]
+    fn a_drop_cuts_on_its_frame_then_every_half_bar() {
+        let atlas = mixed_atlas();
+        // In a verse, a drop lands between beats.
+        let (cutter, cuts) = cuts_over(&atlas, 16.0, |beats| {
+            let mut music = music(beats, 0.3);
+            music.drop_landed = (beats - 2.5).abs() < 1e-3;
+            music
+        });
+        assert_eq!(cuts, vec![0.0, 2.5, 4.0, 6.0, 8.0, 10.0, 12.0]);
+        // Two bars of half bars, then a bar again.
+        assert!(cutter.burst_until > 10.0 && cutter.burst_until < 11.0);
     }
 
     #[test]
@@ -706,10 +861,10 @@ mod tests {
         let atlas = mixed_atlas();
         let (_, cuts) = cuts_over(&atlas, 8.0, |beats| {
             let mut music = music(beats, 0.9);
-            music.parts.stop = if beats >= 2.0 { 1.0 } else { 0.0 };
+            music.parts.stop = if beats >= 4.0 { 1.0 } else { 0.0 };
             music
         });
-        assert_eq!(cuts, vec![0.0, 1.0]);
+        assert_eq!(cuts, vec![0.0, 2.0]);
     }
 
     #[test]
@@ -750,7 +905,7 @@ mod tests {
     #[test]
     fn runs_through_the_pictures_before_showing_one_again() {
         let atlas = mixed_atlas();
-        let (cutter, _) = cuts_over(&atlas, 12.0, |beats| music(beats, 0.9));
+        let (cutter, _) = cuts_over(&atlas, 24.0, |beats| music(beats, 0.9));
         let shown = &cutter.recent;
         assert_eq!(shown.len(), 12);
         for (index, picture) in shown.iter().enumerate() {

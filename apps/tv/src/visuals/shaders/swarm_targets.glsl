@@ -80,8 +80,7 @@ vec3 swatch(float part, uint id, float colorful) {
 
 // `base` lit at `at` with normal `n`: a soft key, a little from all round
 // (both faces of a sheet catch it), a rim, and a tight highlight toward
-// the camera. Brighter by more of its own light, never paler: only the
-// highlight's very core goes toward the hot color.
+// the camera.
 vec3 lit(vec3 base, highp vec3 at, vec3 n, out float spec) {
   vec3 view = normalize(uSwarmEye.xyz - at);
   if (dot(n, view) < 0.0) n = -n;
@@ -89,7 +88,9 @@ vec3 lit(vec3 base, highp vec3 at, vec3 n, out float spec) {
   vec3 h = normalize(KEY + view);
   spec = pow(max(dot(n, h), 0.0), 40.0);
   float rim = pow(1.0 - max(dot(n, view), 0.0), 3.0);
-  return base * (0.28 + 0.85 * key + 1.6 * spec + 0.5 * rim) + uColorHot * 0.25 * spec * spec;
+  // Brighter by more light on the same color, never mixed toward white,
+  // which would wash a crimson pink.
+  return base * (0.28 + 0.85 * key + 1.2 * spec + 0.3 * rim);
 }
 
 // The ribbon: a band of birds a few units round, twisted, flowing along
@@ -125,6 +126,14 @@ Spot ribbon(uint id, float colorful) {
   spot.bright = (loose > 0.9 ? 0.4 : 0.3 + 0.25 * abs(v)) + 0.45 * spec;
   return spot;
 }
+
+// How far ahead of the camera a landing's shockwave starts (as
+// `swarm.rs`'s `BURST_AHEAD`), how many rings it sends a second, and how
+// wide each grows (past the frame's corners at that depth).
+const float BURST_AHEAD = 1.7;
+const float RING_RATE = 4.0;
+const float RING_SECONDS = 0.45;
+const float RING_REACH = 3.6;
 
 // The tunnel: rings this far apart, this many, the eye's distance down it.
 const float RING_GAP = 0.5;
@@ -180,16 +189,33 @@ Spot coverRelief(uint id, uint count) {
   const float E = 0.014;
   float lx = dot(cover(uv + vec2(E, 0.0)), vec3(0.3, 0.55, 0.15)) - light;
   float ly = dot(cover(uv + vec2(0.0, E)), vec3(0.3, 0.55, 0.15)) - light;
-  float lift = 0.75 * (1.0 + 1.2 * uBass);
-  vec3 normal = normalize(vec3(-lx / E * lift * 0.18, -ly / E * lift * 0.18, 1.0));
+  // Height from the light, the broad shapes most (a coarse look round the
+  // point), so the picture stands out in forms rather than grain.
+  const float F = 0.06;
+  float broad = 0.25 * (
+    dot(cover(uv + vec2(F, 0.0)), vec3(0.3, 0.55, 0.15)) +
+    dot(cover(uv - vec2(F, 0.0)), vec3(0.3, 0.55, 0.15)) +
+    dot(cover(uv + vec2(0.0, F)), vec3(0.3, 0.55, 0.15)) +
+    dot(cover(uv - vec2(0.0, F)), vec3(0.3, 0.55, 0.15)));
+  float lift = 1.15 * (1.0 + 0.8 * uBass);
+  vec3 normal = normalize(vec3(-lx / E * lift * 0.14, -ly / E * lift * 0.14, 1.0));
   float d = length(uv - 0.5);
-  highp vec3 p = vec3((uv - 0.5) * 3.7, (light - 0.4) * lift);
+  highp vec3 p = vec3((uv - 0.5) * 3.7, (0.4 * light + 0.6 * broad - 0.4) * lift);
+  // Bowed out toward the camera like a lens, its edges falling away and
+  // breaking up into loose particles, so it sits in the space rather than
+  // standing in it like a sign.
+  p.z -= 0.16 * dot(p.xy, p.xy);
+  normal = normalize(normal + vec3(p.xy * 0.32, 0.0));
+  vec2 inset = min(uv, 1.0 - uv);
+  float edge = smoothstep(0.0, 0.12, min(inset.x, inset.y));
+  vec3 loose = vec3(unitU(id * 5u + 3u), unitU(id * 5u + 4u), unitU(id * 5u + 6u)) - 0.5;
+  p += (vec3((uv - 0.5) * 1.2, -0.8) + loose * 1.4) * (1.0 - edge) * (1.0 - edge);
   // Each kick sends a ring out from the middle, lifting what it passes.
   float front = fract(uBeats) * 1.1;
   p.z += 1.0 * uHit * exp(-pow((d - front) * 6.0, 2.0));
   // Each kick also pushes the relief out toward the camera, the light
   // parts most, so the picture swells in depth.
-  p += normal * 0.25 * uHit * (0.3 + light);
+  p += normal * 0.6 * uHit * (0.3 + light);
   // Each snare swings it the other way.
   float bend = 0.45 * (uSwarmMove.y * 2.0 - 1.0);
   p.xz = rot(bend) * p.xz;
@@ -201,7 +227,7 @@ Spot coverRelief(uint id, uint count) {
   // its strong color.
   vec3 base = max(color, uColorA * 0.3);
   spot.color = mix(base, lit(base, p, normal, spec), 0.5);
-  spot.bright = 0.45 + 0.12 * light + 0.15 * spec;
+  spot.bright = (0.45 + 0.12 * light + 0.15 * spec) * (0.35 + 0.65 * edge);
   return spot;
 }
 
@@ -307,6 +333,10 @@ void main() {
   Spot spot = shape(which, id, count, colorful);
   float pull = 1.0;
 
+  // While a shape forms the flock is packed, near where it came from (a
+  // burst's point, after a drop): dimmer then, so it never burns white.
+  spot.bright *= 0.4 + 0.6 * smoothstep(0.0, 1.0, uSwarmForm.z);
+
   // A build draws the shape in a little and, more and more of it, into
   // the gyroscope at its middle.
   float squeeze = uSwarmMove.z;
@@ -328,41 +358,62 @@ void main() {
     pull = 2.0;
   }
 
-  // A drop blows the shape out as a shockwave just ahead of the camera
-  // (`uSwarmBlast.xyz`): a shell in the second color and a ring in the
-  // strong one, each particle put on it the frame the drop lands
-  // (`particles_update.glsl`), swelling past the frame's edges within a
-  // fifth of a second and held there, turning, until the shape re-forms.
+  // A drop blows the shape out into a shockwave around the camera's
+  // view, all in the strong color: rings racing out from a point ahead of
+  // the lens, one after another, each swelling past the frame's edges in a
+  // quarter of a second, and debris flying out from the same point past
+  // the camera, so every frame until the shape re-forms is full. Built in
+  // the camera's own frame, so it is never seen edge-on. The update pass
+  // puts each particle exactly here (`uSwarmStream.w`).
   if (uSwarmForm.w > 0.5) {
     float since = uSwarmForm.w - 1.0;
     float r1 = unitU(id * 23u + 1u);
     float r2 = unitU(id * 23u + 2u);
     float r3 = unitU(id * 23u + 3u);
-    float radius = (0.6 + 1.0 * (1.0 - exp(-since * 9.0))) * (0.85 + 0.3 * unitU(id * 23u + 5u));
-    highp vec3 out_;
-    // The shell in the second color; when that is a neutral on a colored
-    // cover (Levels' silver), in the strong color's shade, so it never
-    // burns white.
-    float secondChroma = peakOf3(uColorD) - min(min(uColorD.r, uColorD.g), uColorD.b);
-    vec3 shellColor = secondChroma > 0.2 || colorful < 0.2 ? uColorD : uColorB;
-    bool ring = r3 < 0.3;
-    if (ring) {
-      // The ring, tilted toward the camera.
-      highp float a = r1 * TAU + since * 0.8;
-      out_ = vec3(cos(a), (r2 - 0.5) * 0.45, sin(a)) * (0.9 + 0.2 * unitU(id * 23u + 7u));
-      out_.yz = rot(0.5) * out_.yz;
+    float r4 = unitU(id * 23u + 4u);
+    highp vec3 centre = uSwarmEye.xyz + uSwarmForward.xyz * BURST_AHEAD;
+    highp vec3 right = uSwarmRight.xyz;
+    highp vec3 up = uSwarmUp.xyz;
+    highp vec3 ahead = uSwarmForward.xyz;
+    // A head start, so the landing's own frame already shows the first ring.
+    float t = since + 0.06;
+    if (r3 < 0.4) {
+      // The rings: a wave every quarter second, four in turn, each
+      // swelling out over RING_SECONDS and then waiting for its next turn.
+      float wave = floor(r4 * 4.0);
+      float start = wave / RING_RATE;
+      float phase = t < start ? 0.0 : fract((t - start) * RING_RATE / 4.0) * 4.0 / RING_RATE / RING_SECONDS;
+      float live = t < start || phase > 1.0 ? 0.0 : 1.0;
+      phase = min(phase, 1.0);
+      float radius = 0.15 + RING_REACH * pow(phase, 0.7);
+      highp float a = r1 * TAU + wave * 1.3 + since * 0.6;
+      float tilt = 0.35 * sin(wave * 2.1 + uSeed * 6.0);
+      vec2 around = vec2(cos(a), sin(a));
+      float thick = (r2 - 0.5) * 0.14 * radius;
+      spot.at = centre + (right * around.x + up * around.y) * (radius + thick)
+        + ahead * (around.y * tilt * radius + (r2 - 0.5) * 0.05);
       spot.color = uColorA;
+      // Bright as it leaves, gone as it passes the edges.
+      spot.bright = 0.42 * (1.0 - smoothstep(0.6, 1.0, phase)) * smoothstep(0.0, 0.08, phase) * live;
     } else {
-      // The shell.
-      highp float a = r1 * TAU;
-      float y = r2 * 2.0 - 1.0;
-      out_ = vec3(cos(a) * sqrt(1.0 - y * y), y, sin(a) * sqrt(1.0 - y * y));
-      spot.color = shellColor;
+      // The debris: out from the middle along every way, the fastest past
+      // the lens, starting again from the middle when they are gone.
+      highp vec3 way = normalize(vec3(r1, r2, r4) - 0.5 + 1e-3);
+      float phase = fract(since * (0.9 + 0.8 * r3) + r4);
+      float reach = 0.5 + 3.5 * phase;
+      spot.at = centre + way * reach;
+      bool spark = unitU(id * 23u + 9u) < 0.03;
+      spot.color = spark ? uColorHot : uColorA;
+      spot.bright = (spark ? 0.8 : 0.6) * (0.4 + 0.6 * phase);
     }
-    spot.at = uSwarmBlast.xyz + out_ * radius;
-    // Dim while it is still packed at the middle.
-    // The ring is dense, so each of its particles is dimmer, or it clips.
-    spot.bright = (0.45 + 0.3 * r2) * (0.3 + 0.7 * smoothstep(0.0, 0.15, since)) * (ring ? 0.5 : 0.35);
+    // In the last half beat before the shape re-forms (`swarm.rs` holds it
+    // apart three and a half beats, then waits for a beat), it all falls
+    // back into the point it burst from, so the next shape blooms out of
+    // it rather than gathering out of a haze.
+    float collapse = smoothstep(3.0, 3.5, since / max(uBeatSeconds, 0.1));
+    // Not quite to a point, and dimming, so the packed ball never burns.
+    spot.at = mix(spot.at, centre, 0.8 * collapse * collapse);
+    spot.bright *= 1.0 - 0.6 * collapse;
     pull = 4.0;
   }
 
