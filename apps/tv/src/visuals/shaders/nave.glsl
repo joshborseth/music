@@ -68,7 +68,8 @@ float naveStyle() {
   for (int i = 0; i < 4; i++) {
     vec3 sw = uPalette[i];
     float lo = min(sw.r, min(sw.g, sw.b));
-    hues += step(0.35, (peakOf3(sw) - lo) / max(peakOf3(sw), 1e-3));
+    float hi = max(peakOf3(sw), 1e-3);
+    hues += step(0.35 * hi, hi - lo);
   }
   return hues > 2.5 ? 1.0 : 3.0;
 }
@@ -76,50 +77,57 @@ float naveStyle() {
 // A swatch of the anchor's own hue but darker is the anchor: on All Caps
 // the cover's orange square and a darker red-orange beside it read as
 // coral-red arches, not as the orange accent the cover has.
-vec3 naveSwatch(int i) {
-  vec3 sw = uPalette[i];
+vec3 naveSwatchOf(vec3 sw) {
   const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
   vec3 a = uPalette[0];
   float ya = dot(a, LUMA);
   float ys = dot(sw, LUMA);
   vec3 va = a - ya;
   vec3 vs = sw - ys;
-  float same = dot(va, vs) / max(length(va) * length(vs), 1e-5);
+  // The same hue: within about 18 degrees (no square roots).
+  float d = dot(va, vs);
+  bool same = d > 0.0 && d * d > 0.9025 * dot(va, va) * dot(vs, vs);
   // A lighter, paler one of the same hue is the cover's concrete or
   // paper: a neutral (Levels' cream panes were butter, not concrete).
-  if (same > 0.95 && ys > 1.15 * ya) return vec3(ys);
-  return same > 0.95 && ys < 0.85 * ya ? a : sw;
+  if (same && ys > 1.15 * ya) return vec3(ys);
+  return same && ys < 0.85 * ya ? a : sw;
+}
+
+vec3 naveSwatch(int i) {
+  return naveSwatchOf(uPalette[i]);
 }
 
 // One pane's glass: selected cleanly from the cover's real swatches
 // (`uPalette` + `uColorB`), shifting every four bars and anchored by
 // each section's lead swatch. Zero off-cover hueTurn, zero forced
 // saturation amplification (so silver/chrome/concrete stays crisp!).
+// One hash a pane; its other draws are its digits. Obsidian and the
+// neutrals are decided first, so most panes never look at a swatch.
 vec3 navePaneHue(highp float idx) {
-  float phrase = float(floor(mod(uBeats / 16.0, 64.0)));
-  float i = float(mod(floor(idx) + phrase * 5.0, 12.0));
-  int k = int(mod(i, 4.0));
-  int lead = int(floor(naveHash(uSection * 1.37 + 0.5) * 4.0));
-  int pick = naveHash(idx * 0.618 + 0.2) < 0.22 ? lead : k;
-  vec3 c = naveSwatch(pick);
-  // Occasionally step into the cover's deeper anchor tone (uColorB) on
-  // rhythmic accents while keeping neighboring panes distinct.
-  if (mod(floor(idx), 5.0) > 3.5 && pick == 0) {
-    c = uColorA * 0.72;
-  }
-  // Many panes are the cover's neutrals: steel, chrome, paper white, the
-  // swatch's own light with its colour taken out (a whisper of the hot
-  // white kept). The fewer hues a cover has, the more of them.
-  float spread = length(uPalette[0] - uPalette[1]) + length(uPalette[2] - uPalette[3]) + length(uPalette[0] - uPalette[2]);
-  float neutralShare = mix(0.62, 0.3, smoothstep(0.35, 1.1, spread));
-  if (naveHash(idx * 1.31 + 7.7) < neutralShare) {
-    float tone = floor(naveHash(idx * 2.17 + 3.1) * 3.0);
-    float g = tone < 0.5 ? 0.34 : (tone < 1.5 ? 0.62 : 0.93);
-    c = vec3(g);
-  }
+  float h = naveHash(idx * 0.618 + 0.2);
   // Obsidian panes: the cover's black between the lit glass.
-  if (naveHash(idx * 3.71 + 1.3) < 0.2) c = uColorDeep * 0.5 + 0.02;
-  return max(c, 0.0);
+  if (fract(h * 3.37 + 0.41) < 0.13) return max(uColorDeep * 0.5 + 0.02, 0.0);
+  // Many panes are the cover's neutrals: steel, chrome, paper white. The
+  // fewer hues a cover has, the more of them.
+  vec3 d01 = uPalette[0] - uPalette[1];
+  vec3 d23 = uPalette[2] - uPalette[3];
+  vec3 d02 = uPalette[0] - uPalette[2];
+  float spread = 1.7 * sqrt(dot(d01, d01) + dot(d23, d23) + dot(d02, d02));
+  float neutralShare = mix(0.62, 0.3, smoothstep(0.35, 1.1, spread));
+  if (fract(h * 7.31) < neutralShare) {
+    float tone = fract(h * 29.7);
+    // Graded concrete and slate, a paper white only now and then (flat
+    // white panes led Levels and Cobra, whose covers are concrete).
+    return vec3(tone < 0.4 ? 0.3 : (tone < 0.8 ? 0.5 : 0.76));
+  }
+  float phrase = float(floor(mod(uBeats / 16.0, 64.0)));
+  float k = float(mod(floor(idx) + phrase * 5.0, 4.0));
+  float lead = floor(fract(uSection * 0.618 + 0.31) * 4.0);
+  float pick = h < 0.22 ? lead : k;
+  // Occasionally the anchor's deeper tone on rhythmic accents.
+  if (pick < 0.5 && mod(floor(idx), 5.0) > 3.5) return uColorA * 0.72;
+  vec3 sw = pick < 0.5 ? uPalette[0] : (pick < 1.5 ? uPalette[1] : (pick < 2.5 ? uPalette[2] : uPalette[3]));
+  return max(naveSwatchOf(sw), 0.0);
 }
 
 // Deep shadow tone for a glass swatch: neutral swatches sink cleanly to
@@ -150,6 +158,10 @@ vec3 naveJewelPane(vec3 glass, float level, float lum, vec2 inCell) {
   float hotMix = mix(0.55, 0.78, 1.0 - smoothstep(0.12, 0.35, sat));
   c = mix(c, naveFlare(glass, hotMix), smoothstep(0.66, 1.22, x));
   c += naveFlare(glass, 0.65) * diag * smoothstep(0.32, 0.9, level) * 0.16;
+  // Coloured glass is lit down its length (a flat gold pane read as
+  // mustard); no fine grain, which shimmered.
+  float brushed = smoothstep(0.25, 0.5, sat);
+  c *= 1.0 + brushed * (inCell.y - 0.5) * 0.5;
   return c;
 }
 
@@ -212,6 +224,12 @@ float naveOpen() {
   return clamp(uCueLanded * 1.35, 0.0, 1.0) * unfold * (1.0 - smoothstep(8.0, 11.5, lb));
 }
 
+// The last two bars of a build darken the glass a step a beat, so the
+// lit gates and the landing stand out (crisp steps, never a slow fade).
+float naveWindUp() {
+  return naveBuilding() * clamp((8.0 - floor(float(naveCueBeats()))) / 8.0, 0.0, 1.0);
+}
+
 float naveHold() {
   return 0.0;
 }
@@ -245,7 +263,7 @@ float naveRadius(float e, float open) {
     // Crisp beat-by-beat squeeze over the final 8 beats, snapping on each beat.
     float stepSq = clamp((8.0 - beatFloor - smoothstep(0.85, 1.0, beatFrac)) / 8.0, 0.0, 1.0);
     float buildTight = max(smoothstep(0.0, 1.0, uCueBuild), stepSq);
-    r *= 1.0 - 0.52 * buildTight;
+    r *= 1.0 - 0.6 * buildTight;
     // The last beat clamps down hardest, so the landing bursts from a pinhole.
     r *= 1.0 - 0.22 * smoothstep(1.0, 0.0, cb);
   }
@@ -428,29 +446,46 @@ vec3 naveCoverOnly(vec3 c) {
   c = max(c, 0.0);
   const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
   float y = dot(c, LUMA);
+  if (y < 1e-4) return c;
   vec3 v = c - y;
   float vl = length(v);
-  if (y < 1e-4) return c;
-  vec3 dir = v / max(vl, 1e-5);
+  // Barely coloured: no swatch keeps it (`keep` below is 0 for any swatch
+  // whose chroma is at least 0.06), so it is grey.
+  if (vl < 0.019 * y) return vec3(min(y, 1.3));
+  // The nearest swatch by angle, without a square root a swatch.
   float best = -2.0;
-  vec3 bestDir = dir;
-  float bestS = 0.0;
-  float bestTop = 1.0;
+  vec3 bestV = v;
+  float bestY = 1.0;
+  // `naveSwatch`'s merges, worked out here: a darker swatch of the
+  // anchor's hue is the anchor (already a candidate), a lighter one a
+  // neutral (no candidate), so both are skipped.
+  vec3 a = uPalette[0];
+  float ya = dot(a, LUMA);
+  vec3 va = a - ya;
+  float la2 = dot(va, va);
+  float found = 0.0;
   for (int i = 0; i < 4; i++) {
-    vec3 sw = naveSwatch(i);
+    vec3 sw = uPalette[i];
     float sy = max(dot(sw, LUMA), 1e-3);
     vec3 sv = sw - sy;
-    float sl = length(sv);
-    if (sl < 0.06 * sy) continue;
-    float cosA = dot(dir, sv / sl);
+    float sl2 = dot(sv, sv);
+    if (sl2 < 0.0036 * sy * sy) continue;
+    float da = dot(va, sv);
+    if (i > 0 && da > 0.0 && da * da > 0.9025 * la2 * sl2 && (sy > 1.15 * ya || sy < 0.85 * ya)) continue;
+    float cosA = dot(v, sv) * inversesqrt(sl2);
     if (cosA > best) {
       best = cosA;
-      bestDir = sv / sl;
-      bestS = sl / sy;
-      bestTop = sy;  // how light the swatch itself is
+      bestV = sv;
+      bestY = sy;
+      found = 1.0;
     }
   }
-  if (bestS <= 0.0) return vec3(y);
+  if (found < 0.5) return vec3(y);
+  float bl = length(bestV);
+  vec3 bestDir = bestV / bl;
+  float bestS = bl / bestY;
+  float bestTop = bestY;  // how light the swatch itself is
+  best /= vl;
   float paleSwatch = smoothstep(0.55, 0.75, bestTop) * (1.0 - smoothstep(0.35, 0.6, bestS));
   // The grade's saturation clips a vivid swatch's weakest channel and
   // turns its hue (crimson to raspberry, cobalt to cyan): those start
@@ -471,13 +506,13 @@ vec3 naveCoverOnly(vec3 c) {
   // turned wine.)
   float top = bestTop * mix(0.7, 0.95, smoothstep(1.0, 2.0, bestS)) / (1.0 + 0.5 * uDrop);
   float yc = top * 1.2 * y / (y + 0.2 * top);
+  // No channel goes negative: the swatch's own channels are all positive,
+  // and this is the same direction at no more chroma.
   vec3 w = bestDir * chroma * yc;
-  vec3 lim = mix(vec3(1e3), yc / max(-w, vec3(1e-5)), step(w, vec3(-1e-5)));
-  float t = min(1.0, min(lim.x, min(lim.y, lim.z)));
   // Light far past what the hue can hold is a white-hot core (the orange
   // square on white paper), not a flat sheet of the swatch.
   float core = smoothstep(2.0 * top, 4.0 * top, y);
-  return mix(mix(vec3(y), yc + w * t, keep), vec3(min(y, 1.3)), core);
+  return mix(mix(vec3(y), yc + w, keep), vec3(min(y, 1.3)), core);
 }
 
 
@@ -599,13 +634,19 @@ vec3 naveCathedral(highp vec2 p, float e, float snareNow, float open, highp floa
     float lum = dot(cover(cuv), vec3(0.3, 0.55, 0.15));
 
     float hub = smoothstep(1.50, 0.25, r);
-    float midGlow = (1.18 - 0.44 * (r / roseR)) * (0.74 + 0.36 * pulse);
-    vec3 glassCol = naveJewelPane(glass, midGlow * (1.0 - 0.65 * tracery), lum, fract(cuv * 2.0));
+    // Lit, never blown: at the old level its pale panes went to one white
+    // blob at the vanishing point for the whole hold.
+    float midGlow = (0.86 - 0.3 * (r / roseR)) * (0.74 + 0.36 * pulse);
+    // Held well under white: its pale panes with the hall's light were a
+    // plain white square or sun through the hold.
+    vec3 glassCol = naveJewelPane(glass, midGlow * (1.0 - 0.65 * tracery), lum, fract(cuv * 2.0)) * 0.62;
     // 3D beveled stone tracery lit warmly from the center hub.
     vec3 traceryStone = mix(uColorDeep * 0.45, stoneBase * 1.45, smoothstep(roseR, 1.3, r)) + naveFlare(glass, 0.45) * 0.28 * (1.0 - tracery * 0.5);
     color = mix(glassCol, traceryStone, tracery) * inRose;
     // Blazing rose heart pulsing on every beat.
-    color += naveFlare(roseHeartColor, 0.65) * hub * (0.68 + 0.58 * pulse) * inRose;
+    // (Held under the white core: at full it was a blown-out blob at the
+    // vanishing point for the whole hold.)
+    color += naveFlare(roseHeartColor, 0.65) * hub * (0.4 + 0.35 * pulse) * inRose;
 
     // A sky cover's choir is an open oculus on a white sun ringed in steel.
     float sky = naveSky();
@@ -616,7 +657,9 @@ vec3 naveCathedral(highp vec2 p, float e, float snareNow, float open, highp floa
       float sunRays = pow(0.5 + 0.5 * cos(ang * 16.0 + float(mod(uBeats, 64.0)) * 0.4), 6.0) * smoothstep(roseR, sunR, r);
       vec3 sky3 = mix(uColorA, uColorD, 0.3);
       vec3 oculus = sky3 * (0.55 + 0.3 * pulse) * (1.0 - smoothstep(sunR, roseR, r) * 0.5);
-      oculus += vec3(1.0) * (sun * (1.25 + 0.4 * pulse) + sunRays * 0.45);
+      oculus += vec3(1.0) * (sun * (0.5 + 0.15 * pulse) + sunRays * 0.3);
+      // Steel bars across the sun, so it is a window, not a blown disc.
+      oculus = mix(oculus, vec3(0.45, 0.47, 0.5), spokes * step(r, sunR + 0.4));
       oculus = mix(oculus, vec3(0.55, 0.58, 0.62) * (0.6 + 0.5 * pulse), clamp(steel, 0.0, 1.0));
       color = mix(color, oculus * inRose, sky);
     }
@@ -637,7 +680,7 @@ vec3 naveCathedral(highp vec2 p, float e, float snareNow, float open, highp floa
     float archD = style > 0.5 && style < 1.5 ? length(vec2(pos.x, max(pos.y - springY, 0.0))) - (catW - 0.3) : pitch * abs(pos.x) + roofK * max(pos.y, 0.0) - (catV - 0.3);
     float choirArch = smoothstep(0.38, 0.0, abs(archD));
     vec3 endStone = stoneBase * (0.65 + 0.35 * smoothstep(-6.0, 6.0, pos.y)) + vec3(0.8) * surround * 0.4 * pulse;
-    endStone += lGlass * lBevel * 0.55 * pulse;
+    endStone += lGlass * lBevel * 0.55 * pulse * step(style, 0.5);
     endStone += ribColor * choirArch * 0.55;
     color = mix(endStone, color, inRose);
     color = mix(color, lCol, inLancet * step(style, 0.5));
@@ -677,6 +720,10 @@ vec3 naveCathedral(highp vec2 p, float e, float snareNow, float open, highp floa
     } else if (style < 0.5) {
       floorMat = mix(naveSwatch(0) * 0.35, vec3(0.75), roseStreak * 0.5) * (1.0 - 0.5 * seam);
     }
+    // The floor answers the kick: alternate flags light on alternate
+    // beats, so the hall moves with the song after the landing.
+    float flag = mod(floor(tileCoord.x) + floor(tileCoord.y) + floor(uBeats), 2.0);
+    floorMat *= 1.0 + 0.9 * flag * max(uHit, uKick);
     color = floorMat + roseRefl * 0.7 + poolRefl + ribColor * seam * 0.08 * roseStreak;
   } else {
     // CATHEDRAL SIDE WALLS (pointed lancets) & POINTED RIBBED VAULT (oculi/rose bays).
@@ -784,7 +831,7 @@ vec3 naveCathedral(highp vec2 p, float e, float snareNow, float open, highp floa
   // The rose's shafts are white light on the stone; the cover's hues stay
   // in the glass.
   vec3 rayHue = vec3(0.85);
-  color += rayHue * (shafts * 0.25 * pulse + roseBloom * 0.6);
+  color += rayHue * (shafts * 0.25 * pulse + roseBloom * 0.35);
 
   return color;
 }
@@ -993,12 +1040,11 @@ void main() {
       level = 0.16 + 0.16 * max(lit, 0.55 * naveCalm()) + (0.34 + 0.50 * e) * spec + (0.10 + 0.16 * lit) * spill;
       // A build closes in: the walls darken toward the landing, only the
       // gates and the core blazing, so the burst has somewhere to go.
-      level *= 1.0 - 0.45 * smoothstep(0.2, 1.0, uCueBuild) * naveBuilding();
       level *= mix(0.68, 1.12, naveProgramme(row, face, up));
 
       // Snare side wall flush.
       float side = (1.0 - smoothstep(0.18, 0.30, abs(up - 0.5))) * snareNow * mix(0.35, 1.0, max(lit, naveCalm())) * (1.0 - smoothstep(1.2 * R, 2.2 * R, float(hitB - cam) * spacing));
-      level = min(level, 0.88) * mix(1.0, 0.03, hold);
+      level = min(level, 0.88) * mix(1.0, 0.03, hold) * (1.0 - 0.4 * naveWindUp());
 
       vec3 paneCol = naveJewelPane(glass, level, lum, inCell);
       float leadMask = mix(smoothstep(0.024, 0.068, min(edge.x, edge.y * 1.5)), 0.88, fine);
@@ -1023,8 +1069,9 @@ void main() {
       // Crisp 4-point diamond hat sconces mounted along the ribs before each gate.
       highp float ring = floor(hitB + 0.6);
       float faceW = 2.0 * float(R) * tan(PI / n);
-      vec2 lampAt = vec2(float(hitB - (ring - 0.12)) * spacing, (fract(local * 4.0) - 0.5) * faceW * 0.25);
-      float lampR = 0.07 * float(R);
+      // One star at each of the ring's corners, where two faces meet.
+      vec2 lampAt = vec2(float(hitB - (ring - 0.12)) * spacing, corner * faceW * 0.5);
+      float lampR = 0.15 * float(R);
       float spark = naveHatSpark(lampAt, lampR);
       // A hat strikes every ring's sconces at once, fading down the hall.
       float ringsOut = max(float(ring - floor(cam + 0.6 + max(1.0, 1.1 * R / spacing))), 0.0);
@@ -1037,7 +1084,7 @@ void main() {
       // leading is so near that a flash there was a white wash.
       float hatLead = 1.0 - smoothstep(0.02, 0.04, min(edge.x, edge.y * 1.5));
       color = mix(color, vec3(1.7), hatLead * hatAmt * step(0.5, ringsOut) * (1.0 - hold));
-      color += vec3(3.0) * spark * hatAmt * step(0.5, ringsOut) * (1.0 - hold);
+      color += vec3(3.0) * spark * hatAmt * (1.0 - hold);
 
       // Kick shockwave racing forward down the leading lines & ribs.
       highp float front = floor(uBeats) + fract(uBeats) * 10.0;
@@ -1066,8 +1113,11 @@ void main() {
       // 3D GATE INNER BORE SOFFIT: extruded architectural depth inside each arch!
       float t = boreDepth; // 0 = front glowing lip, 1 = rear recess
       vec3 gateHue = gateKick > 0.35 ? uColorA : vec3(0.6);
-      vec3 boreGlow = naveFlare(gateHue, 1.0 - smoothstep(0.0, 0.55, t));
-      vec3 boreShadow = naveShadowOf(gateHue);
+      // The bore is steel; only its front lip takes the kick's hue (a bore
+      // all gold was a wall of mustard on Levels).
+      vec3 boreHue = mix(vec3(0.62), gateHue, 1.0 - smoothstep(0.0, 0.18, t));
+      vec3 boreGlow = naveFlare(boreHue, 1.0 - smoothstep(0.0, 0.55, t));
+      vec3 boreShadow = naveShadowOf(boreHue);
       float lipHot = exp(-t * 6.5) * (0.65 + 0.85 * gateKick + 0.8 * hit.landing);
       float ribGroove = 0.82 + 0.18 * cos(t * PI * 4.0) + 0.25 * exp(-corner * 24.0);
       color = mix(boreGlow, boreShadow, smoothstep(0.25, 1.0, t)) * ribGroove * (0.65 + 0.55 * gateKick);
@@ -1086,7 +1136,10 @@ void main() {
       // Gates between kicks are steel: the cover's hue is the kick's accent.
       vec3 paneHue = mod(seg, 3.0) < 1.0 ? navePaneHue(float(mod(seg, 12.0)) * 7.0 + face * 3.0 + uSection * 5.0 + 1.0) : vec3(0.6);
       // Kick gates contrast crisply using uColorA + uColorD + uColorHot (zero opposite fake hue!).
-      vec3 kickContrast = mix(uColorA, uColorD, 0.28 * channel + 0.45 * bevelOuter);
+      // A kick gate is brushed steel with a broad inlay of the cover's hue
+      // and its lit rim: gates all gold were a wall of mustard.
+      float inlay = smoothstep(0.22, 0.14, abs(d - 0.48));
+      vec3 kickContrast = mix(vec3(0.66), uColorA, inlay);
       vec3 frameHue = gateKick > 0.35 ? kickContrast : paneHue;
       vec3 frameShade = naveShadowOf(frameHue);
 
@@ -1119,7 +1172,9 @@ void main() {
     // Luminous central volumetric core: merges far perspective cleanly.
     float endR = length(p);
     vec3 endHue = mix(mix(uColorA, uColorD, 0.35), vec3(1.0), 0.75 * naveSky());
-    float coreGlow = exp(-endR * mix(16.0, 10.5, uCueBuild * naveBuilding())) * (0.34 + 0.42 * e + 0.45 * uCueBuild * naveBuilding() + 0.32 * max(uHit, uKick));
+    // Tight and steady through a build (widening, it was a smoke blob at
+    // the vanishing point): the build reads in the gates and the hall.
+    float coreGlow = exp(-endR * 18.0) * (0.3 + 0.36 * e + 0.32 * max(uHit, uKick));
     // Subtle axial rib rays converging into the core (no concentric rings!).
     float coreRays = 0.5 + 0.5 * cos(a * mix(nBase, nAlt, shape));
     color += naveFlare(endHue, 0.45) * coreGlow * (0.75 + 0.35 * coreRays);
@@ -1137,6 +1192,182 @@ void main() {
   fragColor = vec4(naveCoverOnly(color), 1.0);
 }
 #else
+// A pane of glass for the TV: the film's jewel without its second shadow
+// and flare tones. Dark glass sinks toward the cover's black, lit glass is
+// its swatch multiplied brighter (never lifted toward white).
+vec3 naveJewelLive(vec3 glass, float level, vec2 inCell) {
+  vec2 fromMid = inCell - 0.5;
+  float radial = clamp(1.0 - 1.05 * dot(fromMid, fromMid), 0.0, 1.0);
+  float x = level * (0.56 + 0.46 * radial);
+  float lit = smoothstep(0.22, 0.48, x);
+  return mix(uColorDeep * 0.6 + glass * 0.06, glass * (0.9 + 0.1 * radial), lit) * (1.0 + 0.9 * smoothstep(0.66, 1.22, x));
+}
+
+// The film's cathedral (`naveCathedral`) for the TV: the same building for
+// each cover (plan, vault, windows, rose, floor), each surface's glass
+// worked out once, without the rose's foils, the choir lancets, or the
+// god-rays' spokes. Every branch here costs the TV only where it shows.
+vec3 naveCathedralLive(highp vec2 p, float e, float snareNow, highp float cam, float spacing) {
+  highp vec2 slopeVec = p / NAVE_FOCAL;
+  float hc = fract(dot(uColorA + 2.0 * uColorD + 3.0 * uColorE, vec3(17.1, 31.7, 9.3)) * 13.7);
+  float hc2 = fract(hc * 7.31 + 0.27);
+  float style = naveStyle();
+  bool gothic = style < 0.5;
+  bool roman = style > 0.5 && style < 1.5;
+  bool concrete = style > 1.5 && style < 2.5;
+  bool faceted = style > 2.5;
+  // The building's plan: width, vault height, gable pitch, roof slope.
+  vec4 plan = gothic ? vec4(0.86, 1.3, 1.25, 0.8) : (roman ? vec4(1.12, 0.95, 0.42, 0.8) : (concrete ? vec4(1.4, 0.85, 0.0, 1.35) : vec4(1.0, 1.1, 0.85, 0.8)));
+  float catW = NAVE_CATH_W * plan.x;
+  float catV = NAVE_CATH_VAULT * plan.y;
+  float springY = catV * 0.32;
+  highp float zFloor = slopeVec.y < -1e-4 ? NAVE_CATH_FLOOR / (-slopeVec.y) : 1e5;
+  highp float zSide = abs(slopeVec.x) > 1e-4 ? catW / abs(slopeVec.x) : 1e5;
+  highp float vaultDenom = plan.z * abs(slopeVec.x) + plan.w * max(slopeVec.y, 0.0);
+  highp float zVault = vaultDenom > 1e-4 ? catV / vaultDenom : 1e5;
+  if (roman) {
+    // A round barrel vault springing from the walls' tops.
+    highp float aa = dot(slopeVec, slopeVec);
+    highp float bb = slopeVec.y * springY;
+    highp float disc = bb * bb - aa * (springY * springY - catW * catW);
+    highp float zb = (bb + sqrt(max(disc, 0.0))) / max(aa, 1e-6);
+    zVault = slopeVec.y * zb > springY ? zb : 1e5;
+  }
+  highp float wallZ = min(zFloor, min(zSide, zVault));
+  highp float hitZ = min(wallZ, NAVE_ROSE_Z);
+  bool isEnd = wallZ >= NAVE_ROSE_Z - 0.01;
+  bool isFloor = !isEnd && zFloor <= min(zSide, zVault);
+  bool isVault = !isEnd && !isFloor && zVault < zSide;
+  bool isRose = isEnd || isVault;
+  highp vec3 pos = vec3(slopeVec * float(hitZ), float(hitZ));
+
+  float pulse = 0.55 + 0.45 * exp(-fract(float(uBeats)) * 3.2) + 0.55 * max(uHit, uKick);
+  float bayLen = mix(3.4, 6.2, hc);
+  highp float alongBay = pos.z / bayLen + cam * spacing / bayLen;
+  float bayIdx = floor(float(alongBay));
+  float bayFrac = fract(float(alongBay));
+  float bayEdge = abs(bayFrac - 0.5) * 2.0;
+  float bayBeat = mix(0.68, 1.22, step(0.5, mod(bayIdx + floor(uBeats), 2.0)));
+  vec3 stoneRaw = mix(uColorDeep * 1.4, mix(uColorC, uColorE, 0.35), 0.26);
+  vec3 stoneBase = mix(vec3(dot(stoneRaw, vec3(0.3, 0.55, 0.15))) * 1.15, stoneRaw, 0.25) + vec3(0.075);
+  float fineT = smoothstep(0.10, 0.32, fwidth(float(hitZ) * 0.45));
+  vec3 sw0 = uPalette[0];
+  vec3 sw3 = naveSwatch(3);
+  vec2 bayUv = vec2((bayFrac - 0.5) * bayLen, isVault ? (abs(pos.x) - 5.2) * 0.85 : (pos.y + 0.3));
+
+  // The choir's rose and the vault's oculi are one tracery at two sizes,
+  // round, square, or a diamond by the building: rings, spokes.
+  vec2 q = isEnd ? pos.xy - vec2(0.0, 1.35) : vec2(bayUv.x, (abs(pos.x) - 5.2) * 0.65);
+  float R = isEnd ? 6.2 : 1.48;
+  vec2 aq = abs(q);
+  float r = faceted ? (aq.x + aq.y) * 0.78 : (concrete ? max(aq.x, aq.y) * 0.95 : length(q));
+  float ang = atan(q.y, q.x);
+  float lw = isEnd ? 0.26 : 0.12;
+  float rings = max(smoothstep(lw, lw * 0.25, abs(r - 0.28 * R)), max(smoothstep(lw, lw * 0.25, abs(r - 0.63 * R)), smoothstep(lw * 1.3, lw * 0.35, abs(r - 0.98 * R))));
+  float nSpokes = isEnd ? (hc2 < 0.33 ? 4.0 : (hc2 < 0.66 ? 6.0 : 8.0)) : 4.0;
+  float spokes = smoothstep(lw, lw * 0.2, abs(sin(ang * nSpokes)) * r) * step(0.27 * R, r);
+
+  // The side walls' windows: pointed (Gothic), round, a tall slot
+  // (concrete), or a diamond (faceted), some covers paired in each bay.
+  float hw = mix(1.05, 1.9, fract(hc * 3.7));
+  float spring = 1.65;
+  float twin = step(0.55, hc2) * step(2.6, hw * 2.0);
+  float ax = twin > 0.5 ? abs(abs(bayUv.x) - hw * 0.55) * 1.9 : abs(bayUv.x);
+  float k = gothic ? 1.0 : 0.0;
+  float arc = length(vec2(ax + k * hw, bayUv.y - spring)) - (1.0 + k) * hw;
+  float shape = max(bayUv.y < spring ? ax - hw : arc, -3.9 - bayUv.y);
+  shape = concrete ? max(ax - hw * 0.45, max(-3.9 - bayUv.y, bayUv.y - (spring + 3.2))) : shape;
+  shape = faceted ? (ax / hw + abs(bayUv.y - 0.6) / 3.6 - 1.0) * hw : shape;
+  float mullion = smoothstep(0.11, 0.02, ax) * step(bayUv.y, spring + 1.45);
+
+  float glassIn = isRose ? smoothstep(R + 0.12, R - 0.06, r) : smoothstep(0.06, -0.04, shape);
+  float tracery = isRose ? max(rings, spokes) : mullion;
+  float outside = isRose ? max(r - R, 0.0) : max(shape, 0.0);
+  float faceId = isVault ? (pos.x > 0.0 ? 2.0 : 3.0) : (pos.x > 0.0 ? 1.0 : 0.0);
+  float idx = isEnd ? floor(ang / TAU * 12.0) * 3.0 + floor(r / 1.95) * 5.0 + uSection * 7.0 : faceId * 5.0 + bayIdx * 7.0 + uSection * 5.0;
+  vec2 cell = isRose ? fract(q / R + 0.5) : fract(vec2(bayUv.x / (2.0 * hw), (bayUv.y + 3.9) / 7.2) * vec2(2.0, 3.0));
+  float level = isEnd
+    ? (0.6 - 0.2 * (r / R)) * (0.74 + 0.36 * pulse) * (1.0 - 0.65 * tracery)
+    : (0.58 + 0.25 * e + 0.38 * pulse + snareNow * (isVault ? 0.35 : 0.75)) * bayBeat * (1.0 - 0.85 * tracery);
+
+  // Stone: the choir wall with its arch, the piers and ribs of the bays.
+  float archD = roman ? length(vec2(pos.x, max(pos.y - springY, 0.0))) - (catW - 0.3) : plan.z * abs(pos.x) + plan.w * max(pos.y, 0.0) - (catV - 0.3);
+  vec3 endStone = stoneBase * (0.65 + 0.35 * smoothstep(-6.0, 6.0, pos.y)) + vec3(0.8) * (smoothstep(1.4, 0.0, outside) * 0.4 * pulse + smoothstep(0.38, 0.0, abs(archD)) * 0.55);
+  float pier = smoothstep(0.84, 0.96, bayEdge);
+  float pierHighlight = smoothstep(0.88, 0.99, bayEdge) * (1.0 - smoothstep(0.99, 1.0, bayEdge));
+  float ridge = exp(-(isVault ? abs(pos.x) * 1.4 : abs(pos.y - 4.5) * 0.8));
+  vec3 wallStone = stoneBase * (0.55 + 0.50 * clamp(0.45 + 0.11 * bayUv.y, 0.0, 1.0)) * (1.0 - 0.32 * pier)
+    + vec3(0.8) * (pier * step(0.5, bayFrac) * 0.32 * pulse + max(pierHighlight, ridge * 0.65) * (0.45 + 0.45 * pulse + 0.45 * snareNow));
+  vec3 stone = isEnd ? endStone : wallStone;
+
+  // The floor: a harlequin of black and white marble (faceted), the
+  // cover's stripes down the hall (Romanesque), a mirror of the sky
+  // (atrium), broad flags (concrete), and the side windows' light pooled
+  // on it.
+  float tileK = mix(0.28, 0.62, hc2);
+  vec2 tileCoord = vec2(pos.x, pos.z + float(cam) * spacing) * tileK;
+  vec2 tileF = fract(tileCoord);
+  vec2 tileEdge = min(tileF, 1.0 - tileF);
+  float seam = (1.0 - smoothstep(0.015, 0.055, min(tileEdge.x, tileEdge.y))) * (1.0 - fineT);
+  float aisleW = 1.6 + 0.16 * (NAVE_ROSE_Z - pos.z);
+  float roseStreak = exp(-(pos.x * pos.x) / (aisleW * aisleW * 0.45));
+  float check = mod(floor(0.7 * (tileCoord.x + tileCoord.y)) + floor(0.7 * (tileCoord.x - tileCoord.y)), 2.0);
+  vec3 floorMat = uColorDeep * (0.55 + 0.35 * (1.0 - seam)) + stoneBase * 0.32 * (1.0 - seam);
+  floorMat = faceted ? mix(uColorDeep * 0.6, vec3(0.62), check) * (1.0 - 0.6 * seam) : floorMat;
+  floorMat = roman ? (mod(floor(pos.x * 0.45 + 0.5), 2.0) < 0.5 ? sw0 : sw3) * 0.42 * (1.0 - 0.7 * seam) : floorMat;
+  floorMat = gothic ? mix(sw0 * 0.35, vec3(0.75), roseStreak * 0.5) * (1.0 - 0.5 * seam) : floorMat;
+  if (isFloor) {
+    float flag = mod(floor(tileCoord.x) + floor(tileCoord.y) + floor(uBeats), 2.0);
+    stone = floorMat * (1.0 + 0.9 * flag * max(uHit, uKick)) + vec3(0.85) * roseStreak * 0.5 * pulse;
+    idx = step(0.0, pos.x) * 3.0 + bayIdx * 7.0 + uSection * 5.0;
+    glassIn = smoothstep(2.0, 9.5, abs(pos.x)) * (1.0 - smoothstep(0.0, 0.5, abs(bayFrac - 0.5))) * 0.5 * bayBeat;
+    tracery = 0.0;
+    outside = 9.0;
+    level = 0.3 + 0.3 * pulse;
+  }
+
+  vec3 glass = navePaneHue(idx);
+  // The Romanesque hall's walls are a colonnade: between the piers it is
+  // open onto the cover's own field of stripes (TRICERATOPS' red and blue).
+  if (roman && !isRose && !isFloor) {
+    float bayOpen = (1.0 - smoothstep(0.7, 0.8, bayEdge)) * step(pos.y, springY - 0.4);
+    glass = mod(floor(float(alongBay) * 5.0), 2.0) < 0.5 ? sw0 : sw3;
+    glassIn = max(glassIn * (1.0 - bayOpen), bayOpen);
+    tracery *= 1.0 - bayOpen;
+    outside *= 1.0 - bayOpen;
+  }
+  vec3 glassCol = naveJewelLive(glass, level, cell);
+  // Window reveals catch their glass's light.
+  stone += glass * smoothstep(0.45, 0.0, outside) * 0.5 * pulse;
+  vec3 traceryMat = mix(uColorDeep * 0.45, stoneBase * 1.45, isEnd ? 0.6 - 0.35 * smoothstep(1.3, R, r) : 0.27) + glass * 0.12;
+  vec3 color = mix(stone, mix(glassCol, traceryMat, tracery), glassIn);
+  // The rose's heart, on the beat.
+  color += uColorA * (1.3 * smoothstep(1.5, 0.25, r) * (0.5 + 0.4 * pulse) * glassIn * (isEnd ? 1.0 : 0.0));
+
+  if (gothic) {
+    // A sky cover's choir is an open oculus on a white sun ringed in
+    // steel, and its hall has no roof: an atrium onto its own sky, the sun
+    // overhead and steel beams crossing it at each bay.
+    float sunR = 3.4 + 0.5 * pulse;
+    float steel = smoothstep(0.16, 0.04, abs(r - (sunR + 1.1))) + smoothstep(0.12, 0.03, abs(r - (sunR + 2.4)));
+    vec3 oculus = sw0 * (0.55 + 0.3 * pulse) * (1.0 - smoothstep(sunR, R, r) * 0.5) + vec3(1.0) * smoothstep(sunR + 0.12, sunR - 0.3, r) * (0.5 + 0.15 * pulse);
+    oculus = mix(oculus, vec3(0.46), spokes * step(r, sunR + 0.4));
+    oculus = mix(oculus, vec3(0.57) * (0.6 + 0.5 * pulse), clamp(steel, 0.0, 1.0));
+    float sunGlow = exp(-length(slopeVec - vec2(0.0, 0.55)) * 3.0);
+    vec3 sky = mix(sw0, vec3(1.0), smoothstep(0.35, 0.95, sunGlow)) * (0.75 + 0.25 * pulse);
+    sky = mix(sky, vec3(0.53) * (0.5 + 0.4 * pulse), smoothstep(0.86, 0.9, bayEdge));
+    color = isEnd ? mix(color, oculus, glassIn) : (isVault ? sky : color);
+  }
+
+  float fog = exp(-float(hitZ) * 0.014);
+  vec3 haze = mix(vec3(dot(uColorDeep, vec3(0.33))), uColorDeep, 0.5) * (0.45 + 0.45 * pulse);
+  color = mix(haze, color, fog);
+  // The rose's light down the nave: a white bloom (the film's spokes of
+  // light are left to the film).
+  color += vec3(0.85) * (exp(-length(slopeVec - vec2(0.0, 1.35 / NAVE_ROSE_Z)) * 5.2) * (0.28 + 0.32 * pulse) * 0.35);
+  return color;
+}
+
 // LIVE FALLBACK (Mali-G52 / WebGL2): single analytic hit + Gothic Cathedral
 // landing + crisp cover-faithful palette + zero concentric ring moire.
 void main() {
@@ -1153,7 +1384,7 @@ void main() {
 
   vec3 color;
   if (open > 0.35) {
-    color = naveCathedral(p, e, snareNow, open, cam, spacing, sc, f.bank);
+    color = naveCathedralLive(p, e, snareNow, cam, spacing);
   } else {
     highp float s = max(length(p), 1e-3) / NAVE_FOCAL;
     float a = atan(p.y, p.x) + float(f.twist);
@@ -1177,7 +1408,9 @@ void main() {
     float gd = abs(float(hb - gb)) * spacing;
     highp float gAhead = naveAhead(gb);
     float onBeat = 1.0 - step(0.01, abs(fract(float(gb) + 0.5) - 0.5));
-    float kick = sc > 0.5 ? smoothstep(0.16, 0.60, max(naveScore(SCORE_KICK, gAhead - 0.05), naveScore(SCORE_KICK, gAhead + 0.04))) : onBeat * 0.65;
+    // One read of the score: its rows are filtered, so a kick between two
+    // taps still shows.
+    float kick = sc > 0.5 ? smoothstep(0.12, 0.55, naveScore(SCORE_KICK, gAhead - 0.005)) : onBeat * 0.65;
     float nearCam = float(gb - cam);
     float isNearGate = smoothstep(0.08, 0.25, nearCam) * (1.0 - smoothstep(1.05, 1.45, nearCam));
     kick = max(kick * mix(0.6, 1.0, onBeat), smoothstep(0.32, 0.62, max(uKick, uHit)) * isNearGate * mix(0.4, 1.0, onBeat));
@@ -1186,13 +1419,13 @@ void main() {
     float gw = (onBeat * 0.04 + (0.07 + 0.11 * max(e, 0.45)) * kick + step(2.5, d) * 0.015) * distFade;
     float crowd = 1.0 - smoothstep(0.22, 0.45, fwidth(float(hb) * d));
     gw *= crowd;
-    float gate = smoothstep(gw + 0.02, gw, gd) * step(0.002, gw);
-    float rim = exp(-abs(gd - gw) * 38.0) * step(0.002, gw);
     float gLight = 0.35 + 1.8 * kick;
+    // The landing's own gate: wide, and drawn however far.
     float landing = naveBuilding() * (1.0 - step(0.5 / d, abs(float(gb - uBeats - naveCueBeats()))));
+    float shown = max(step(0.002, gw), landing) * mix(1.0, distFade, landing);
     gw = mix(gw, 0.35 * distFade, landing);
-    gate = mix(gate, smoothstep(gw + 0.02, gw, gd) * distFade, landing);
-    rim = mix(rim, exp(-abs(gd - gw) * 20.0) * distFade, landing);
+    float gate = smoothstep(gw + 0.02, gw, gd) * shown;
+    float rim = exp(-abs(gd - gw) * mix(38.0, 20.0, landing)) * shown;
 
     // Wall stained glass panes.
     highp float rowF = hb * 2.0;
@@ -1202,48 +1435,65 @@ void main() {
     float fine = smoothstep(0.12, 0.35, fwidth(float(rowF)));
     float leadMask = mix(smoothstep(0.025, 0.07, min(edge.x, edge.y * 1.5)), 0.85, fine);
     highp float wAhead = naveAhead(hb);
-    float spec = sc > 0.5 && wAhead < 5.85 ? futureSpectrum(up, max(wAhead, 0.0)) : spectrum(up);
+    // One read: the score ahead, or (no score) the spectrum now.
+    float spec = sc > 0.5 ? futureSpectrum(up, clamp(float(wAhead), 0.0, 5.85)) : 0.6 * uIntensity;
     spec *= spec;
-    vec3 cov = mix(cover(inCell * 0.90 + 0.05), vec3(0.45), fine);
-    float lum = dot(cov, vec3(0.3, 0.55, 0.15));
     vec3 glass = navePaneHue(floor(local * 3.0) * 5.0 + float(mod(row, 12.0)) * 7.0 + face * 3.0 + uSection * 5.0);
     float lit = smoothstep(0.28, 0.85, e);
     float level = (0.16 + 0.16 * max(lit, 0.55 * naveCalm()) + (0.34 + 0.50 * e) * spec) * mix(0.68, 1.12, naveProgramme(row, face, up));
-    level *= 1.0 - 0.45 * smoothstep(0.2, 1.0, uCueBuild) * naveBuilding();
-    level = min(level, 0.88) * mix(1.0, 0.03, hold);
+    level = min(level, 0.88) * mix(1.0, 0.03, hold) * (1.0 - 0.4 * naveWindUp());
 
-    color = naveJewelPane(glass, level, lum, inCell) * leadMask + naveLeading(edge, fine, glass);
+    color = naveJewelLive(glass, level, inCell) * leadMask + naveLeading(edge, fine, glass);
     float ribTight = mix(26.0, 6.0, clamp(uBass * uBass * 1.2 + 0.2 * uCueBuild, 0.0, 1.0));
     float rib = exp(-corner * ribTight);
     color = mix(color, uColorDeep * 0.45, rib * 0.42);
     color += vec3(0.75) * rib * (0.28 + 0.5 * e);
-    float bassGlowL = smoothstep(0.35, 0.95, uBass);
-    vec2 bRib = naveBassRib(corner);
-    color = mix(color, uColorDeep, bRib.x * 0.9);
-    color = mix(color, vec3(1.7), bRib.y);
+    // The drums' own marks are drawn only while they sound (branches on
+    // uniforms: the whole screen takes the same one).
+    if (uBass > 0.3) {
+      vec2 bRib = naveBassRib(corner);
+      color = mix(color, uColorDeep, bRib.x * 0.9);
+      color = mix(color, vec3(1.7), bRib.y);
+    }
 
-    float side = (1.0 - smoothstep(0.18, 0.30, abs(up - 0.5))) * snareNow * mix(0.35, 1.0, max(lit, naveCalm())) * (1.0 - smoothstep(1.2 * R, 2.2 * R, float(hb - cam) * spacing));
-    color = mix(color, naveFlare(glass * 1.15, 0.3) * max(leadMask, 0.4), side * 0.72);
+    if (snareNow > 0.001) {
+      float side = (1.0 - smoothstep(0.18, 0.30, abs(up - 0.5))) * snareNow * mix(0.35, 1.0, max(lit, naveCalm())) * (1.0 - smoothstep(1.2 * R, 2.2 * R, float(hb - cam) * spacing));
+      color = mix(color, glass * 1.6 * max(leadMask, 0.4), side * 0.72);
+    }
 
-    highp float ringB = floor(cam + 0.6 + max(1.0, 1.1 * R / spacing)) - 0.12;
-    vec2 lampAt = vec2(float(hb - ringB) * spacing, (fract(local * 4.0) - 0.5) * 0.5 * R * tan(PI / n));
-    float spark = naveHatSpark(lampAt, 0.06 * R) * smoothstep(0.18, 0.55, uHat) * mix(0.4, 1.0, max(lit, naveCalm()));
-    color += vec3(2.4) * spark;
-    color = mix(color, vec3(1.5), (1.0 - leadMask) * smoothstep(0.18, 0.55, uHat) * exp(-0.3 * max(float(hb - ringB), 0.0)));
+    if (uHat > 0.18) {
+      highp float ringB = floor(cam + 0.6 + max(1.0, 1.1 * R / spacing)) - 0.12;
+      // One star at each of the ring's corners, where two faces meet.
+      vec2 lampAt = vec2(float(hb - ringB) * spacing, corner * R * tan(PI / n));
+      float hat = smoothstep(0.18, 0.55, uHat);
+      // A four-point star of straight falloffs (no exponentials).
+      vec2 sd = abs(lampAt) / (0.15 * R);
+      float star = max(1.0 - sd.y * 3.5 - sd.x * 0.6, 1.0 - sd.x * 3.5 - sd.y * 0.6);
+      float spark = clamp(smoothstep(0.7, 0.12, length(sd)) + 0.9 * max(star, 0.0), 0.0, 1.4) * hat * mix(0.4, 1.0, max(lit, naveCalm()));
+      color += vec3(2.4) * spark;
+      color = mix(color, vec3(1.5), (1.0 - leadMask) * hat * exp(-0.3 * max(float(hb - ringB), 0.0)));
+    }
 
-    highp float front = floor(uBeats) + fract(uBeats) * 10.0;
-    float wave = max(uHit, uKick) * exp(-abs(float(hb - front)) * 1.5) * mix(0.35, 1.0, lit);
-    color += naveFlare(uColorA, 0.4) * wave * ((1.0 - leadMask) * 0.7 + rib * 0.9);
+    float hitNow = max(uHit, uKick);
+    if (hitNow > 0.02) {
+      highp float front = floor(uBeats) + fract(uBeats) * 10.0;
+      float wave = hitNow * exp(-abs(float(hb - front)) * 1.5) * mix(0.35, 1.0, lit);
+      color += uColorA * 1.5 * wave * ((1.0 - leadMask) * 0.7 + rib * 0.9);
+    }
 
-    vec3 gateHue = kick > 0.35 ? uColorA : uColorD;
-    vec3 gateBody = mix(naveShadowOf(gateHue), gateHue, clamp(0.45 + 0.5 * kick, 0.0, 1.0)) + naveFlare(gateHue, 0.7) * rim * gLight * 0.7;
-    color = mix(color, gateBody, gate);
+    // Only a gate's own pixels work out its body.
+    if (gate > 0.001) {
+      vec3 gateHue = kick > 0.35 ? uColorA : uColorD;
+      // Its swatch, darker at rest, multiplied brighter at its lit rim.
+      vec3 gateBody = gateHue * (mix(0.3, 1.0, clamp(0.45 + 0.5 * kick, 0.0, 1.0)) + 1.4 * rim * gLight);
+      color = mix(color, gateBody, gate);
+    }
 
     float fog = exp(-float(z) * 0.048);
     color = mix(mix(uColorDeep, uColorC, 0.38) * (0.42 + 0.48 * e) * (1.0 - 0.55 * uCueBuild * naveBuilding()), color, fog);
-    vec3 endHue = mix(mix(uColorA, uColorD, 0.35), vec3(1.0), 0.75 * naveSky());
-    float coreGlow = exp(-length(p) * mix(16.0, 10.5, uCueBuild * naveBuilding())) * (0.34 + 0.42 * e + 0.45 * uCueBuild * naveBuilding() + 0.32 * max(uHit, uKick));
-    color += naveFlare(endHue, 0.45) * coreGlow;
+    vec3 endHue = mix(uColorA, vec3(1.0), 0.75 * naveSky());
+    float coreGlow = exp(-length(p) * 18.0) * (0.3 + 0.36 * e + 0.32 * max(uHit, uKick));
+    color += endHue * 1.5 * coreGlow;
   }
 
   highp vec2 vpUv = (NAVE_VP * uRes.y + 0.5 * uRes) / uRes;
