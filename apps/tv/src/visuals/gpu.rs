@@ -640,27 +640,25 @@ impl Renderer {
 
     /// First thing in a frame that will cover the whole screen (the
     /// scenes' picture or the film, opaque): tell a tiled GPU like the TV's
-    /// Mali that what the screen holds so far (Skia's clear, and the depth
-    /// and stencil) is not needed. Otherwise the first pass elsewhere (a
+    /// Mali that the color the screen holds so far (Skia's clear) is not
+    /// needed. Otherwise the first pass elsewhere (a
     /// scene's, the glow's), or the flush the film's texture update makes
     /// (`SurfaceTexture.updateTexImage`), ends the screen's pass with only
     /// that clear in it, and the GPU writes the whole screen out to memory
-    /// for nothing: 8 MB at 1080p, more with depth and stencil, every frame.
+    /// for nothing: 8 MB at 1080p every frame.
     /// Call `cover_screen` once the frame is drawn.
     pub(super) fn discard_screen(&mut self, gl: &Gl) {
         self.covered = false;
         unsafe {
+            // Only the color: Skia keeps its clips in the stencil, and
+            // trusts what it left there for the UI it draws after us.
             let attachments = if gl
                 .get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING)
                 .is_none()
             {
-                [glow::COLOR, glow::DEPTH, glow::STENCIL]
+                [glow::COLOR]
             } else {
-                [
-                    glow::COLOR_ATTACHMENT0,
-                    glow::DEPTH_ATTACHMENT,
-                    glow::STENCIL_ATTACHMENT,
-                ]
+                [glow::COLOR_ATTACHMENT0]
             };
             gl.invalidate_framebuffer(glow::FRAMEBUFFER, &attachments);
         }
