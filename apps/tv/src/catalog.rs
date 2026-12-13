@@ -166,6 +166,53 @@ pub struct Montage {
     pub atlas_path: String,
 }
 
+/// Where a song's film is: waiting its turn on the server, being rendered
+/// (playable up to `ready_frames` already), or finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilmStatus {
+    Queued,
+    Rendering,
+    Ready,
+}
+
+/// A song's film (`GET /tv/film`): the TV's own visuals rendered ahead on
+/// the server, raw H.264 at `stream_path`, frame `n` showing the song at
+/// `n / fps` seconds, an IDR every `keyframe_every` frames. `offsets` has
+/// where frames `offsets_from` to `ready_frames - 1` start in the stream,
+/// then where the last of them ends; empty past `ready_frames`. A new
+/// `engine` or `render` is a different stream. Mirrors `Tv.TvFilm`; the
+/// player is `visuals/film.rs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TvFilm {
+    pub video_id: String,
+    pub status: FilmStatus,
+    pub engine: String,
+    pub render: String,
+    pub fps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub keyframe_every: u32,
+    /// How many frames the film will have; null until its render starts.
+    pub frames: Option<u64>,
+    pub ready_frames: u64,
+    /// How fast the render goes, frames a second; null unless rendering.
+    pub render_fps: Option<f64>,
+    pub offsets_from: u64,
+    pub offsets: Vec<u64>,
+    pub stream_path: String,
+}
+
+/// Why bytes of a film's stream could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamError {
+    /// No such stream any more (404): the film was rendered again, or by
+    /// another engine. Ask `/tv/film` again; the old offsets are no good.
+    Gone,
+    /// Anything else, worth another try.
+    Failed(String),
+}
+
 /// What a stretch of a song is, as the server's analysis heard it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SectionKind {
@@ -641,6 +688,59 @@ impl Client {
             .ok_or(DepthMissing::Never)
     }
 
+    /// The song's film, its index from frame `from` on; `None` when no
+    /// film is coming for it (404: films are off, or its render failed).
+    /// Asking for a song with no film queues it on the server.
+    pub async fn film(&self, video_id: &str, from: u64) -> Result<Option<TvFilm>, String> {
+        let response = self
+            .http
+            .get(format!(
+                "{}/tv/film?videoId={}&from={from}",
+                self.server,
+                crate::view::percent_encode(video_id)
+            ))
+            .send()
+            .await
+            .map_err(|_| "Can't reach the music server".to_owned())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        decode(response).await.map(Some)
+    }
+
+    /// Bytes `start` up to (not including) `end` of a film's stream.
+    pub async fn film_bytes(
+        &self,
+        path: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, StreamError> {
+        let failed = |error: reqwest::Error| StreamError::Failed(error.to_string());
+        let response = self
+            .http
+            .get(format!("{}{path}", self.server))
+            .header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1))
+            .send()
+            .await
+            .map_err(failed)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(StreamError::Gone);
+        }
+        if !status.is_success() {
+            return Err(StreamError::Failed(format!("the server said {status}")));
+        }
+        let bytes = response.bytes().await.map_err(failed)?;
+        if bytes.len() as u64 != end - start {
+            return Err(StreamError::Failed(format!(
+                "asked for {} bytes of the film, got {}",
+                end - start,
+                bytes.len()
+            )));
+        }
+        Ok(bytes.to_vec())
+    }
+
     /// The song's montage and its atlas, the JPEG's bytes, still encoded.
     pub async fn montage(&self, video_id: &str) -> Result<(Montage, Vec<u8>), String> {
         let path = format!(
@@ -822,6 +922,45 @@ mod tests {
         assert!(version.build.is_some());
         let none: Version = fixture("version-none.json");
         assert_eq!(none.build, None);
+    }
+
+    #[test]
+    fn decodes_a_film_queued_rendering_and_ready() {
+        let queued: TvFilm = fixture("film-queued.json");
+        assert_eq!(queued.status, FilmStatus::Queued);
+        assert_eq!(queued.render, "");
+        assert_eq!(queued.frames, None);
+        assert_eq!(queued.render_fps, None);
+        assert!(queued.offsets.is_empty());
+
+        let rendering: TvFilm = fixture("film-rendering.json");
+        assert_eq!(rendering.status, FilmStatus::Rendering);
+        assert_eq!(rendering.fps, 60);
+        assert_eq!(rendering.keyframe_every, 60);
+        assert_eq!(rendering.frames, Some(600));
+        assert_eq!(rendering.ready_frames, 150);
+        assert_eq!(rendering.render_fps, Some(441.2));
+        // Frames 146 to 149, then where 149 ends.
+        assert_eq!(rendering.offsets_from, 146);
+        assert_eq!(
+            rendering.offsets.len() as u64,
+            rendering.ready_frames - rendering.offsets_from + 1
+        );
+
+        let ready: TvFilm = fixture("film-ready.json");
+        assert_eq!(ready.status, FilmStatus::Ready);
+        assert_eq!(ready.ready_frames, 600);
+        assert_eq!(ready.frames, Some(600));
+        assert!(
+            ready
+                .stream_path
+                .starts_with("/tv/film.h264?videoId=iGafqQemNUw&engine=")
+        );
+        assert!(
+            ready
+                .stream_path
+                .ends_with(&format!("render={}", ready.render))
+        );
     }
 
     #[test]

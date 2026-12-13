@@ -3,8 +3,8 @@
  * song (or a real audio file), so scenes can be tuned in a browser.
  *
  * The passes match `apps/tv/src/visuals/gpu.rs`: each scene draws into its
- * own pair of textures (feedback), Terrain adding its land as a mesh on
- * top, the bright parts are cut out at an eighth of the scenes' size and
+ * own pair of textures (feedback), then its mesh layers on top (Skyline's
+ * towers, Lasers' beams: `LayerDef`, as `scenes.rs`), the bright parts are cut out at an eighth of the scenes' size and
  * blurred there in one pass (the glow), `final.glsl` puts it all together
  * at the scenes' size under the app's shade, and `present.glsl` stretches
  * that to the screen with a fine grain. While one scene dissolves into the
@@ -24,39 +24,186 @@ import {
   madeUpCues,
   momentsPage,
   screenLook,
+  smoothstep,
   transitionCode,
 } from './moments.ts'
 import { type MontageMeta, makeMontage, montagePage } from './montage.ts'
+import {
+  type Mood,
+  type Palette,
+  joshifyPalette,
+  paint,
+  paletteOf,
+} from './palette.ts'
 import { type Sim, makeSwarm } from './particles'
+import { quality, withQuality } from './quality.ts'
+import { reviewPage } from './review.ts'
 
 declare const SHADERS: Readonly<Record<string, string>>
 declare const MODE: string
 
+/**
+ * A mesh drawn on top of a scene's full-screen pass, into the same target:
+ * the TV's `scenes::Layer`, field for field. Its vertices are placed from
+ * `gl_VertexID` (and `gl_InstanceID`) alone.
+ */
+interface LayerDef {
+  /** The vertex and fragment shaders (`.vert`, `.frag`). */
+  readonly vertex: string
+  readonly fragment: string
+  readonly primitive: 'triangles' | 'triangleStrip' | 'points'
+  /** Vertices an instance, on the TV; `filmVertices` in a film (quality.ts). */
+  readonly vertices: number
+  readonly filmVertices?: number
+  /** Copies drawn (`gl_InstanceID`); 1 by default. */
+  readonly instances?: number
+  /** How it goes onto the scene: opaque (the default), add, alpha, screen. */
+  readonly blend?: 'opaque' | 'add' | 'alpha' | 'screen'
+  /** Depth-tested (`LESS`) against the scene's other depth layers. */
+  readonly depth?: boolean
+  /** The vertex shader comes after the scene's own, with `LAYER` defined. */
+  readonly withScene?: boolean
+}
+
+/** One scene: the TV's `scenes::SceneSpec`, in the same order as `SCENES` there. */
 interface SceneDef {
   readonly name: string
+  /** Its full-screen shader; the review names the scene's programs by it. */
   readonly file: string
-  /** The land drawn as a mesh on top (terrain.vert). */
-  readonly land: boolean
+  /** False: no full-screen pass, only the layers on black (`shader: None`). */
+  readonly pass?: boolean
+  readonly layers?: ReadonlyArray<LayerDef>
   /** The cover raised by its depth, drawn first (diorama.vert). */
   readonly relief?: boolean
 }
 
-const SCENES: ReadonlyArray<SceneDef> = [
-  { name: 'Silk', file: 'silk.glsl', land: false },
-  { name: 'Ink', file: 'ink.glsl', land: false },
-  { name: 'Terrain', file: 'terrain.glsl', land: true },
-  { name: 'Halo', file: 'halo.glsl', land: false },
-  { name: 'Tunnel', file: 'tunnel.glsl', land: false },
-  { name: 'Aurora', file: 'aurora.glsl', land: false },
-  { name: 'Stars', file: 'stars.glsl', land: false },
-  { name: 'Swarm', file: 'swarm.glsl', land: false },
-  { name: 'Coral', file: 'coral.glsl', land: false },
-  { name: 'Diorama', file: 'diorama.glsl', land: false, relief: true },
-  { name: 'Montage', file: 'montage.glsl', land: false },
-]
-
 const BANDS = 48
 const HISTORY_ROWS = 128
+/** Lasers' rig (`scenes::LASER_HEADS` and the rest): 24 beams; 7 × 16 laser quads (7 × 64 in a film); 72 lenses and lights. */
+const LASER_HEADS = 24
+const LASER_QUADS = 7 * 16
+const LASER_FILM_QUADS = 7 * 64
+const LASER_LENSES = 24 + 48
+
+const SCENES: ReadonlyArray<SceneDef> = [
+  { name: 'Swarm', file: 'swarm.glsl' },
+  { name: 'Coral', file: 'coral.glsl' },
+  { name: 'Diorama', file: 'diorama.glsl', relief: true },
+  { name: 'Montage', file: 'montage.glsl' },
+  {
+    name: 'Lasers',
+    file: 'lasers.glsl',
+    layers: [
+      {
+        vertex: 'lasers.vert',
+        fragment: 'lasers.frag',
+        primitive: 'triangles',
+        vertices: 6 * LASER_HEADS,
+        blend: 'add',
+        withScene: true,
+      },
+      {
+        vertex: 'lasers_laser.vert',
+        fragment: 'lasers_laser.frag',
+        primitive: 'triangles',
+        vertices: 6 * LASER_QUADS,
+        filmVertices: 6 * LASER_FILM_QUADS,
+        blend: 'add',
+        withScene: true,
+      },
+      {
+        vertex: 'lasers_lens.vert',
+        fragment: 'lasers_lens.frag',
+        primitive: 'triangles',
+        vertices: 6 * LASER_LENSES,
+        blend: 'add',
+        withScene: true,
+      },
+    ],
+  },
+  {
+    name: 'Mandala',
+    file: 'mandala.glsl',
+    layers: [
+      {
+        vertex: 'mandala_sparks.vert',
+        fragment: 'mandala_sparks.frag',
+        primitive: 'points',
+        vertices: 24 * 48,
+        filmVertices: 24 * 1024,
+        blend: 'add',
+        withScene: true,
+      },
+    ],
+  },
+  {
+    name: 'Orrery',
+    file: 'orrery.glsl',
+    layers: [
+      {
+        vertex: 'orrery.vert',
+        fragment: 'orrery.frag',
+        primitive: 'points',
+        vertices: 4 * 128 * 4,
+        filmVertices: 4 * 128 * 20,
+        blend: 'add',
+        withScene: true,
+      },
+    ],
+  },
+  {
+    name: 'Skyline',
+    file: 'skyline.glsl',
+    layers: [
+      {
+        vertex: 'skyline.vert',
+        fragment: 'skyline.frag',
+        primitive: 'triangles',
+        vertices: 18 * 14 * 2 * 10,
+        filmVertices: 18 * 6 * 32 * 2 * 14,
+        depth: true,
+        withScene: true,
+      },
+      {
+        vertex: 'skyline_lights.vert',
+        fragment: 'skyline_lights.frag',
+        primitive: 'triangles',
+        vertices: 6 * (10 + 14 * 2 * 10 + 2 * 14 + 48),
+        filmVertices: 6 * (10 + 32 * 2 * 14 + 2 * 32 + 48),
+        blend: 'add',
+        depth: true,
+        withScene: true,
+      },
+    ],
+  },
+  { name: 'Marble', file: 'marble.glsl' },
+  { name: 'Fractal', file: 'fractal.glsl' },
+  {
+    name: 'Nave',
+    file: 'nave.glsl',
+    layers: [
+      {
+        vertex: 'nave.vert',
+        fragment: 'nave.frag',
+        primitive: 'triangleStrip',
+        vertices: 2 * 96,
+        filmVertices: 2 * 320,
+        blend: 'add',
+        withScene: true,
+      },
+      {
+        vertex: 'nave_panes.vert',
+        fragment: 'nave_panes.frag',
+        primitive: 'triangles',
+        vertices: 6 * 96,
+        filmVertices: 6 * 400,
+        blend: 'alpha',
+        withScene: true,
+      },
+    ],
+  },
+]
+
 const HISTORY_RATE = 32
 const WAVE = 512
 /** The song's score around now (music.rs, `SCORE_COLUMNS` × `AHEAD_ROWS`). */
@@ -65,14 +212,6 @@ const AHEAD_ROWS = 128
 const AHEAD_BEHIND = 8
 const SCORE_RATE = 20
 const COVER = 256
-/**
- * Terrain's mesh: a column on each band, the road and its edge, and five
- * far columns, each side; a row for each history row and the far edge.
- * Drawn as one triangle strip a pair of rows, joined by empty triangles:
- * the TV's `LAND_VERTICES`, worked out the same way as `terrain.vert`.
- */
-const LAND_COLUMNS = 2 * (1 + BANDS + 5) + 1
-const LAND_VERTICES = HISTORY_ROWS * (2 * LAND_COLUMNS + 2) - 2
 /** The glow is this many times smaller than the scenes, each way (gpu.rs). */
 const BLOOM_DIVISOR = 8
 
@@ -122,6 +261,18 @@ interface Ahead {
   shift: number
   rate: number
 }
+
+/** The kinds of section, as the TV names them, and the lab's own Build. */
+const SECTION_KINDS = [
+  'Intro',
+  'Verse',
+  'Chorus',
+  'Bridge',
+  'Breakdown',
+  'Drop',
+  'Outro',
+  'Build',
+]
 
 interface Music {
   time: number
@@ -188,9 +339,6 @@ const smoothNoise = (x: number): number => {
 }
 
 interface Motion {
-  readonly pour: Array<number>
-  readonly turn: [number, number, number, number]
-  readonly flight: [number, number, number, number]
   readonly shake: [number, number]
 }
 
@@ -198,49 +346,24 @@ interface Motion {
  * What a scene would otherwise work out at every pixel, once a frame: the
  * TV's `Motion::new`. Keep the two in step.
  */
-const motion = (music: Music, seed: number): Motion => {
-  const drive = music.drive
-  const pour: Array<number> = []
-  for (let i = 0; i < 3; i++) {
-    const phase = drive * (0.21 + 0.07 * i) + i * 2.1 + seed * 5
-    const level = music.bands[i] ?? 0
-    const first = i === 0 ? 1 : 0
-    const parts = music.parts
-    const lifted = i === 1 ? 0.25 * (parts.melody - 0.5) * parts.lead : 0
-    const hits = i === 1 ? 0.25 * parts.snare : i === 2 ? 0.2 * parts.hat : 0
-    pour.push(
-      0.55 * Math.sin(phase * 1.3),
-      0.32 * Math.cos(phase) + lifted,
-      0.025 + 0.05 * level + 0.06 * music.beatPulse * first,
-      0.02 + 0.22 * level + 0.35 * music.kick * first + hits,
-    )
-  }
-
-  const spin = drive * 0.05 + 0.15 * Math.sin(music.beats * Math.PI * 0.25)
-  const bob = 0.04 * music.beatPulse * music.energy - 0.12 * music.drop
-  const roll = 0.04 * Math.sin(drive * 0.09)
+const motion = (music: Music): Motion => {
   const [build, land] = buildAndLanding(music)
   const shake =
     music.tension * music.tension * 0.006 +
     music.parts.fill * 0.003 * (0.5 + music.parts.snare) +
     build * build * 0.012 +
     land * land * 0.014
+  // Each snare jolts the picture sideways, left and right in turn.
+  const way = ((Math.floor(music.beats * 0.5) % 2) + 2) % 2 === 0 ? 1 : -1
+  const jolt =
+    0.012 *
+    music.parts.snare *
+    music.parts.snare *
+    smoothstep(0.3, 0.85, music.intensity) *
+    way
   return {
-    pour,
-    turn: [
-      Math.sin(drive * 0.23) * 0.08,
-      Math.cos(drive * 0.17) * 0.08,
-      Math.cos(spin),
-      Math.sin(spin),
-    ],
-    flight: [
-      0.12 * Math.sin(drive * 0.11),
-      0.62 + bob + 0.15 * music.tension,
-      Math.cos(roll),
-      Math.sin(roll),
-    ],
     shake: [
-      (smoothNoise(music.time * 23) - 0.5) * shake,
+      (smoothNoise(music.time * 23) - 0.5) * shake + jolt,
       (smoothNoise(music.time * 27 + 57) - 0.5) * shake,
     ],
   }
@@ -443,117 +566,30 @@ const madeUpCover = (): HTMLCanvasElement => {
 
 type Rgb = [number, number, number]
 
-const hsvToRgb = (hue: number, sat: number, value: number): Rgb => {
-  const channel = (n: number) => {
-    const k = (((n + hue * 6) % 6) + 6) % 6
-    return value - value * sat * Math.min(1, Math.max(0, Math.min(k, 4 - k)))
-  }
-  return [channel(5), channel(3), channel(1)]
-}
-
-const rgbToHsv = ([red, green, blue]: Rgb): Rgb => {
-  const max = Math.max(red, green, blue)
-  const chroma = max - Math.min(red, green, blue)
-  if (chroma <= 0) return [0, 0, max]
-  const hue =
-    max === red
-      ? ((((green - blue) / chroma) % 6) + 6) % 6
-      : max === green
-        ? (blue - red) / chroma + 2
-        : (red - green) / chroma + 4
-  return [hue / 6, chroma / max, max]
-}
-
-/** `color` turned round the wheel and deepened: the TV's `look::turned`. */
-const turned = (color: Rgb, turns: number, deeper: number): Rgb => {
-  if (turns === 0 && deeper === 0) return color
-  const [hue, sat, value] = rgbToHsv(color)
-  return hsvToRgb((((hue + turns) % 1) + 1) % 1, sat, value * (1 - deeper))
-}
-
 /**
- * The cover's strong color in three shades, then its second color, like
- * `look.rs` (`cover_colors`): the hue that covers the most of it, averaged
- * from its own pixels, at full brightness and at least 0.9 saturation; a
- * little deeper, and deep; then the next heaviest hue at least 60° away,
- * when the cover holds at least 12% as much of it, or else the strong
- * color's neighbor 40° round the wheel, at 0.75 saturation.
+ * The cover's palette (palette.ts, the TV's `look.rs`), painted as a calm
+ * moment of music paints it: `uColorA` to `uColorF`, `uColorHot`, and
+ * `uColorDeep`, for showing beside a cover.
  */
-const strongColors = (pixels: Uint8ClampedArray): Array<Rgb> => {
-  const hues = 24
-  const bucketOf = (hue: number) => Math.min(hues - 1, Math.floor(hue * hues))
-  const colorful: Array<{ hue: number; sat: number; strength: number }> = []
-  const weight = new Array<number>(hues).fill(0)
-  for (let i = 0; i < pixels.length; i += 4) {
-    const r = (pixels[i] ?? 0) / 255
-    const g = (pixels[i + 1] ?? 0) / 255
-    const b = (pixels[i + 2] ?? 0) / 255
-    const max = Math.max(r, g, b)
-    const min = Math.min(r, g, b)
-    const sat = max === 0 ? 0 : (max - min) / max
-    if (sat < 0.25 || max < 0.2) continue
-    let hue = 0
-    if (max === r) hue = ((g - b) / (max - min) + 6) % 6
-    else if (max === g) hue = (b - r) / (max - min) + 2
-    else hue = (r - g) / (max - min) + 4
-    hue /= 6
-    colorful.push({ hue, sat, strength: sat * max })
-    const bucket = bucketOf(hue)
-    weight[bucket] = (weight[bucket] ?? 0) + sat * max
-  }
-  const total = weight.reduce((sum, w) => sum + w, 0)
-  const withSecond = (strong: Rgb, second: Rgb): Array<Rgb> => {
-    const shade = (k: number): Rgb => [
-      strong[0] * k,
-      strong[1] * k,
-      strong[2] * k,
-    ]
-    return [shade(1), shade(0.75), shade(0.5), second]
-  }
-  if (total < (pixels.length / 4) * 0.01) {
-    return withSecond([0.13, 0.83, 0.44], [0.15, 0.85, 0.95])
-  }
-  const around = (center: number) =>
-    [0, 1, 2].map(step => (center + hues - 1 + step) % hues)
-  const run = (center: number) =>
-    around(center).reduce((sum, b) => sum + (weight[b] ?? 0), 0)
-  const heaviest = (candidates: ReadonlyArray<number>): number | undefined =>
-    candidates.reduce<number | undefined>(
-      (best, b) => (best === undefined || run(b) >= run(best) ? b : best),
-      undefined,
-    )
-  const all = Array.from({ length: hues }, (_, b) => b)
-  const peak = heaviest(all) ?? 0
-  const strong = (center: number): [number, number] => {
-    const near = around(center)
-    let x = 0
-    let y = 0
-    let satSum = 0
-    let sum = 0
-    for (const pixel of colorful) {
-      if (!near.includes(bucketOf(pixel.hue))) continue
-      const angle = pixel.hue * Math.PI * 2
-      x += Math.cos(angle) * pixel.strength
-      y += Math.sin(angle) * pixel.strength
-      satSum += pixel.sat * pixel.strength
-      sum += pixel.strength
-    }
-    const hue = (((Math.atan2(y, x) / (Math.PI * 2)) % 1) + 1) % 1
-    const sat = Math.min(1, Math.max(0.9, satSum / Math.max(sum, 1e-6)))
-    return [hue, sat]
-  }
-  const [hue, sat] = strong(peak)
-  const apart = (b: number) => {
-    const distance = (b + hues - peak) % hues
-    return Math.min(distance, hues - distance) >= 4
-  }
-  const next = heaviest(all.filter(apart))
-  const second: Rgb =
-    next !== undefined && run(next) >= run(peak) * 0.12
-      ? hsvToRgb(...strong(next), 1)
-      : hsvToRgb((hue + 40 / 360) % 1, 0.75, 1)
-  return withSecond(hsvToRgb(hue, sat, 1), second)
+const strongColors = (pixels: Uint8ClampedArray): Array<Rgb> =>
+  paint(paletteOf(pixels), STILL_MOOD).named.map(([, color]) => color)
+
+const STILL_MOOD: Mood = {
+  turn: 0,
+  minor: 0,
+  chordChange: 0,
+  intensity: 1,
+  drive: 0,
 }
+
+/** What the music does to the palette this frame: the TV's `Mood::of`. */
+const moodOf = (music: Music): Mood => ({
+  turn: music.parts.turn,
+  minor: music.parts.minor,
+  chordChange: music.parts.chordChange,
+  intensity: music.intensity,
+  drive: music.drive,
+})
 
 // GL --------------------------------------------------------------------
 
@@ -601,6 +637,8 @@ const makeTarget = (
 }
 
 const errors: Array<string> = []
+/** Programs (by label) left uncompiled, so a review draws only its scenes (review.ts). */
+const skipped: { test: (label: string) => boolean } = { test: () => false }
 
 const compile = (
   gl: WebGL2RenderingContext,
@@ -611,7 +649,8 @@ const compile = (
   const shader = (type: number, source: string): WebGLShader | null => {
     const s = gl.createShader(type)
     if (s === null) return null
-    gl.shaderSource(s, source)
+    // Every program comes through here, so a film's `FILM` reaches all.
+    gl.shaderSource(s, withQuality(source))
     gl.compileShader(s)
     if (gl.getShaderParameter(s, gl.COMPILE_STATUS) !== true) {
       const message = `${label}: ${gl.getShaderInfoLog(s) ?? 'compile failed'}`
@@ -647,15 +686,24 @@ const fragmentSource = (name: string, defines = ''): string =>
   shaderText('helpers.glsl') +
   shaderText(name)
 const VERTEX = VERSION + shaderText('fullscreen.vert')
-const LAND_VERTEX =
+/** A layer's vertex and fragment shaders, whole, as the TV's `layer_sources`. */
+const layerSources = (def: SceneDef, layer: LayerDef): [string, string] => [
   VERSION +
-  '#define TERRAIN_LAND\n' +
-  shaderText('common.glsl') +
-  shaderText('helpers.glsl') +
-  shaderText('terrain.glsl') +
-  shaderText('terrain.vert')
-const LAND_FRAGMENT =
-  VERSION + shaderText('common.glsl') + shaderText('terrain.frag')
+    '#define LAYER\n' +
+    shaderText('common.glsl') +
+    shaderText('helpers.glsl') +
+    shaderText('layer_vertex.glsl') +
+    (layer.withScene === true && def.pass !== false
+      ? shaderText(def.file)
+      : '') +
+    shaderText(layer.vertex),
+  VERSION +
+    '#define LAYER\n' +
+    shaderText('common.glsl') +
+    shaderText('layer_fragment.glsl') +
+    shaderText('helpers.glsl') +
+    shaderText(layer.fragment),
+]
 
 interface Program {
   readonly program: WebGLProgram
@@ -668,6 +716,7 @@ const program = (
   vertex: string,
   fragment: string,
 ): Program | null => {
+  if (skipped.test(label)) return null
   const compiled = compile(gl, label, vertex, fragment)
   if (compiled === null) return null
   const uniforms = new Map<string, WebGLUniformLocation>()
@@ -685,7 +734,8 @@ const program = (
 interface Scene {
   readonly def: SceneDef
   readonly main: Program | null
-  readonly land: Program | null
+  /** Its layers' programs, in order; empty when any failed (then `main` is null too). */
+  readonly layers: ReadonlyArray<Program>
   readonly relief: Program | null
   targets: [Target, Target]
   seed: number
@@ -844,24 +894,39 @@ const makeEngine = (
 ) => {
   const vao = gl.createVertexArray()
   const diorama = makeDiorama(gl)
-  const scenes: Array<Scene> = SCENES.map((def, index) => ({
-    def,
-    main: program(gl, def.file, VERTEX, fragmentSource(def.file)),
-    land: def.land
-      ? program(gl, 'terrain.vert', LAND_VERTEX, LAND_FRAGMENT)
-      : null,
-    relief:
-      def.relief === true
-        ? program(
-            gl,
-            'diorama.vert',
-            ...reliefSources(shaderText, fragmentSource),
-          )
-        : null,
-    targets: [makeTarget(gl, width, height), makeTarget(gl, width, height)],
-    seed: (index * 0.137) % 1,
-    started: 0,
-  }))
+  // A scene draws all of its programs or none, as on the TV.
+  const sceneLayers = (def: SceneDef): Array<Program> | null => {
+    const built = (def.layers ?? []).map(layer =>
+      program(gl, layer.vertex, ...layerSources(def, layer)),
+    )
+    return built.every(p => p !== null) ? built.filter(p => p !== null) : null
+  }
+  const scenes: Array<Scene> = SCENES.map((def, index) => {
+    const layers = sceneLayers(def)
+    const main =
+      def.pass === false || layers === null
+        ? null
+        : program(gl, def.file, VERTEX, fragmentSource(def.file))
+    return {
+      def,
+      main,
+      layers: layers ?? [],
+      relief:
+        def.relief === true
+          ? program(
+              gl,
+              'diorama.vert',
+              ...reliefSources(shaderText, fragmentSource),
+            )
+          : null,
+      targets: [makeTarget(gl, width, height), makeTarget(gl, width, height)],
+      seed: (index * 0.137) % 1,
+      started: 0,
+    }
+  })
+  // The depth buffer layers that depth-test borrow for a frame.
+  const layerDepth = gl.createRenderbuffer()
+  let layerDepthSize = ''
   const bright = program(
     gl,
     'bright.glsl',
@@ -949,13 +1014,8 @@ const makeEngine = (
   let scoreShift = 0
   const history = new Uint8Array(BANDS * HISTORY_ROWS)
   let historyAge = 0
-  // Joshify green in its three shades and teal, until a cover loads.
-  let colors: Array<Rgb> = [
-    [0.13, 0.83, 0.44],
-    [0.0975, 0.6225, 0.33],
-    [0.065, 0.415, 0.22],
-    [0.15, 0.85, 0.95],
-  ]
+  // Joshify's green palette, until a cover loads (palette.ts).
+  let palette: Palette = joshifyPalette()
   let hasCover = 0
 
   const setCover = (source: HTMLCanvasElement | HTMLImageElement) => {
@@ -978,7 +1038,7 @@ const makeEngine = (
       gl.UNSIGNED_BYTE,
       new Uint8Array(data.data.buffer),
     )
-    colors = strongColors(data.data)
+    palette = paletteOf(data.data)
     hasCover = 1
   }
 
@@ -1002,6 +1062,9 @@ const makeEngine = (
       gl.uniform1i(at, unit)
     })
   }
+
+  /** Seconds the frame being drawn took (`uDt`), set by `frame`. */
+  let frameSeconds = 1 / 60
 
   const setMusic = (
     p: Program,
@@ -1047,9 +1110,14 @@ const makeEngine = (
     f('uRiser', parts.riser)
     f('uFill', parts.fill)
     f('uRepeat', parts.repeat)
+    // The TV sends the section's group; the lab only knows its kind.
+    f('uSection', Math.max(0, SECTION_KINDS.indexOf(music.section ?? '')))
     f('uCueIn', music.cue?.until ?? 99)
     f('uCueBuild', music.cue?.build ?? 0)
     f('uCueClimax', music.cue?.climax ?? 0)
+    f('uCueSince', music.cue?.since ?? 99)
+    f('uCueLanded', music.cue?.landed ?? 0)
+    f('uDt', Math.min(0.1, Math.max(1 / 240, frameSeconds)))
     f('uScoreRate', scoreRate)
     f('uScoreShift', scoreShift)
     f('uScoreBehind', AHEAD_BEHIND)
@@ -1057,20 +1125,16 @@ const makeEngine = (
     if (bandsAt !== undefined) gl.uniform4f(bandsAt, ...music.bands)
     const levelsAt = at('uLevels')
     if (levelsAt !== undefined) gl.uniform1fv(levelsAt, music.levels)
-    const names = ['uColorA', 'uColorB', 'uColorC', 'uColorD']
-    names.forEach((name, i) => {
+    // The cover's palette as the music moves it (palette.ts).
+    const painted = paint(palette, moodOf(music))
+    for (const [name, color] of painted.named) {
       const c = at(name)
-      const color = colors[i]
-      if (c !== undefined && color !== undefined)
-        gl.uniform3f(c, ...turned(color, parts.turn, 0.12 * parts.minor))
-    })
-    const moved = motion(music, scene?.seed ?? 0)
-    const pourAt = at('uPour')
-    if (pourAt !== undefined) gl.uniform4fv(pourAt, moved.pour)
-    const turnAt = at('uTurn')
-    if (turnAt !== undefined) gl.uniform4f(turnAt, ...moved.turn)
-    const flightAt = at('uFlight')
-    if (flightAt !== undefined) gl.uniform4f(flightAt, ...moved.flight)
+      if (c !== undefined) gl.uniform3f(c, ...color)
+    }
+    const ringAt = at('uPalette')
+    if (ringAt !== undefined) gl.uniform3fv(ringAt, painted.ring.flat())
+    f('uPalShift', painted.shift)
+    const moved = motion(music)
     const shakeAt = at('uShake')
     if (shakeAt !== undefined) gl.uniform2f(shakeAt, ...moved.shake)
     diorama.setUniforms(p, music, scene?.seed ?? 0, res, hit(music))
@@ -1129,7 +1193,37 @@ const makeEngine = (
       bindTextures(p, null)
     }
     sim?.before(music, scene.seed, prepare)
-    beginPass(write)
+    const layerDefs = scene.def.layers ?? []
+    const depth = layerDefs.some(layer => layer.depth === true)
+    if (depth) {
+      // On before the first draw, as on the TV (`begin_scene_pass`).
+      const size = `${write.width}x${write.height}`
+      gl.bindRenderbuffer(gl.RENDERBUFFER, layerDepth)
+      if (size !== layerDepthSize) {
+        gl.renderbufferStorage(
+          gl.RENDERBUFFER,
+          gl.DEPTH_COMPONENT16,
+          write.width,
+          write.height,
+        )
+        layerDepthSize = size
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, write.framebuffer)
+      gl.viewport(0, 0, write.width, write.height)
+      gl.framebufferRenderbuffer(
+        gl.FRAMEBUFFER,
+        gl.DEPTH_ATTACHMENT,
+        gl.RENDERBUFFER,
+        layerDepth,
+      )
+      gl.invalidateFramebuffer(gl.FRAMEBUFFER, [
+        gl.COLOR_ATTACHMENT0,
+        gl.DEPTH_ATTACHMENT,
+      ])
+      gl.depthMask(true)
+      gl.clearDepth(1)
+      gl.clear(gl.DEPTH_BUFFER_BIT)
+    } else beginPass(write)
     if (scene.main !== null) {
       gl.useProgram(scene.main.program)
       setMusic(scene.main, music, [write.width, write.height], scene)
@@ -1137,13 +1231,66 @@ const makeEngine = (
       sim?.bind(scene.main)
       montage.bind(scene.main, music)
       fullscreen()
+    } else if (scene.def.pass === false && scene.layers.length > 0) {
+      // A scene of layers alone starts from black.
+      gl.clearColor(0, 0, 0, 1)
+      gl.clear(gl.COLOR_BUFFER_BIT)
     }
     sim?.after(write, prepare)
-    if (scene.land !== null) {
-      gl.useProgram(scene.land.program)
-      setMusic(scene.land, music, [write.width, write.height], scene)
-      bindTextures(scene.land, null)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, LAND_VERTICES)
+    scene.layers.forEach((p, index) => {
+      const layer = layerDefs[index]
+      if (layer === undefined) return
+      const blend = layer.blend ?? 'opaque'
+      if (blend === 'opaque') gl.disable(gl.BLEND)
+      else {
+        gl.enable(gl.BLEND)
+        gl.blendEquation(gl.FUNC_ADD)
+        // The target's alpha stays as the scene drew it.
+        const [source, destination] =
+          blend === 'add'
+            ? [gl.ONE, gl.ONE]
+            : blend === 'alpha'
+              ? [gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA]
+              : [gl.ONE, gl.ONE_MINUS_SRC_COLOR]
+        gl.blendFuncSeparate(source, destination, gl.ZERO, gl.ONE)
+      }
+      if (layer.depth === true) {
+        gl.enable(gl.DEPTH_TEST)
+        gl.depthFunc(gl.LESS)
+        gl.depthMask(blend === 'opaque')
+      } else gl.disable(gl.DEPTH_TEST)
+      gl.useProgram(p.program)
+      setMusic(p, music, [write.width, write.height], scene)
+      bindTextures(p, read)
+      const vertices =
+        quality.film && (layer.filmVertices ?? 0) > 0
+          ? (layer.filmVertices ?? 0)
+          : layer.vertices
+      const instances = layer.instances ?? 1
+      const vertexAt = p.uniforms.get('uVertices')
+      if (vertexAt !== undefined) gl.uniform1i(vertexAt, vertices)
+      const instanceAt = p.uniforms.get('uInstances')
+      if (instanceAt !== undefined) gl.uniform1i(instanceAt, instances)
+      const mode =
+        layer.primitive === 'triangles'
+          ? gl.TRIANGLES
+          : layer.primitive === 'triangleStrip'
+            ? gl.TRIANGLE_STRIP
+            : gl.POINTS
+      if (instances > 1) gl.drawArraysInstanced(mode, 0, vertices, instances)
+      else gl.drawArrays(mode, 0, vertices)
+    })
+    gl.disable(gl.BLEND)
+    gl.disable(gl.DEPTH_TEST)
+    gl.depthMask(true)
+    if (depth) {
+      gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.DEPTH_ATTACHMENT])
+      gl.framebufferRenderbuffer(
+        gl.FRAMEBUFFER,
+        gl.DEPTH_ATTACHMENT,
+        gl.RENDERBUFFER,
+        null,
+      )
     }
     scene.targets = [write, read]
   }
@@ -1168,8 +1315,11 @@ const makeEngine = (
 
   /** The app's shade: lyrics on the right (`side`) or the song alone. */
   let side = 0
-  const setSide = (on: boolean) => {
+  // No shade at all: the picture as the scenes make it (review.ts).
+  let bare = false
+  const setSide = (on: boolean, noShade = false) => {
     side = on ? 1 : 0
+    bare = noShade
   }
 
   const update = (music: Music, dt: number) => {
@@ -1265,13 +1415,14 @@ const makeEngine = (
     only?: Pass,
     change?: SceneChange,
   ) => {
+    frameSeconds = dt
     gl.bindVertexArray(vao)
     const runs = (pass: Pass) => only === undefined || only === pass
     if (runs('scene')) update(music, dt)
     const sceneA = scenes[a]
     const sceneB = mix > 0 && b !== a ? scenes[b] : undefined
     if (sceneA === undefined) return
-    const look = screenLook(music, colors[0] ?? [1, 1, 1])
+    const look = screenLook(music, paint(palette, moodOf(music)).anchor)
     const moving = sceneB ?? sceneA
     if (runs('scene')) {
       // Diorama shatters itself only on a drop landing while it shows
@@ -1390,23 +1541,20 @@ const makeEngine = (
       f('uMix', mix)
       f('uTransStep', Math.min(3, Math.max(0, dt * 60)))
       f('uTransSeed', change?.seed ?? 0.37)
-      f('uCueDrain', look.drain)
       f('uCueInhale', look.inhale)
-      f('uGlitch', look.glitch)
-      f('uGlitchSeed', look.glitchSeed)
-      f('uGlitchPosterize', look.posterize)
       f('uPunch', look.punch)
       f('uBulge', look.bulge)
       f('uLift', look.lift)
       f('uSplit', look.split)
       f('uGlow', look.glow)
+      f('uSat', look.saturation)
       v3('uFlash', look.flash)
       v3('uVignette', look.vignette)
-      // Fully faded in, under the light shade the app always needs.
-      f('uKeep', 1 - 0.227)
+      // Fully faded in; the words' shade is only where they are.
+      f('uKeep', 1)
       // The lyrics band on the right, or the song alone in the middle.
-      f('uSide', side)
-      f('uCentre', 1 - side)
+      f('uSide', bare ? 0 : side)
+      f('uCentre', bare ? 0 : 1 - side)
       const reach = 0.3 * Math.hypot(picture.width, picture.height)
       const poolAt = finalPass.uniforms.get('uPool')
       if (poolAt !== undefined)
@@ -1563,7 +1711,11 @@ const bench = () => {
       : fallback
   }
   const [width, height] = size('screen', [1280, 720])
-  const [sceneWidth, sceneHeight] = size('scene', [1088, 612])
+  // A film draws its scenes at the screen's full size (quality.ts).
+  const [sceneWidth, sceneHeight] = size(
+    'scene',
+    quality.film ? [width, height] : [1088, 612],
+  )
   const runs = Math.max(1, Number(params.get('runs') ?? 5))
   const canvas = element('canvas')
   canvas.width = width
@@ -1659,7 +1811,8 @@ const live = () => {
     hud.textContent = 'No WebGL 2 here.'
     return
   }
-  let scale = 0.66
+  // A film draws its scenes at the screen's full size (quality.ts).
+  let scale = quality.film ? 1 : 0.66
   let engine = makeEngine(
     gl,
     Math.round(1920 * scale),
@@ -1762,12 +1915,16 @@ const live = () => {
     const music = song((now - started) / 1000)
     if (auto && music.section !== lastSection) {
       lastSection = music.section
+      const named = (...names: ReadonlyArray<string>) =>
+        names
+          .map(name => SCENES.findIndex(def => def.name === name))
+          .filter(index => index >= 0)
       const pool: Record<string, ReadonlyArray<number>> = {
-        Intro: [0, 5, 1],
-        Verse: [1, 2, 9],
-        Build: [2, 3],
-        Drop: [4, 6, 3],
-        Breakdown: [5, 0, 1],
+        Intro: named('Marble', 'Coral', 'Orrery'),
+        Verse: named('Mandala', 'Orrery', 'Skyline'),
+        Build: named('Skyline', 'Nave'),
+        Drop: named('Lasers', 'Fractal', 'Nave'),
+        Breakdown: named('Marble', 'Coral', 'Mandala'),
       }
       const options = pool[music.section] ?? [0]
       const choice = options[Math.floor(music.beats / 32) % options.length] ?? 0
@@ -2337,5 +2494,18 @@ else if (MODE === 'montage')
     song: () => madeUpSong(124),
     cover: madeUpCover,
     scene: SCENES.findIndex(def => def.name === 'Montage'),
+  })
+// Filmstrips and numbers for judging a scene (review.ts).
+else if (MODE === 'review')
+  reviewPage({
+    scenes: SCENES,
+    makeEngine,
+    madeUpSong,
+    strongColors,
+    errors,
+    skipped,
+    songMusic,
+    fromHex,
+    drawOverlay,
   })
 else live()

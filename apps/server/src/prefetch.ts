@@ -14,6 +14,7 @@ import { SongAnalysis } from './analysis/service.ts'
 import { AudioSource } from './audio.ts'
 import { AudioStore } from './audioStore.ts'
 import { CoverDepth } from './depth/service.ts'
+import { QUEUE_FILMS, SongFilm } from './film/service.ts'
 import { SongMontage } from './montage/service.ts'
 
 /*
@@ -33,7 +34,9 @@ import { SongMontage } from './montage/service.ts'
  * the queue will play soon has its cover's depth worked out too, for the
  * TV's Diorama, whether or not its audio comes.
  * The queue's next few songs also get their montage made (the music
- * video's key frames, for the visuals), one at a time, after their audio.
+ * video's key frames, for the visuals), one at a time, after their audio,
+ * and their film rendered (the visuals drawn ahead on the GPU), the song
+ * playing first.
  */
 
 /**
@@ -51,8 +54,9 @@ export interface PrefetchJob {
   /** The song's cover, when its depth should be ready before it plays. */
   readonly artworkUrl?: string | undefined
   /**
-   * Make the song's montage early too. Only a TV shows one, so the session
-   * asks for it only while a TV is on (`tvWatching` in `session/hub.ts`).
+   * Make the song's montage and its film early too. Only a TV shows them,
+   * so the session asks for them only while a TV is on (`tvWatching` in
+   * `session/hub.ts`).
    */
   readonly montage?: boolean | undefined
 }
@@ -117,6 +121,7 @@ export const PrefetcherLive = Layer.effect(Prefetcher)(
     const analysis = yield* SongAnalysis
     const coverDepth = yield* CoverDepth
     const songMontage = yield* SongMontage
+    const songFilm = yield* SongFilm
     const plans = new Map<PlanSource, Array<PrefetchJob>>()
     /** Each queue's songs up next whose montage is made early. */
     const montagePlans = new Map<PlanSource, ReadonlySet<string>>()
@@ -236,31 +241,44 @@ export const PrefetcherLive = Layer.effect(Prefetcher)(
     )
 
     return Prefetcher.of({
-      plan: (source, jobs) =>
-        Effect.andThen(
-          Effect.sync(() => {
-            plans.set(source, [...jobs])
-            if (source.startsWith('Queue:')) {
-              montagePlans.set(
-                source,
-                new Set(
-                  Array.take(
-                    Array.filter(
-                      jobs,
-                      job => job.kind === 'Download' && job.montage === true,
-                    ),
-                    QUEUE_MONTAGES,
-                  ).map(job => job.videoId),
-                ),
-              )
-            }
-          }),
-          Effect.forEach(
-            Array.range(1, WORKERS),
-            () => Queue.offer(wake, undefined),
-            { discard: true },
-          ),
-        ),
+      plan: (source, jobs) => {
+        const forTv = Array.filter(
+          jobs,
+          job => job.kind === 'Download' && job.montage === true,
+        )
+        return Effect.all(
+          [
+            Effect.sync(() => {
+              plans.set(source, [...jobs])
+              if (source.startsWith('Queue:')) {
+                montagePlans.set(
+                  source,
+                  new Set(
+                    Array.take(forTv, QUEUE_MONTAGES).map(job => job.videoId),
+                  ),
+                )
+              }
+            }),
+            Effect.forEach(
+              Array.range(1, WORKERS),
+              () => Queue.offer(wake, undefined),
+              { discard: true },
+            ),
+            // The film renders its songs in the queue's order, the one
+            // playing first, and gets each song's audio itself.
+            source.startsWith('Queue:')
+              ? songFilm.plan(
+                  source,
+                  Array.take(forTv, QUEUE_FILMS).map(job => ({
+                    videoId: job.videoId,
+                    artworkUrl: job.artworkUrl,
+                  })),
+                )
+              : Effect.void,
+          ],
+          { discard: true },
+        )
+      },
     })
   }),
 )

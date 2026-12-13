@@ -26,6 +26,9 @@ pub mod update;
 pub mod view;
 mod visualizer;
 mod visuals;
+/// Renders a song's visuals ahead, for `examples/music-film.rs`.
+#[cfg(feature = "film")]
+pub use visuals::offline::run as run_film;
 pub mod voice;
 mod volume;
 

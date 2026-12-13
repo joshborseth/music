@@ -56,62 +56,7 @@ use std::collections::HashMap;
 use super::music::{Music, SectionNow};
 use crate::catalog::TransitionKind;
 
-/// One scene the engine can draw.
-pub struct SceneSpec {
-    pub name: &'static str,
-    /// The music it suits, 0 calm to 1 wild.
-    pub energy: f32,
-}
-
-/// Every scene, in the order of `gpu::SCENE_SHADERS`.
-pub const SCENES: [SceneSpec; 11] = [
-    SceneSpec {
-        name: "Silk",
-        energy: 0.1,
-    },
-    SceneSpec {
-        name: "Ink",
-        energy: 0.32,
-    },
-    SceneSpec {
-        name: "Terrain",
-        energy: 0.55,
-    },
-    SceneSpec {
-        name: "Halo",
-        energy: 0.72,
-    },
-    SceneSpec {
-        name: "Tunnel",
-        energy: 0.92,
-    },
-    SceneSpec {
-        name: "Aurora",
-        energy: 0.2,
-    },
-    SceneSpec {
-        name: "Stars",
-        energy: 0.82,
-    },
-    SceneSpec {
-        name: "Swarm",
-        energy: 0.8,
-    },
-    SceneSpec {
-        name: "Coral",
-        energy: 0.4,
-    },
-    SceneSpec {
-        name: "Diorama",
-        energy: 0.6,
-    },
-    // The song's own pictures, cut to the beat (montage.rs): only once the
-    // song's montage has loaded (`Renderer::can_draw`).
-    SceneSpec {
-        name: "Montage",
-        energy: 0.75,
-    },
-];
+pub use super::scenes::SCENES;
 
 /// The scene that shows the song's own pictures (`montage.rs`).
 pub const MONTAGE: usize = scene_index("Montage");
@@ -146,6 +91,10 @@ const CALM_SECONDS: f32 = 45.0;
 /// Seconds after which a scene moves on at half a phrase: one that has
 /// held this long found every phrase near a section's end.
 const LONGEST_SECONDS: f32 = 120.0;
+/// In music at least this intense, a scene the next section shares moves
+/// on at that section's start once it has shown this many seconds.
+const BUSY_AIM: f32 = 0.6;
+const BUSY_SHARED_SECONDS: f32 = 16.0;
 /// A section this close to its end keeps its scene: the next section
 /// brings a new one soon enough.
 const LAST_BARS: f32 = 8.0;
@@ -174,7 +123,7 @@ const LONGEST_CHANGE: f32 = 4.0;
 /// and no more: a ballad's climax stays calm.
 const CLIMAX_REACH: f32 = 0.1;
 /// The climax picks among the scenes this close to the wildest it may
-/// show, so it isn't always the same one (Tunnel, Stars, and Swarm).
+/// show, so it isn't always the same one (Lasers, Fractal, and Nave).
 const CLIMAX_BAND: f32 = 0.15;
 
 /// A scene showing, and the look it was given.
@@ -710,14 +659,21 @@ impl Director {
                     let was_climax = self.in_climax;
                     let chosen = self.for_moment(music, section, aim);
                     let climax = self.in_climax && !was_climax;
+                    let held = if aim >= BUSY_AIM {
+                        BUSY_SHARED_SECONDS
+                    } else {
+                        LONGEST_SECONDS
+                    };
                     if chosen.0 == latest
                         && self.next.is_none()
-                        && self.current.age >= LONGEST_SECONDS
+                        && self.current.age >= held
                         && !self.in_climax
                     {
                         // Held for minutes through sections that share it,
                         // none with a phrase far enough from its end: a
-                        // section's start is a phrase too.
+                        // section's start is a phrase too. Busy music
+                        // doesn't wait that long: two choruses in a row
+                        // are two scenes.
                         self.move_on(section.group, aim, kind, music, Reason::Phrase);
                     } else if chosen.0 == latest {
                         // Back in the section showing (a clock jumping
@@ -897,6 +853,11 @@ mod tests {
         })
     }
 
+    /// The energy of the wildest scene there is.
+    fn wildest_energy() -> f32 {
+        SCENES.iter().map(|scene| scene.energy).fold(0.0, f32::max)
+    }
+
     /// Run until any change of scene has finished.
     fn settle(director: &mut Director, frame: &Music) -> Shot {
         let mut shot = director.direct(frame, Some("song"));
@@ -938,7 +899,7 @@ mod tests {
     #[test]
     fn a_song_shows_new_scenes_before_any_comes_back() {
         // Sections of a song, each its own group: while scenes that suit
-        // are left, none shows twice. "Too Long" showed Silk and Ink twice.
+        // are left, none shows twice. "Too Long" showed its two calmest twice.
         for seed in 1..30 {
             // A calm song has four scenes that suit it, a wild one more.
             let songs: [(&[f32], f32); 2] = [
@@ -1036,10 +997,10 @@ mod tests {
     fn only_scenes_the_renderer_can_draw_are_picked() {
         for seed in 1..20 {
             let mut director = Director::new(seed);
-            // Halo, Tunnel, and Stars are still loading.
+            // The wildest scene and every third are still loading.
             let mut available = [true; SCENES.len()];
-            for name in ["Halo", "Tunnel", "Stars"] {
-                available[SCENES.iter().position(|scene| scene.name == name).unwrap()] = false;
+            for (scene, ready) in available.iter_mut().enumerate() {
+                *ready = scene % 3 != 1 && SCENES[scene].energy < wildest_energy();
             }
             director.set_available(available);
             for (index, (kind, energy)) in [
@@ -1066,7 +1027,7 @@ mod tests {
     #[test]
     fn the_climax_gets_one_of_the_wildest_scenes_and_keeps_it() {
         use super::super::cues::Cues;
-        let wild = |scene: usize| SCENES[scene].energy >= 0.92 - CLIMAX_BAND;
+        let wild = |scene: usize| SCENES[scene].energy >= wildest_energy() - CLIMAX_BAND;
         let mut director = Director::new(2);
         settle(
             &mut director,
@@ -1128,9 +1089,14 @@ mod tests {
             };
             seen.insert(SCENES[play(&climax).current.scene].name);
         }
-        for name in ["Tunnel", "Stars", "Swarm"] {
-            assert!(seen.contains(name), "{name} never: {seen:?}");
-        }
+        // Several of the wildest, and only those.
+        let wild: Vec<&str> = SCENES
+            .iter()
+            .filter(|scene| scene.energy >= wildest_energy() - CLIMAX_BAND)
+            .map(|scene| scene.name)
+            .collect();
+        assert!(seen.len() >= wild.len().min(3), "only {seen:?} of {wild:?}");
+        assert!(seen.iter().all(|name| wild.contains(name)), "{seen:?}");
     }
 
     #[test]
@@ -1268,7 +1234,7 @@ mod tests {
     #[test]
     fn the_climax_wins_over_a_stop_ending_on_its_drop() {
         use super::super::cues::Cues;
-        let wild = |scene: usize| SCENES[scene].energy >= 0.92 - CLIMAX_BAND;
+        let wild = |scene: usize| SCENES[scene].energy >= wildest_energy() - CLIMAX_BAND;
         for seed in 1..20 {
             let mut director = Director::new(seed);
             // The climax lands within a section that already has its scene,
@@ -1325,7 +1291,8 @@ mod tests {
     #[test]
     fn a_ballads_loudest_chorus_stays_calm() {
         // A piano song: its chorus is its loudest part, but its drive caps
-        // how wild it may look.
+        // how wild it may look. Four parts get four scenes, so it reaches
+        // past the two calmest, never to the wild ones.
         for seed in 1..20 {
             let mut director = Director::new(seed);
             for (index, kind, energy) in [
@@ -1338,7 +1305,7 @@ mod tests {
                 frame.ceiling = super::super::music::intensity_ceiling(0.05);
                 let shot = settle(&mut director, &frame);
                 assert!(
-                    SCENES[shot.current.scene].energy < 0.6,
+                    SCENES[shot.current.scene].energy <= 0.7,
                     "seed {seed}: {}",
                     SCENES[shot.current.scene].name
                 );
@@ -1484,6 +1451,54 @@ mod tests {
             };
             assert_eq!((index, at), (2, 8), "seed {seed}");
             assert_ne!(now, verse, "seed {seed}: back to the scene before");
+        }
+    }
+
+    #[test]
+    fn busy_sections_in_a_row_that_share_a_scene_get_one_each() {
+        // "All Caps" (Madvillain): a chorus of 16 bars, then the same
+        // chorus for 22. One scene held both, 52 seconds; now the second
+        // chorus starts on a new one.
+        let bar_seconds = 1.37;
+        for seed in 1..30 {
+            let mut director = Director::new(seed);
+            for at in 0..8 {
+                bar(
+                    &mut director,
+                    0,
+                    SectionKind::Verse,
+                    0,
+                    0.9,
+                    (at, 8),
+                    bar_seconds,
+                    1.0,
+                );
+            }
+            let mut first = 0;
+            for at in 0..16 {
+                let shot = bar(
+                    &mut director,
+                    1,
+                    SectionKind::Chorus,
+                    1,
+                    1.0,
+                    (at, 16),
+                    bar_seconds,
+                    1.0,
+                );
+                first = latest(&shot);
+            }
+            let shot = bar(
+                &mut director,
+                2,
+                SectionKind::Chorus,
+                1,
+                1.0,
+                (0, 22),
+                bar_seconds,
+                1.0,
+            );
+            assert_ne!(latest(&shot), first, "seed {seed}: {}", SCENES[first].name);
         }
     }
 

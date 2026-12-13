@@ -1,0 +1,16 @@
+{
+  "videoId": "iGafqQemNUw",
+  "engine": "2c2fba51b74e",
+  "fps": 60,
+  "width": 640,
+  "height": 360,
+  "keyframeEvery": 60,
+  "status": "Rendering",
+  "render": "mxknq6na",
+  "frames": 600,
+  "readyFrames": 150,
+  "renderFps": 441.2,
+  "offsetsFrom": 146,
+  "offsets": [470866, 473942, 476999, 480006, 483010],
+  "streamPath": "/tv/film.h264?videoId=iGafqQemNUw&engine=2c2fba51b74e&render=mxknq6na"
+}

@@ -38,7 +38,9 @@ vec4 bright(highp vec2 uv, float knee) {
 }
 
 void main() {
-  float knee = 0.68 - 0.12 * uEnergy;
+  // The knee falls as the music gets louder, so more of the picture
+  // glows; `uGlow` (motion.rs) makes it breathe with the beat.
+  float knee = 0.62 - 0.16 * uEnergy;
   // The 8 × 8 pixels under this one, as four boxes of 4 × 4.
   vec4 sum = bright(vUv + uTexel * vec2(-2.0, -2.0), knee)
     + bright(vUv + uTexel * vec2(2.0, -2.0), knee)
