@@ -420,6 +420,7 @@ impl Ui {
         ui.capture_timer
             .start(TimerMode::Repeated, CAPTURE_POLL, || {
                 with(Ui::poll_capture);
+                with(Ui::poll_bench);
             });
         if let Some(path) = &ui.hooks.recent_searches {
             let recent = std::fs::read_to_string(path).unwrap_or_default();
@@ -1286,6 +1287,34 @@ impl Ui {
             |ui, wanted| {
                 if wanted {
                     ui.send_screenshot();
+                }
+            },
+        );
+    }
+
+    /// Ask the server whether it wants a bench of the visuals (`POST
+    /// /tv/bench`), and run one. Only while the visuals already show, so
+    /// it never wakes the TV or covers another screen.
+    fn poll_bench(&mut self) {
+        if !self.visuals.drawing() {
+            return;
+        }
+        let request = self.http.get(format!("{}/tv/bench", self.server));
+        self.spawn(
+            async move {
+                let response = request.send().await.ok()?;
+                if response.status() != reqwest::StatusCode::OK {
+                    return None;
+                }
+                let body = response.bytes().await.ok()?;
+                let asked: serde_json::Value = serde_json::from_slice(&body).ok()?;
+                Some(asked["seconds"].as_f64().unwrap_or(0.0) as f32)
+            },
+            |ui, seconds| {
+                if let Some(seconds) = seconds
+                    && ui.visuals.drawing()
+                {
+                    ui.visuals.bench(seconds);
                 }
             },
         );

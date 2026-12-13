@@ -441,35 +441,153 @@ pub(super) fn next_read(from: usize, ready: usize, first: bool, key_every: usize
     (from < ready).then(|| (from + batch).min(ready))
 }
 
-/// Picks the frame each refresh shows: the next one, as long as the
-/// song's clock (`ideal`, in frames, fractional) agrees within a frame or
-/// so, so the clock's jitter never shows a frame twice or skips one. Only
-/// a real drift drops a frame (the clock ran ahead) or repeats one (it
-/// fell behind, or the song paused); a jump is a seek.
+/// Counts the screen's refreshes from one frame to the next, from when
+/// each frame began on the CPU. Those times jitter by milliseconds against
+/// the screen (the app may draw two frames close together and then wait),
+/// so the count follows a vsync-aligned time that steps a whole refresh at
+/// a time and is pulled gently toward the CPU's: a frame that comes 5 ms
+/// after the last and one 28 ms after are each one refresh, while a frame
+/// that really took two refreshes counts two.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Refreshes {
+    at: Option<Instant>,
+}
+
+/// How much of the gap between the vsync-aligned time and the CPU's is
+/// closed each frame.
+const PHASE_PULL: f64 = 0.1;
+/// A gap longer than this between frames (the app stalled, or the visuals
+/// stopped) starts the count over.
+const STALL: f64 = 0.25;
+
+impl Refreshes {
+    /// Refreshes since the last frame (at least one), for a frame
+    /// beginning `now` on a screen refreshing every `period` seconds.
+    pub(super) fn advance(&mut self, now: Instant, period: f64) -> u32 {
+        let Some(at) = self.at else {
+            self.at = Some(now);
+            return 1;
+        };
+        let elapsed = if now >= at {
+            (now - at).as_secs_f64()
+        } else {
+            -(at - now).as_secs_f64()
+        };
+        if !(-period..=STALL).contains(&elapsed) {
+            self.at = Some(now);
+            return (elapsed / period).round().clamp(1.0, 60.0) as u32;
+        }
+        let refreshes = (elapsed / period).round().max(1.0);
+        let predicted = at + std::time::Duration::from_secs_f64(refreshes * period);
+        // Pull toward the CPU's time, a tenth of the way.
+        let gap = if now >= predicted {
+            (now - predicted).as_secs_f64()
+        } else {
+            -(predicted - now).as_secs_f64()
+        };
+        let pull = gap * PHASE_PULL;
+        self.at = Some(if pull >= 0.0 {
+            predicted + std::time::Duration::from_secs_f64(pull)
+        } else {
+            predicted - std::time::Duration::from_secs_f64(-pull)
+        });
+        refreshes as u32
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.at = None;
+    }
+}
+
+/// A gap to the song's clock bigger than this is a jump (a seek, a pause
+/// ending elsewhere): the film's clock goes straight there.
+const CLOCK_SNAP: f64 = 0.15;
+/// Otherwise the gap closes by this share each refresh...
+const CLOCK_GAIN: f64 = 0.02;
+/// ...by this many seconds a refresh at most (2.4% of a 60 Hz refresh).
+const CLOCK_SLEW: f64 = 0.0004;
+
+/// The song's position as the film plays it. The song's clock (`PlayClock`)
+/// is set again from the audio every half second, each time off by up to a
+/// buffer of audio (10 to 20 ms, a frame or more): read raw each refresh,
+/// those jumps showed a frame twice and skipped the next. This clock moves
+/// exactly a refresh a refresh, and leans toward the song's by a fraction
+/// of a millisecond at most, so it follows the song without its jitter.
+#[derive(Debug, Default, Clone)]
+pub(super) struct FilmClock {
+    seconds: Option<f64>,
+}
+
+impl FilmClock {
+    /// The position for a frame `refreshes` refreshes of `period` seconds
+    /// after the last, with the song's clock at `song`.
+    pub(super) fn tick(
+        &mut self,
+        refreshes: u32,
+        period: f64,
+        song: Option<f64>,
+        playing: bool,
+    ) -> Option<f64> {
+        let Some(song) = song else {
+            self.seconds = None;
+            return None;
+        };
+        let next = match self.seconds {
+            // Paused, the song's clock stands still: so does the film.
+            _ if !playing => song,
+            Some(seconds) => {
+                let ran = seconds + f64::from(refreshes) * period;
+                let gap = song - ran;
+                if gap.abs() > CLOCK_SNAP {
+                    song
+                } else {
+                    let most = CLOCK_SLEW * f64::from(refreshes);
+                    ran + (gap * CLOCK_GAIN).clamp(-most, most)
+                }
+            }
+            None => song,
+        };
+        self.seconds = Some(next);
+        Some(next)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.seconds = None;
+    }
+}
+
+/// Picks the frame each refresh shows: the next one (as many on as the
+/// refreshes since the last frame cover), as long as the film's clock
+/// (`ideal`, in frames, fractional) agrees within a frame or so. Only a
+/// real drift drops a frame (the clock ran ahead) or repeats one (it fell
+/// behind, or the song paused); a jump is a seek.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Pacer {
     last: Option<usize>,
 }
 
 impl Pacer {
-    pub(super) fn next(&mut self, ideal: f64) -> usize {
+    /// The frame for a refresh where the clock reads `ideal` frames, and
+    /// `expected` frames of film went by since the last (the refreshes
+    /// times the film's frames a refresh: 1 for a 60 fps film on a 60 Hz
+    /// screen every refresh, 2 when a refresh was missed).
+    pub(super) fn next(&mut self, ideal: f64, expected: f64) -> usize {
         let ideal = ideal.max(0.0);
         let floor = ideal.floor() as usize;
         let chosen = match self.last {
             None => floor,
             Some(last) => {
-                let step = last + 1;
+                let step = last + expected.max(0.0).round() as usize;
                 let drift = ideal - step as f64;
                 if drift.abs() > SEEK_FRAMES as f64 {
                     floor
-                } else if drift >= 1.5 {
-                    // Behind by more than a frame and a half: catch up.
-                    floor
-                } else if drift < -0.5 {
-                    // The next frame is early: show this one again.
-                    last
-                } else {
+                } else if (-0.5..1.5).contains(&drift) {
                     step
+                } else {
+                    // Ahead by more than a frame and a half: catch up.
+                    // Early by more than half a frame: hold back, never
+                    // further back than the frame showing.
+                    floor.max(last)
                 }
             }
         };
@@ -495,6 +613,9 @@ pub struct FilmFrames {
     pub dropped: u32,
     /// Refreshes that showed the same frame again while the song played.
     pub repeated: u32,
+    /// Refreshes the app missed while the film showed: each makes the film
+    /// skip a frame to stay in time, counted in `dropped` too.
+    pub missed: u32,
 }
 
 /// Counts what the screen showed of the film.
@@ -674,6 +795,17 @@ pub(super) struct FilmShow {
     leaving: Option<(Player, f32)>,
     takeover: Takeover,
     pacer: Pacer,
+    /// The screen's refreshes between frames, and the song's position as
+    /// the film plays it: see `Refreshes` and `FilmClock`.
+    refreshes: Refreshes,
+    clock: FilmClock,
+    /// Refreshes since the last frame, as of this frame.
+    refreshes_now: u32,
+    /// The frame the next refresh should show, asked of the player only
+    /// after this frame took its picture (`latched`): asked before, the
+    /// decoder raced the picture, which sometimes got the new frame and
+    /// sometimes the last, showing one twice and skipping the next.
+    next_target: Option<usize>,
     frames: FrameCount,
     /// The film that failed to play this song: (video, why).
     failed: Option<(String, String)>,
@@ -684,8 +816,9 @@ pub(super) struct FilmShow {
 
 impl FilmShow {
     /// Decide this frame: start and stop the player as songs and renders
-    /// come and go, ask it for the frame due, and move between the live
-    /// scenes and the film. `can_draw`: the GPU can sample video.
+    /// come and go, pick the frame due next, and move between the live
+    /// scenes and the film. `can_draw`: the GPU can sample video. `period`:
+    /// the screen's seconds a refresh.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update(
         &mut self,
@@ -694,11 +827,15 @@ impl FilmShow {
         entry_id: &str,
         source: Option<&Arc<FilmSource>>,
         seconds: Option<f64>,
+        playing: bool,
         beat: (bool, bool),
         dt: f32,
+        period: f64,
         lines: &mut Lines,
     ) -> Plan {
         let now = Instant::now();
+        self.next_target = None;
+        self.refreshes_now = self.refreshes.advance(now, period);
         if self
             .song
             .as_ref()
@@ -739,9 +876,13 @@ impl FilmShow {
         {
             self.retire(gl);
         }
-        let ideal = seconds
-            .zip(view.as_ref())
-            .map(|(seconds, (_, view))| (seconds + FILM_LEAD) * f64::from(view.fps));
+        let smooth = self
+            .clock
+            .tick(self.refreshes_now, period, seconds, playing);
+        let fps = view.as_ref().map_or(0.0, |(_, view)| f64::from(view.fps));
+        let ideal = smooth
+            .filter(|_| view.is_some())
+            .map(|seconds| (seconds + FILM_LEAD) * fps);
         let due = ideal.map(|ideal| ideal.max(0.0).floor() as usize);
 
         // Start the player once the film is near.
@@ -795,8 +936,9 @@ impl FilmShow {
                 .zip(asked)
                 .is_some_and(|(latched, asked)| latched.abs_diff(asked) <= SYNC_SLACK);
         if let (Some(player), Some(ideal)) = (&self.player, ideal) {
-            let target = self.pacer.next(ideal);
-            player.set_target(player.clamp(target));
+            let expected = f64::from(self.refreshes_now) * period * fps;
+            let target = self.pacer.next(ideal, expected);
+            self.next_target = Some(player.clamp(target));
         }
 
         // Held over from the last song, this song's film isn't showing yet:
@@ -914,21 +1056,31 @@ impl FilmShow {
         }
     }
 
-    /// The player whose picture `picture` is, and the current player, to
-    /// take its newest frame each frame.
-    pub(super) fn players(&mut self) -> (Option<&mut Player>, Option<&Player>) {
+    /// The current player, to take its newest frame each frame.
+    pub(super) fn current(&mut self) -> Option<&mut Player> {
+        self.player.as_mut()
+    }
+
+    /// The current player and the last song's, whose pictures a frame may
+    /// draw.
+    pub(super) fn players(&self) -> (Option<&Player>, Option<&Player>) {
         (
-            self.player.as_mut(),
+            self.player.as_ref(),
             self.leaving.as_ref().map(|(player, _)| player),
         )
     }
 
-    /// The current player latched `frame` (or nothing new).
+    /// The current player latched `frame` (or nothing new) into its
+    /// texture: now it may decode toward the frame the next refresh shows.
     pub(super) fn latched(&mut self, frame: Option<usize>, drawn: bool, playing: bool) {
+        if let (Some(player), Some(target)) = (&self.player, self.next_target.take()) {
+            player.set_target(target);
+        }
         if let Some(frame) = frame {
             self.latched = Some(frame);
             if drawn {
                 self.frames.saw(frame, playing);
+                self.frames.counts.missed += self.refreshes_now.saturating_sub(1);
             }
         }
         if !drawn {
@@ -963,6 +1115,9 @@ impl FilmShow {
         self.takeover = Takeover::default();
         self.song = None;
         self.latched = None;
+        self.next_target = None;
+        self.refreshes.reset();
+        self.clock.reset();
     }
 
     fn new_song(&mut self, gl: &glow::Context, entry_id: &str, now: Instant) {
@@ -1527,7 +1682,7 @@ mod tests {
         // frame, the frames' boundaries right where it reads.
         for refresh in 0..600usize {
             let jitter = [0.3, -0.3, 0.1, -0.2, 0.25][refresh % 5];
-            shown.push(pacer.next(100.0 + refresh as f64 + jitter));
+            shown.push(pacer.next(100.0 + refresh as f64 + jitter, 1.0));
         }
         let steps: Vec<usize> = shown.windows(2).map(|pair| pair[1] - pair[0]).collect();
         assert!(steps.iter().all(|step| *step == 1), "{steps:?}");
@@ -1538,14 +1693,14 @@ mod tests {
         let mut pacer = Pacer::default();
         // A clock 1% fast against the screen: a frame dropped now and then.
         let fast: Vec<usize> = (0..600)
-            .map(|refresh| pacer.next(refresh as f64 * 1.01))
+            .map(|refresh| pacer.next(refresh as f64 * 1.01, 1.0))
             .collect();
         let dropped: usize = fast.windows(2).map(|pair| pair[1] - pair[0] - 1).sum();
         assert!((5..=7).contains(&dropped), "{dropped}");
         // 1% slow: one repeated now and then, never one shown early.
         let mut pacer = Pacer::default();
         let slow: Vec<usize> = (0..600)
-            .map(|refresh| pacer.next(refresh as f64 * 0.99))
+            .map(|refresh| pacer.next(refresh as f64 * 0.99, 1.0))
             .collect();
         let repeated = slow.windows(2).filter(|pair| pair[0] == pair[1]).count();
         assert!((5..=7).contains(&repeated), "{repeated}");
@@ -1554,15 +1709,131 @@ mod tests {
         }
         // A pause holds the frame.
         let mut pacer = Pacer::default();
-        pacer.next(500.2);
+        pacer.next(500.2, 1.0);
         assert_eq!(
-            (0..30).map(|_| pacer.next(500.2)).collect::<Vec<_>>(),
+            (0..30).map(|_| pacer.next(500.2, 1.0)).collect::<Vec<_>>(),
             vec![500; 30]
         );
         // A seek either way goes straight there.
-        assert_eq!(pacer.next(2000.7), 2000);
-        assert_eq!(pacer.next(10.0), 10);
-        assert_eq!(pacer.next(11.0), 11);
+        assert_eq!(pacer.next(2000.7, 1.0), 2000);
+        assert_eq!(pacer.next(10.0, 1.0), 10);
+        assert_eq!(pacer.next(11.0, 1.0), 11);
+    }
+
+    /// A TV as the reports describe it: frames begin on the CPU up to a
+    /// few ms either side of the screen's refresh, sometimes two close
+    /// together; the song's clock is set again from the audio every half
+    /// second, off by up to 12 ms each time. Plays `seconds` of a 60 fps
+    /// film on a screen of `hz`, `missing` every so many refreshes (0:
+    /// none), and returns each frame picked, with the refreshes since the
+    /// last.
+    fn play(seconds: f64, hz: f64, missing: usize) -> Vec<(usize, u32)> {
+        let period = 1.0 / hz;
+        let start = Instant::now();
+        let mut refreshes = Refreshes::default();
+        let mut clock = FilmClock::default();
+        let mut pacer = Pacer::default();
+        let mut picked = Vec::new();
+        // The song's clock: its reading and when it was set.
+        let mut anchor = (30.0, 0.0);
+        let noise = [0.012, -0.008, 0.003, -0.012, 0.007, -0.002, 0.010];
+        let jitter = [0.004, -0.003, 0.0, 0.002, -0.004, 0.001, -0.002, 0.003];
+        let mut refresh = 0usize;
+        while (refresh as f64) * period < seconds {
+            refresh += 1;
+            if missing > 0 && refresh % missing == 0 {
+                refresh += 1;
+            }
+            let vsync = refresh as f64 * period;
+            // Every 40th frame is drawn 11 ms early, the next on time.
+            let early = if refresh % 40 == 0 { -0.011 } else { 0.0 };
+            let began = vsync + jitter[refresh % jitter.len()] + early;
+            let set_every = 0.5;
+            if began - anchor.1 >= set_every {
+                let sets = (began / set_every).floor() as usize;
+                anchor = (30.0 + began + noise[sets % noise.len()], began);
+            }
+            let song = anchor.0 + (began - anchor.1);
+            let now = start + std::time::Duration::from_secs_f64(began);
+            let elapsed = refreshes.advance(now, period);
+            let seconds = clock.tick(elapsed, period, Some(song), true).unwrap();
+            let expected = f64::from(elapsed) * period * 60.0;
+            picked.push((pacer.next((seconds + FILM_LEAD) * 60.0, expected), elapsed));
+        }
+        picked
+    }
+
+    #[test]
+    fn a_locked_screen_shows_every_frame_once_through_the_clocks_jitter() {
+        let picked = play(60.0, 60.0, 0);
+        // After the first second, every refresh the next frame.
+        let steps: Vec<usize> = picked[60..]
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect();
+        assert!(steps.iter().all(|step| *step == 1), "{steps:?}");
+        assert!(picked.iter().all(|(_, elapsed)| *elapsed == 1));
+    }
+
+    #[test]
+    fn a_missed_refresh_skips_one_frame_and_stays_in_time() {
+        let picked = play(30.0, 60.0, 90);
+        for pair in picked[60..].windows(2) {
+            let ((from, _), (to, elapsed)) = (pair[0], pair[1]);
+            assert_eq!(to - from, elapsed as usize, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn a_50_hz_screen_drops_every_sixth_frame_evenly() {
+        let picked = play(30.0, 50.0, 0);
+        let steps: Vec<usize> = picked[50..]
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect();
+        assert!(steps.iter().all(|step| (1..=2).contains(step)), "{steps:?}");
+        let skips = steps.iter().filter(|step| **step == 2).count();
+        let expected = steps.len() / 5;
+        assert!(skips.abs_diff(expected) <= 2, "{skips} of {}", steps.len());
+    }
+
+    #[test]
+    fn the_film_clock_follows_a_seek_and_a_pause_at_once() {
+        let mut clock = FilmClock::default();
+        let period = 1.0 / 60.0;
+        assert_eq!(clock.tick(1, period, Some(10.0), true), Some(10.0));
+        // A jump of a second: straight there.
+        assert_eq!(clock.tick(1, period, Some(11.0), true), Some(11.0));
+        // Paused: exactly the song's position, frame after frame.
+        assert_eq!(clock.tick(1, period, Some(11.2), false), Some(11.2));
+        assert_eq!(clock.tick(1, period, Some(11.2), false), Some(11.2));
+        // A small gap closes slowly: a fraction of a millisecond a refresh.
+        let next = clock
+            .tick(1, period, Some(11.2 + period + 0.01), true)
+            .unwrap();
+        assert!(
+            (next - (11.2 + period)).abs() <= CLOCK_SLEW + 1e-9,
+            "{next}"
+        );
+        assert_eq!(clock.tick(1, period, None, true), None);
+    }
+
+    #[test]
+    fn refreshes_are_counted_through_the_cpus_jitter() {
+        let start = Instant::now();
+        let at = |ms: f64| start + std::time::Duration::from_secs_f64(ms / 1000.0);
+        let period = 1.0 / 60.0;
+        let mut refreshes = Refreshes::default();
+        assert_eq!(refreshes.advance(at(0.0), period), 1);
+        // Two frames close together, then a long wait: one refresh each.
+        assert_eq!(refreshes.advance(at(5.0), period), 1);
+        assert_eq!(refreshes.advance(at(33.3), period), 1);
+        assert_eq!(refreshes.advance(at(50.0), period), 1);
+        // A frame that took two refreshes.
+        assert_eq!(refreshes.advance(at(83.3), period), 2);
+        // A stall starts over.
+        assert_eq!(refreshes.advance(at(1083.3), period), 60);
+        assert_eq!(refreshes.advance(at(1100.0), period), 1);
     }
 
     #[test]
@@ -1577,7 +1848,8 @@ mod tests {
             FilmFrames {
                 shown: 8,
                 dropped: 1,
-                repeated: 2
+                repeated: 2,
+                missed: 0,
             }
         );
         // Paused, the same frame is no repeat.

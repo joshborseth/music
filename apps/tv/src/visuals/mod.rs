@@ -15,10 +15,14 @@
 //! Everything here runs on the UI thread, inside Slint's rendering
 //! notifier. While the visuals show, each frame asks for the next.
 
+/// The bench the server can ask for: each scene alone, timed on the TV.
+mod bench;
 mod coral;
 mod cues;
 mod diorama;
 mod director;
+/// The screen's refresh rate, and what Android says of each frame.
+mod display;
 /// The film player: plays a song's film from the server in place of the
 /// scenes (not the film renderer, which is `offline`).
 mod film;
@@ -56,9 +60,10 @@ pub use montage::MontageAtlas;
 use crate::App;
 use crate::catalog::Analysis;
 use crate::view::PlayClock;
-use director::{Director, Shot};
+use bench::{Bench, Step};
+use director::{Director, Shot, Showing};
 use film::FilmShow;
-use gpu::{FilmLook, Renderer, Shade};
+use gpu::{BenchDraw, FilmLook, Renderer, Shade};
 use music::{Listener, Song};
 
 /// Seconds the visuals take to fade in.
@@ -128,19 +133,26 @@ struct State {
     errors_reported: Vec<(&'static str, u32)>,
     /// The song's film, when it shows (`film.rs`).
     film: FilmShow,
+    /// The screen's refresh rate and frame times (`display.rs`).
+    timing: display::Timing,
+    /// The bench the server asked for, with the seconds a step, until the
+    /// next frame starts it; then the bench under way (`bench.rs`).
+    bench_wanted: Option<f32>,
+    bench: Option<Bench>,
 }
 
-/// The longest a frame takes, in seconds, to fall in each of `Pace::spans`:
-/// on time at 60 Hz, slow (no frame dropped, but the GPU or CPU needs more
-/// than a vsync: a steady 50 fps lands here), one frame dropped, more.
-const SPANS: [f32; 3] = [0.0175, sizing::LATE, 0.042];
+/// The longest a frame takes, in refreshes, to fall in each of
+/// `Pace::spans`: on time, slow (no frame dropped, but the GPU or CPU needs
+/// more than a refresh: a steady 50 fps on a 60 Hz screen lands here), one
+/// frame dropped, more.
+const SPANS: [f32; 3] = [1.05, sizing::LATE_REFRESHES, 2.5];
 
 /// How smoothly frames come, between two reports to the server.
 #[derive(Default)]
 struct Pace {
     since: Option<Instant>,
     frames: u32,
-    /// Frames that took longer than a frame and a half at 60 Hz: a stutter.
+    /// Frames that took longer than a refresh and a half: a stutter.
     late: u32,
     worst: f32,
     reports: u32,
@@ -159,6 +171,10 @@ struct Pace {
     ui_frames: u32,
     /// The song's film's frames as the screen showed them (`film.rs`).
     film: FilmFrames,
+    /// Frames of the film alone (no live scene under it), and those of
+    /// them that came on time, for the film's own share of the frames.
+    film_alone: u32,
+    film_on_time: u32,
 }
 
 impl Pace {
@@ -167,6 +183,7 @@ impl Pace {
         self.film.shown += frames.shown;
         self.film.dropped += frames.dropped;
         self.film.repeated += frames.repeated;
+        self.film.missed += frames.missed;
     }
 
     /// Slint's UI took `seconds` on the CPU after our part of a frame.
@@ -176,23 +193,38 @@ impl Pace {
     }
 
     /// Count a frame that took `dt` seconds, `ours` of them in our part on
-    /// the CPU, at `now`. Returns a line for the server when one is due.
+    /// the CPU, at `now`, on a screen refreshing every `period` seconds;
+    /// `film_alone`: the film showed with no live scene under it. Returns a
+    /// line for the server when one is due.
+    #[allow(clippy::too_many_arguments)]
     fn frame(
         &mut self,
         now: Instant,
         dt: f32,
         ours: f32,
+        period: f32,
+        film_alone: bool,
         size: (u32, u32),
         sizes: impl FnOnce() -> String,
     ) -> Option<String> {
         let since = *self.since.get_or_insert(now);
         self.frames += 1;
-        if dt > sizing::LATE {
+        let refreshes = dt / period;
+        if refreshes > sizing::LATE_REFRESHES {
             self.late += 1;
         }
         self.worst = self.worst.max(dt);
-        let span = SPANS.iter().take_while(|longest| dt > **longest).count();
+        let span = SPANS
+            .iter()
+            .take_while(|longest| refreshes > **longest)
+            .count();
         self.spans[span] += 1;
+        if film_alone {
+            self.film_alone += 1;
+            if span == 0 {
+                self.film_on_time += 1;
+            }
+        }
         self.seconds += f64::from(dt);
         self.ours += f64::from(ours);
         self.ours_worst = self.ours_worst.max(ours);
@@ -239,8 +271,14 @@ impl Pace {
         let film = self.film;
         if film.shown > 0 {
             line.push_str(&format!(
-                "; film {} frames shown, {} dropped, {} repeated",
-                film.shown, film.dropped, film.repeated
+                "; film {} frames shown, {} dropped, {} repeated, {} refreshes missed; \
+                 the film alone {:.0}% of frames, {:.0}% of those on time",
+                film.shown,
+                film.dropped,
+                film.repeated,
+                film.missed,
+                share(self.film_alone),
+                f64::from(self.film_on_time) * 100.0 / f64::from(self.film_alone.max(1)),
             ));
         }
         *self = Self {
@@ -358,6 +396,9 @@ impl Visuals {
             shown_scene: None,
             errors_reported: Vec::new(),
             film: FilmShow::default(),
+            timing: display::Timing::default(),
+            bench_wanted: None,
+            bench: None,
         }));
         let notified = state.clone();
         let window = app.as_weak();
@@ -379,6 +420,7 @@ impl Visuals {
                 RenderingState::AfterRendering => {
                     if let Some(from) = state.ui_from.take() {
                         state.pace.ui(from.elapsed().as_secs_f32());
+                        state.timing.flushed();
                     }
                     if let (Some(capture), Some(gl), Some(app)) =
                         (state.capture.take(), state.gl.as_ref(), window.upgrade())
@@ -411,6 +453,15 @@ impl Visuals {
         if stage.is_none() {
             let State { film, gl, .. } = &mut *state;
             film.stop(gl.as_ref());
+            state.bench_wanted = None;
+            if state.bench.take().is_some() {
+                if let Some(renderer) = &mut state.renderer {
+                    renderer.set_bench(None);
+                }
+                let line = "visuals bench: stopped, as the visuals stopped".to_owned();
+                log::info!("{line}");
+                (state.report)(log::Level::Info, line);
+            }
             state.fade = 0.0;
             state.last_frame = None;
             state.pace.pause();
@@ -440,6 +491,19 @@ impl Visuals {
         app.window().request_redraw();
     }
 
+    /// Run the bench (`bench.rs`), measuring each step for `seconds`, from
+    /// the next frame, if the visuals show; it reports to the server as it
+    /// goes. Only ever when the server asked: it takes over the screen for
+    /// a minute or two.
+    pub fn bench(&self, seconds: f32) {
+        if let Ok(mut state) = self.state.try_borrow_mut()
+            && state.stage.is_some()
+            && state.bench.is_none()
+        {
+            state.bench_wanted = Some(seconds);
+        }
+    }
+
     /// Move on to the next scene now: for screenshots.
     #[cfg(feature = "screenshots")]
     pub fn skip(&self) {
@@ -455,6 +519,7 @@ impl State {
         // valid. Drop it without GL calls, since its names could now belong
         // to Skia's objects in the new context.
         self.film.stop(None);
+        self.timing.tear_down();
         self.renderer = None;
         self.gl = None;
         self.failed = false;
@@ -479,6 +544,9 @@ impl State {
                 log::log!(level, "{line}");
                 (self.report)(level, line);
                 self.renderer = Some(renderer);
+                let line = self.timing.set_up();
+                log::info!("{line}");
+                (self.report)(log::Level::Info, line);
             }
             Err(report) => {
                 let line = format!(
@@ -496,6 +564,7 @@ impl State {
     }
 
     fn tear_down(&mut self) {
+        self.timing.tear_down();
         self.film.stop(self.gl.as_ref());
         if let (Some(renderer), Some(gl)) = (self.renderer.take(), self.gl.as_ref()) {
             renderer.delete(gl);
@@ -515,14 +584,16 @@ impl State {
             return false;
         };
         let now = Instant::now();
+        self.timing.begin();
+        let refresh = self.timing.refresh();
         // How long the last frame really took; `None` on the first.
         let took = self.last_frame.map(|last| (now - last).as_secs_f32());
-        let dt = took.unwrap_or(1.0 / 60.0).clamp(0.001, 0.1);
+        let dt = took.unwrap_or(refresh.seconds()).clamp(0.001, 0.1);
         self.last_frame = Some(now);
         self.fade = (self.fade + dt / FADE_IN).min(1.0);
         // Only frames of the scenes alone size them, not the film's.
         if took.is_some() && self.film.mix() == 0.0 {
-            renderer.pace(dt);
+            renderer.pace(dt, refresh.seconds());
         }
 
         if self.song.as_deref() != Some(stage.entry_id.as_str()) {
@@ -561,6 +632,89 @@ impl State {
                 playing: stage.playing,
             });
         let music = self.listener.hear(dt, song);
+
+        // The bench, when the server asked for one: it draws instead.
+        let fresh = if let Some(seconds) = self.bench_wanted.take() {
+            let bench = Bench::new(seconds, |scene| renderer.can_draw(scene));
+            let left_out: Vec<&str> = (0..director::SCENES.len())
+                .filter(|scene| !renderer.can_draw(*scene))
+                .map(|scene| director::SCENES[scene].name)
+                .collect();
+            let line = bench.start_line(&left_out);
+            log::info!("{line}");
+            (self.report)(log::Level::Info, line);
+            self.film.stop(Some(gl));
+            self.pace.pause();
+            self.bench = Some(bench);
+            true
+        } else {
+            false
+        };
+        if let Some(bench) = &mut self.bench {
+            let tick = bench.frame(took.filter(|_| !fresh), refresh.seconds());
+            if tick.measuring_from_now {
+                self.timing.bench_start();
+            }
+            if let Some(mut line) = tick.ended {
+                if let Some(screen) = self.timing.bench_take() {
+                    line.push_str("; ");
+                    line.push_str(&screen);
+                }
+                log::info!("{line}");
+                (self.report)(log::Level::Info, line);
+            }
+            match tick.step {
+                Some(step) => {
+                    if step != (Step::Split { discarded: false }) {
+                        renderer.discard_screen(gl);
+                    }
+                    match step {
+                        Step::Present => renderer.bench_present(gl, size, false),
+                        Step::Split { .. } => renderer.bench_present(gl, size, true),
+                        Step::Passes { scene } | Step::Scene { scene, .. } => {
+                            renderer.set_bench(step.size().map(|size| BenchDraw {
+                                size,
+                                scenes: matches!(step, Step::Scene { .. }),
+                            }));
+                            let shot = Shot {
+                                current: Showing {
+                                    scene,
+                                    seed: 0.37,
+                                    age: 10.0,
+                                },
+                                next: None,
+                                kind: crate::catalog::TransitionKind::Cut,
+                            };
+                            renderer.release_unused(&shot);
+                            renderer.draw(
+                                gl,
+                                &music,
+                                &mut self.listener,
+                                &shot,
+                                self.fade,
+                                self.shade,
+                                size,
+                            );
+                        }
+                    }
+                    renderer.cover_screen(gl);
+                    self.ui_from = Some(Instant::now());
+                    return true;
+                }
+                None => {
+                    let line = bench.done_line();
+                    log::info!("{line}");
+                    (self.report)(log::Level::Info, line);
+                    self.bench = None;
+                    renderer.set_bench(None);
+                    self.pace.pause();
+                }
+            }
+        }
+
+        // Everything below covers the whole screen, so what Skia cleared it
+        // to so far can go (`discard_screen`).
+        renderer.discard_screen(gl);
         // The song's film, when it shows: over the scenes while one gives
         // way to the other, alone once it is in.
         let mut film_lines = Vec::new();
@@ -570,8 +724,10 @@ impl State {
             &stage.entry_id,
             stage.film.as_ref(),
             seconds,
+            stage.playing,
             (music.on_beat, music.on_downbeat),
             dt,
+            refresh.period,
             &mut film_lines,
         );
         for (level, line) in film_lines {
@@ -618,6 +774,8 @@ impl State {
             );
         }
         let before = gl_errors(gl);
+        // The film's newest frame first: see `film_latch`.
+        let latched = renderer.film_latch(gl, self.film.current());
         if plan.live() {
             renderer.release_unused(&shot);
             renderer.draw(
@@ -639,13 +797,14 @@ impl State {
             height: size.1,
         });
         let (current, leaving) = self.film.players();
-        let latched = renderer.film_frame(gl, current, leaving, look);
+        renderer.film_frame(gl, current, leaving, look);
         self.film.latched(
             latched,
             look.is_some_and(|look| look.picture == film::Picture::Current),
             stage.playing,
         );
         self.pace.film(self.film.take_frames());
+        renderer.cover_screen(gl);
         let after = gl_errors(gl);
         for (when, codes) in [("before the visuals", before), ("in the visuals", after)] {
             for code in codes {
@@ -660,14 +819,23 @@ impl State {
 
         let end = Instant::now();
         if let Some(took) = took
-            && let Some(line) = self
-                .pace
-                .frame(end, took, (end - now).as_secs_f32(), size, || {
-                    renderer.sizes()
-                })
+            && let Some(line) = self.pace.frame(
+                end,
+                took,
+                (end - now).as_secs_f32(),
+                refresh.seconds(),
+                !plan.live(),
+                size,
+                || renderer.sizes(),
+            )
         {
             log::info!("{line}");
             (self.report)(log::Level::Info, line);
+            if let Some(line) = self.timing.take_line() {
+                let line = format!("visuals: {line}");
+                log::info!("{line}");
+                (self.report)(log::Level::Info, line);
+            }
         }
         self.ui_from = Some(Instant::now());
         true
@@ -743,7 +911,11 @@ mod tests {
             at += Duration::from_millis(ms);
             pace.ui(0.001);
             let dt = ms as f32 / 1000.0;
-            lines.extend(pace.frame(at, dt, 0.004, (1920, 1080), || "Ink 85% (50 fps)".into()));
+            lines.extend(
+                pace.frame(at, dt, 0.004, 1.0 / 60.0, false, (1920, 1080), || {
+                    "Ink 85% (50 fps)".into()
+                }),
+            );
         }
         assert_eq!(
             lines,
