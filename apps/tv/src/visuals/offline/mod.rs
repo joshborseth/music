@@ -14,8 +14,10 @@
 //!   | ffmpeg -f rawvideo -pix_fmt rgba -s 1920x1080 -r 60 -i - … out.mp4
 //! ```
 //!
-//! Song time: frame `k` shows the song at `k / fps` seconds, counted from
-//! the song's start whatever `--start` is; the frames written are those
+//! Song time: frame `k` shows the song at exactly `k / fps` seconds (the
+//! listener reads the timeline no time ahead: the TV picks each frame for
+//! the moment it reaches the screen, `film.rs`), counted from the song's
+//! start whatever `--start` is; the frames written are those
 //! with `start <= k / fps < end` (`--start` is rounded to the nearest
 //! frame). The listener and the director always run from the song's start,
 //! so the scenes picked match a whole film; drawing starts `WARMUP` seconds
@@ -51,6 +53,10 @@ const WARMUP: f64 = 2.0;
 /// Frames read back at once, each into its own pixel buffer, so reading
 /// one never waits for the GPU to finish the frame just drawn.
 const IN_FLIGHT: usize = 3;
+/// Seconds of the song handed to the scope ahead of the frame's time, as
+/// a TV's audio output holds them, so the spectrum's window is centred on
+/// the frame's own moment.
+const SCOPE_AHEAD: f64 = 0.1;
 /// The size the TV's artwork is decoded at for the visuals (`ui.rs`).
 const HERO_PIXELS: u32 = 720;
 
@@ -818,6 +824,7 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
     // The music. The TV seeds each song's picks with its queue entry's id;
     // a film seeds them with the song's id (or `--song-id`, or `--seed`).
     SCOPE.set_rate(RATE);
+    SCOPE.set_latency(std::time::Duration::from_secs_f64(SCOPE_AHEAD));
     let song_id = options
         .song_id
         .clone()
@@ -825,6 +832,7 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
         .unwrap_or_else(|| analysis.video_id.clone());
     let mut listener = Listener::new();
     listener.new_song();
+    listener.jump_show_ahead(0.0);
     let mut director = Director::new(options.seed.unwrap_or(0x5eed));
     let dt = 1.0 / fps;
     let mut written = 0usize;
@@ -849,8 +857,9 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
 
     for k in 0..stop {
         let t = k as f64 * dt;
-        // What the device has played by now.
-        let until = ((t * f64::from(RATE)) as usize).min(samples.len());
+        // What the device has been handed by now: what has played, and
+        // what it holds to play next.
+        let until = (((t + SCOPE_AHEAD) * f64::from(RATE)) as usize).min(samples.len());
         if until > written {
             SCOPE.write(&samples[written..until], 1);
             written = until;

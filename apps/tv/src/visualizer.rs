@@ -108,7 +108,7 @@ impl Analyzer {
 }
 
 /// In-place radix-2 FFT. `real.len()` must be a power of two.
-fn fft(real: &mut [f32], imaginary: &mut [f32]) {
+pub(crate) fn fft(real: &mut [f32], imaginary: &mut [f32]) {
     let n = real.len();
     let mut j = 0;
     for i in 1..n {

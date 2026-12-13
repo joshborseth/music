@@ -61,14 +61,16 @@ const FLASH_GAP: f64 = 0.4;
 
 impl Cues {
     /// The cues at `t` seconds into the song, the section playing having
-    /// started at `section_start`.
-    pub fn at(plan: &Choreography, t: f64, section_start: Option<f64>) -> Self {
+    /// started at `section_start`. A landing up to `early` seconds ahead
+    /// has landed (`since` 0): the frame shown nearest it hits.
+    pub fn at(plan: &Choreography, t: f64, early: f64, section_start: Option<f64>) -> Self {
         let mut cues = Self::default();
         let far = f64::from(FAR);
+        let soon = t + early;
         if let Some(build) = plan
             .builds
             .iter()
-            .find(|build| build.start_seconds <= t && t < build.land_seconds)
+            .find(|build| build.start_seconds <= t && soon < build.land_seconds)
         {
             let length = (build.land_seconds - build.start_seconds).max(0.01);
             cues.until = (build.land_seconds - t).min(far) as f32;
@@ -81,7 +83,7 @@ impl Cues {
             .builds
             .iter()
             .rev()
-            .find(|build| build.land_seconds <= t)
+            .find(|build| build.land_seconds <= soon)
             .map(|build| (build.land_seconds, build.strength));
         // A return this near a build's landing is the same hit: two flashes
         // so close would come faster than comfort allows.
@@ -95,29 +97,29 @@ impl Cues {
                     .iter()
                     .any(|build| (build.land_seconds - breath.end_seconds).abs() < FLASH_GAP)
             })
-            .find(|breath| breath.end_seconds <= t)
+            .find(|breath| breath.end_seconds <= soon)
             .map(|breath| (breath.end_seconds, 1.0));
         let latest = match (built, breathed) {
             (Some(a), Some(b)) => Some(if b.0 > a.0 { b } else { a }),
             (a, b) => a.or(b),
         };
         if let Some((at, strength)) = latest {
-            cues.since = (t - at).min(far) as f32;
+            cues.since = (t - at).clamp(0.0, far) as f32;
             cues.landed = strength;
             if cues.until >= FAR {
                 cues.strength = strength;
             }
         }
         if let Some(climax) = plan.climax
-            && climax.land_seconds <= t
-            && t < climax.end_seconds
+            && climax.land_seconds <= soon
+            && soon < climax.end_seconds
         {
             cues.climax = 1.0;
         }
         cues.strobe = plan
             .strobes
             .iter()
-            .any(|span| span.start_seconds <= t && t < span.end_seconds);
+            .any(|span| span.start_seconds <= soon && soon < span.end_seconds);
         cues.transition = section_start.and_then(|start| {
             plan.transitions
                 .iter()
@@ -164,16 +166,16 @@ mod tests {
     #[test]
     fn a_build_counts_down_to_its_landing() {
         let plan = plan();
-        let before = Cues::at(&plan, 4.0, Some(0.0));
+        let before = Cues::at(&plan, 4.0, 0.0, Some(0.0));
         assert_eq!(before.until, FAR);
         assert_eq!(before.build, 0.0);
         assert_eq!(before.since, FAR);
         assert_eq!(before.transition, None);
-        let half = Cues::at(&plan, 12.0, Some(0.0));
+        let half = Cues::at(&plan, 12.0, 0.0, Some(0.0));
         assert!((half.until - 4.0).abs() < 1e-5);
         assert!((half.build - 0.5).abs() < 1e-5);
         assert_eq!(half.strength, 1.0);
-        let landed = Cues::at(&plan, 16.25, Some(16.0));
+        let landed = Cues::at(&plan, 16.25, 0.0, Some(16.0));
         assert_eq!(landed.until, FAR);
         assert!((landed.since - 0.25).abs() < 1e-5);
         assert_eq!(landed.climax, 1.0);
@@ -188,21 +190,47 @@ mod tests {
             start_seconds: 15.0,
             end_seconds: 15.8,
         });
-        let landed = Cues::at(&plan, 16.1, Some(16.0));
+        let landed = Cues::at(&plan, 16.1, 0.0, Some(16.0));
         assert!((landed.since - 0.1).abs() < 1e-5);
-        assert!((Cues::at(&plan, 15.9, Some(0.0)).since - 0.1).abs() > 1.0);
+        assert!((Cues::at(&plan, 15.9, 0.0, Some(0.0)).since - 0.1).abs() > 1.0);
     }
 
     #[test]
     fn the_music_coming_back_after_a_breath_lands() {
         let plan = plan();
-        let held = Cues::at(&plan, 20.2, Some(16.0));
+        let held = Cues::at(&plan, 20.2, 0.0, Some(16.0));
         assert!(held.since > 4.0);
         assert!(!held.strobe);
-        let back = Cues::at(&plan, 20.6, Some(16.0));
+        let back = Cues::at(&plan, 20.6, 0.0, Some(16.0));
         assert!((back.since - 0.1).abs() < 1e-5);
         assert_eq!(back.landed, 1.0);
-        let after = Cues::at(&plan, 40.0, Some(32.0));
+        let after = Cues::at(&plan, 40.0, 0.0, Some(32.0));
         assert_eq!(after.climax, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod nearest {
+    use super::*;
+    use crate::catalog::Build;
+
+    #[test]
+    fn a_landing_half_a_frame_ahead_lands_on_this_frame() {
+        let plan = Choreography {
+            builds: vec![Build {
+                start_seconds: 8.0,
+                land_seconds: 16.0,
+                strength: 1.0,
+            }],
+            ..Choreography::default()
+        };
+        let early = 1.0 / 120.0;
+        // A frame showing 5 ms before the landing is the one nearest it.
+        let hit = Cues::at(&plan, 15.995, early, None);
+        assert_eq!(hit.since, 0.0);
+        assert_eq!(hit.until, FAR);
+        // One showing 10 ms before is not: the next frame is nearer.
+        let before = Cues::at(&plan, 15.99, early, None);
+        assert!(before.until > 0.0 && before.until < 0.02);
     }
 }

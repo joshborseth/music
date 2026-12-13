@@ -48,6 +48,19 @@ export const TRANSITIONS = [
   'Wipe',
 ] as const
 
+/**
+ * How far into each change its first visible hit is: the progress the
+ * frame nearest the music's hit shows (`transition::impact`). Keep in step.
+ */
+export const IMPACT: Record<(typeof TRANSITIONS)[number], number> = {
+  Cut: 0,
+  Shatter: 0,
+  Melt: 0.03,
+  ZoomThrough: 0.03,
+  Datamosh: 0.03,
+  Wipe: 0.035,
+}
+
 /** `uTransKind` for a change named `name`; one the lab doesn't know wipes. */
 export const transitionCode = (name: string): number => {
   const index = TRANSITIONS.findIndex(kind => kind === name)
@@ -347,13 +360,13 @@ export const momentsPage = <M>(lab: MomentLab<M>) => {
   const dt = 1 / 60
 
   if (show === 'transitions') {
-    // Each change, from Mandala to Lasers in the drop, at five points.
+    // Each change, from Mandala to Lasers in the drop, at five points: the
+    // first its hit, the frame nearest the music's.
     const from = scene(params.get('from') ?? 'Mandala')
     const to = scene(params.get('to') ?? 'Lasers')
-    const points = [0, 0.12, 0.3, 0.55, 0.8]
     const start = BAR * 21
     for (const name of TRANSITIONS.slice(1)) {
-      for (const point of points) {
+      for (const point of [IMPACT[name], 0.12, 0.3, 0.55, 0.8]) {
         engine.clearScenes()
         const song = lab.song(BPM)
         // The old scene plays a second, then freezes; the new one comes
@@ -390,7 +403,7 @@ export const momentsPage = <M>(lab: MomentLab<M>) => {
       [19.3, 'last bar'],
       [19.75, 'last beat'],
       [20 - 0.2 / 4, 'the inhale'],
-      [20 + 1 / 60 / BAR, 'the landing frame'],
+      [20, 'the landing frame'],
       [20 + 0.25 / 4, 'a quarter beat in'],
       [20 + 1 / 4, 'one beat in'],
       [20 + 2 / 4, 'two beats in'],
@@ -402,15 +415,19 @@ export const momentsPage = <M>(lab: MomentLab<M>) => {
     let next = 0
     const landing = BAR * 20
     for (let t = BAR * 15; t < BAR * 23 && next < picks.length; t += dt) {
+      // The landing falls on the frame nearest it, the shatter's hit on
+      // that frame (director.rs, `Parts::struck`).
       const since = t - landing
-      const changing = since >= 0 && since < 2 * BEAT
-      const a = since < 0 ? from : changing ? from : to
+      const changing = since >= -dt / 2 && since < 2 * BEAT
+      const a = since < -dt / 2 ? from : changing ? from : to
       engine.frame(
         song(t),
         dt,
         a,
         to,
-        changing ? Math.max(1e-4, since / (2 * BEAT)) : 0,
+        changing
+          ? Math.max(1e-4, IMPACT.Shatter + since / (2 * BEAT))
+          : 0,
         screen,
         undefined,
         changing ? { kind: transitionCode('Shatter'), seed: 0.61 } : undefined,

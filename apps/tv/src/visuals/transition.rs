@@ -38,3 +38,16 @@ impl SceneChange {
         }
     }
 }
+
+/// How far into a change of `kind` its first visible hit is, 0 to 1: the
+/// progress the frame nearest the music's hit shows. A shatter's cracks
+/// flash at its very start; the others move nothing at 0 (a hole, a fall,
+/// a blade, blocks breaking through all start from nothing) and show
+/// within the first few hundredths.
+pub fn impact(kind: TransitionKind) -> f32 {
+    match kind {
+        TransitionKind::Cut | TransitionKind::Shatter => 0.0,
+        TransitionKind::Melt | TransitionKind::ZoomThrough | TransitionKind::Datamosh => 0.03,
+        TransitionKind::Wipe => 0.035,
+    }
+}
