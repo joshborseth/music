@@ -57,8 +57,7 @@ pub struct Screen {
     /// How bright the light is: above 1 on the kick and through a drop
     /// (`uLift`).
     pub lift: f32,
-    /// How far the colors split, at the corners, as a drop builds and
-    /// lands (`uSplit`).
+    /// How far the colors split, at the corners (`uSplit`); kept at 0.
     pub split: f32,
     /// How strong the glow is (`uGlow`).
     pub glow: f32,
@@ -214,15 +213,14 @@ impl Screen {
                     + 0.1 * land
                     + 0.012 * parts.bass * parts.bass * lively)
                     * big,
-            bulge: ((0.08 + 0.04 * hard) * hit + 0.08 * drop * drop + 0.4 * land * land) * big,
+            // A lens's bulge on the kick, a hair, and none on a landing:
+            // the scenes punch their own cameras there, and a bulge bends
+            // their towers.
+            bulge: (0.02 + 0.01 * hard) * hit * big,
             lift: (1.0 + lifted + 0.35 * build + 0.3 * quicken) * held * big * (1.0 - strobe_dim),
-            // Each snare splits the colors, in wild music; a landing only
-            // a little, since fine detail (a grid of windows, lace) turns
-            // to rainbow fringes under a wide split.
-            split: (0.0015 * drop * drop * drop
-                + 0.002 * parts.snare * lively
-                + 0.002 * land * land)
-                * big,
+            // The colors never split now: fine detail (a grid of windows,
+            // lace) turned to rainbow fringes, colors no cover has.
+            split: 0.0,
             // The glow swells a little on each new chord, and more each
             // time a part of the song comes back.
             glow: (0.35
@@ -233,10 +231,9 @@ impl Screen {
                 * held
                 * big
                 * (1.0 + 0.1 * parts.repeat.min(3.0)),
-            // Always more vivid than the scenes draw it, more as the music
-            // gets loud, when a drop lands, and through a build, which
-            // heats up toward its landing.
-            saturation: 1.2 + 0.12 * music.energy + 0.15 * drop + 0.1 * climax + 0.15 * build,
+            // Stay faithful to the cover's own palette, lifting contrast and
+            // vibrancy gently with the song's energy and big moments.
+            saturation: 1.04 + 0.06 * music.energy + 0.08 * drop + 0.06 * climax + 0.06 * build,
             flash: color.map(|channel| (channel + 0.3 * (1.0 - channel)) * flash),
             // Tunnel vision through a build: the dark closes in from the
             // corners to all but the middle.
@@ -339,7 +336,7 @@ mod tests {
         assert_eq!(quiet.split, 0.0);
         assert_eq!(quiet.flash, [0.0; 3]);
         assert_eq!(quiet.vignette, [1.1, 0.3, 0.72]);
-        assert!(quiet.saturation > 1.1);
+        assert!(quiet.saturation >= 1.0 && quiet.saturation <= 1.15);
         let landing = Screen::new(
             &Music {
                 drop: 1.0,
@@ -350,7 +347,7 @@ mod tests {
         );
         assert!(landing.punch < 0.93);
         assert!(landing.lift > 1.4);
-        assert!((landing.split - 0.0015).abs() < 1e-6);
+        assert_eq!(landing.split, 0.0);
         // The cover's color, a third of the way to white.
         let expected = [1.0, 0.65, 0.3].map(|channel: f32| channel * 0.8);
         for (got, want) in landing.flash.iter().zip(expected) {
@@ -427,7 +424,7 @@ mod tests {
         landed.parts.cue.landed = 1.0;
         let hit = Screen::new(&landed, color);
         assert!(hit.flash[0] > 0.8 && hit.flash[2] > 0.2, "{hit:?}");
-        assert!(hit.punch < 0.95 && hit.bulge > 0.25 && hit.inhale == 0.0);
+        assert!(hit.punch < 0.95 && hit.bulge < 0.1 && hit.inhale == 0.0);
         // A beat later it has mostly passed.
         landed.parts.cue.since = 0.5;
         assert!(Screen::new(&landed, color).flash[0] < 0.3);

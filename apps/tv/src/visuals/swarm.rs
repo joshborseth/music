@@ -1,40 +1,55 @@
-//! SWARM: the particle engine (`particles.rs`) as a scene. Its shapes are
-//! `shaders/swarm_targets.glsl`; what is under the particles (their trails
-//! and a haze) is `shaders/swarm.glsl`.
+//! SWARM: the particle engine (`particles.rs`) as a scene, in 3D. A flock
+//! of particles (32 768 on the TV, 262 144 in a film) flies through space
+//! in the cover's colors, forming shapes the music drives, seen by a camera
+//! that moves through them. The shapes are `shaders/swarm_targets.glsl`;
+//! the sky and the trails under the particles are `shaders/swarm.glsl`;
+//! the points, projected, fogged, and sized by depth, `particles.vert`.
 //!
 //! [`Choreography`] decides, once a frame, what the swarm does: which
 //! shape it holds and which comes next, how far along the change is, the
-//! blast of each kick, the swirl of each snare, the stream behind the
-//! lead melody, and the drop, which blows the shape up past the edges of
-//! the picture, a burst of streaks filling it, until the second beat
-//! after, when the particles snap into the next shape. It works only from
-//! the music's values (the beat count, the kick and drop envelopes), so
-//! the lab (`apps/tv/visuals-lab/particles.ts`, `choreography`) makes the
-//! same moves from the same frames; keep the two in step.
+//! camera (each shape has its own vantage, which the camera flies to with
+//! it), the kick's push of the camera and blast of the flock, the snare's
+//! twist, the build's squeeze and spin, the stream behind the lead melody,
+//! and the landing, which throws the flock onto a shockwave just ahead of
+//! the camera, swelling past the frame's edges, with the lens punched
+//! wide, until the second beat after, when the particles snap into the
+//! next shape. It works only from the music's values, so the lab
+//! (`apps/tv/visuals-lab/particles.ts`, `choreography`) makes the same
+//! moves from the same frames; keep the two in step.
 
-use super::gpu::{Gl, Program, Target, set_f32};
+use super::gpu::{Gl, Program, Target, set_f32, set_vec4};
 use super::music::Music;
 use super::particles::{self, Forces, Particles, Prepare};
 
-/// The shapes, in `swarm_targets.glsl`'s numbering: the cover (where the
-/// swarm starts), a galaxy, rings, and a grid.
-const COVER: u32 = 0;
+/// The shapes, in `swarm_targets.glsl`'s numbering: a ribbon of birds, a
+/// tunnel of rings, the cover in relief (where the swarm starts), and the
+/// score as a landscape.
+const RIBBON: u32 = 0;
+const TUNNEL: u32 = 1;
+const COVER: u32 = 2;
+const TERRAIN: u32 = 3;
 const SHAPES: u32 = 4;
 
 /// Bars a shape holds before the next phrase brings another.
 const PHRASE_BARS: i64 = 8;
 /// Seconds a change of shape takes to sweep through the swarm, and the
 /// snap back after a drop.
-const MORPH_SECONDS: f32 = 1.6;
+const MORPH_SECONDS: f32 = 1.2;
 const SNAP_SECONDS: f32 = 0.2;
 /// Without a beat to count, seconds a shape holds.
 const NO_BEAT_SECONDS: f32 = 20.0;
 /// Seconds without a new bar after which there is no beat to count.
 const NO_BEAT_BARS_SECONDS: f32 = 4.0;
-/// The kick envelope must jump this much in a frame to be a new hit.
+/// The kick envelope must jump this much in a frame to be a new hit; the
+/// snare's likewise.
 const KICK_RISE: f32 = 0.2;
+const SNARE_RISE: f32 = 0.3;
 /// The drop envelope jumps this much the frame a drop lands.
 const DROP_RISE: f32 = 0.3;
+/// A landing of the choreography this big blows the flock apart too.
+/// How far ahead of the camera a landing's shockwave starts.
+const BURST_AHEAD: f32 = 1.7;
+const BIG_LANDING: f32 = 0.3;
 /// Beats a drop holds the swarm blown apart, at the least: it snaps back
 /// on the first beat after (the second beat after the drop's).
 const APART_BEATS: f32 = 1.5;
@@ -42,6 +57,19 @@ const APART_BEATS: f32 = 1.5;
 const APART_SECONDS: f32 = 1.2;
 /// The longest step the simulation takes; a longer frame is cut to it.
 const LONGEST_STEP: f32 = 1.0 / 20.0;
+/// How far each snare turns the shape, in radians.
+const SNARE_TWIST: f32 = 0.42;
+
+/// The camera: where it is and how wide it sees (`uSwarmEye`: x, y, z,
+/// and the focal length, centered units across a unit of depth), and which
+/// way it faces (`uSwarmRight`, `uSwarmUp`, `uSwarmForward`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub eye: [f32; 4],
+    pub right: [f32; 4],
+    pub up: [f32; 4],
+    pub forward: [f32; 4],
+}
 
 /// What the swarm does this frame: its uniforms.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,8 +79,118 @@ pub struct Cues {
     /// it landed; 0 otherwise (`uSwarmForm`).
     pub form: [f32; 4],
     pub forces: Forces,
+    /// The shape's own moves (`uSwarmMove`): the snares' twist (radians),
+    /// which of two colors leads (0 to 1, swapped on each snare), how far
+    /// a build squeezes it (0 to 1), and its spin (radians).
+    pub moves: [f32; 4],
+    pub camera: Camera,
     /// How much of the last frame's light stays (`uSwarmTrail`).
     pub trail: f32,
+}
+
+/// A shape's vantage: where the camera is, what it looks at, its roll,
+/// and its focal length.
+#[derive(Debug, Clone, Copy)]
+struct Rig {
+    eye: [f32; 3],
+    look: [f32; 3],
+    roll: f32,
+    focal: f32,
+}
+
+/// Where the camera sees `shape` from, `beats` into the song, `side` (±1)
+/// and `vantage` (0 to 1) varying it from one showing to the next.
+fn rig(shape: u32, beats: f32, side: f32, vantage: f32) -> Rig {
+    use std::f32::consts::{PI, TAU};
+    match shape {
+        // The ribbon: from outside and above, a turn every sixteen bars,
+        // nearer or farther with the vantage.
+        RIBBON => {
+            let yaw = side * (vantage * TAU + beats * TAU / 64.0);
+            let distance = 4.3 + 1.2 * vantage + 0.6 * (beats * PI / 23.0).sin();
+            let height = 1.9 + 0.9 * (beats * PI / 32.0 + vantage * 5.0).sin();
+            Rig {
+                eye: [yaw.sin() * distance, height, yaw.cos() * distance],
+                look: [0.0, -0.3, 0.0],
+                roll: 0.15 * (beats * PI / 16.0).sin(),
+                focal: 0.8,
+            }
+        }
+        // Inside the tunnel, looking down it, weaving.
+        TUNNEL => {
+            let sway = [
+                0.35 * (beats * PI / 8.0).sin(),
+                0.25 * (beats * PI / 12.0 + 1.0).sin(),
+            ];
+            Rig {
+                eye: [sway[0], sway[1], 4.2],
+                look: [
+                    0.6 * side * (beats * PI / 16.0).sin(),
+                    0.35 * (beats * PI / 20.0).sin(),
+                    -6.0,
+                ],
+                roll: side * (0.35 * (beats * PI / 16.0).sin() + beats * TAU / 128.0),
+                focal: 0.7,
+            }
+        }
+        // Before the cover, swinging round it.
+        COVER => {
+            let yaw = side * 0.45 * (beats * PI / 32.0 + vantage * 6.0).sin();
+            let pitch = 0.3 * (beats * PI / 24.0 + 1.0).sin();
+            let distance = 3.5 + 0.3 * (beats * PI / 24.0).sin();
+            Rig {
+                eye: [
+                    yaw.sin() * pitch.cos() * distance,
+                    pitch.sin() * distance,
+                    yaw.cos() * pitch.cos() * distance,
+                ],
+                look: [0.0, 0.0, 0.0],
+                roll: 0.1 * side * (beats * PI / 16.0).sin(),
+                focal: 0.95,
+            }
+        }
+        // Low over the landscape, banking.
+        _ => {
+            debug_assert_eq!(shape, TERRAIN);
+            let x = side * 1.4 * (beats * PI / 32.0 + vantage * 4.0).sin();
+            Rig {
+                eye: [x, 0.25 + 0.3 * (beats * PI / 16.0).sin().abs(), 4.6],
+                look: [x * 0.4, -0.9, -6.0],
+                roll: -x * 0.12,
+                focal: 0.75,
+            }
+        }
+    }
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], f: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * f,
+        a[1] + (b[1] - a[1]) * f,
+        a[2] + (b[2] - a[2]) * f,
+    ]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalized(a: [f32; 3]) -> [f32; 3] {
+    let length = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-6);
+    [a[0] / length, a[1] / length, a[2] / length]
+}
+
+fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// The swarm's moves through a song.
@@ -61,6 +199,9 @@ pub struct Choreography {
     random: u32,
     from: u32,
     to: u32,
+    /// The vantages of the shape before and after.
+    from_vantage: f32,
+    to_vantage: f32,
     /// When the latest change of shape began, and how long it takes.
     changed: f32,
     morph: f32,
@@ -76,12 +217,30 @@ pub struct Choreography {
     section_changed: bool,
     last_time: Option<f32>,
     last_kick: f32,
+    last_snare: f32,
     last_drop: f32,
+    last_since: f32,
     /// When a drop blew the shape apart; `None` once it has re-formed.
     scattered: Option<f32>,
-    /// When the swarm last snapped back.
+    /// When the swarm last snapped back, and when the latest landing hit.
     reformed: f32,
+    landed: f32,
+    /// Where the camera last looked from and along, and the middle of the
+    /// latest landing's shockwave: a little ahead of where the camera
+    /// was, so the burst fills the picture.
+    eye: [f32; 3],
+    forward: [f32; 3],
+    burst: [f32; 3],
     stream_clock: f32,
+    /// The kick's push of the camera, the lunge into a landing, the
+    /// snares counted and the twist following them, which color leads,
+    /// and the spin.
+    push: f32,
+    lunge: f32,
+    snares: u32,
+    twist: f32,
+    swap: f32,
+    spin: f32,
 }
 
 impl Choreography {
@@ -93,6 +252,8 @@ impl Choreography {
             random,
             from: COVER,
             to: COVER,
+            from_vantage: seed,
+            to_vantage: seed,
             changed: 0.0,
             morph: MORPH_SECONDS,
             bar: None,
@@ -103,10 +264,22 @@ impl Choreography {
             section_changed: false,
             last_time: None,
             last_kick: 0.0,
+            last_snare: 0.0,
             last_drop: 0.0,
+            last_since: f32::INFINITY,
             scattered: None,
             reformed: f32::NEG_INFINITY,
+            landed: f32::NEG_INFINITY,
+            eye: [0.0, 0.0, 4.3],
+            forward: [0.0, 0.0, -1.0],
+            burst: [0.0; 3],
             stream_clock: seed * 40.0,
+            push: 0.0,
+            lunge: 0.0,
+            snares: 0,
+            twist: 0.0,
+            swap: 0.0,
+            spin: seed * 6.0,
         }
     }
 
@@ -122,6 +295,8 @@ impl Choreography {
         let step = 1 + self.next_random() % (SHAPES - 1);
         self.from = self.to;
         self.to = (self.to + step) % SHAPES;
+        self.from_vantage = self.to_vantage;
+        self.to_vantage = (self.next_random() >> 8) as f32 / 16_777_216.0;
         self.changed = time;
         self.morph = morph;
         self.bars_on = 0;
@@ -156,15 +331,24 @@ impl Choreography {
         let new_beat = self.beat.is_some_and(|last| beat > last);
         self.beat = Some(beat);
 
-        // The drop: blown apart now, back together a beat or two later.
-        let dropped = music.drop - self.last_drop > DROP_RISE;
+        // The drop, or a big landing of the plan: blown apart now, back
+        // together a beat or two later.
+        let parts = &music.parts;
+        let cue = &parts.cue;
+        let planned = cue.since < self.last_since && cue.since < 0.1 && cue.landed >= BIG_LANDING;
+        self.last_since = cue.since;
+        let dropped = music.drop - self.last_drop > DROP_RISE || planned;
         self.last_drop = music.drop;
         let mut blast = 0.0;
-        let mut heat = 0.0;
-        if dropped {
+        if dropped && self.scattered.is_none() {
             self.scattered = Some(time);
-            blast += 2.2;
-            heat = 0.1;
+            self.landed = time;
+            self.burst = [
+                self.eye[0] + BURST_AHEAD * self.forward[0],
+                self.eye[1] + BURST_AHEAD * self.forward[1],
+                self.eye[2] + BURST_AHEAD * self.forward[2],
+            ];
+            blast += 16.0;
         }
         // Without a beat (none counted for a while), the clock stands in
         // for the downbeats.
@@ -191,30 +375,89 @@ impl Choreography {
             self.change(time, MORPH_SECONDS);
         }
 
-        // Each kick blows the shape outward.
+        // Each kick blows the flock outward and pushes the camera in.
         let rise = music.kick - self.last_kick;
         self.last_kick = music.kick;
         if rise > KICK_RISE {
-            blast += rise * (0.35 + 0.55 * music.energy);
-            heat = f32::max(heat, 0.35 * rise);
+            blast += rise * (0.7 + 1.2 * music.energy);
+            self.push = (self.push + rise).min(1.5);
         }
+        self.push *= (-dt * 7.0).exp();
+        // Each snare twists the shape a step, the other color leading.
+        if parts.snare - self.last_snare > SNARE_RISE {
+            self.snares += 1;
+        }
+        self.last_snare = parts.snare;
+        let follow = 1.0 - (-dt * 16.0).exp();
+        self.twist += (self.snares as f32 * SNARE_TWIST - self.twist) * follow;
+        self.swap += ((self.snares % 2) as f32 - self.swap) * follow;
+
+        // A build tightens: the flock squeezes in and spins faster, the
+        // camera creeps in and narrows; in its last beat it squeezes to a
+        // core and the camera draws back to frame it, and the landing
+        // throws the camera back with the lens punched wide.
+        let building = cue.until < super::cues::FAR;
+        let tight = f32::max(music.tension, if building { cue.build } else { 0.0 });
+        let tight = tight.powf(1.5);
+        let rush = if building {
+            (1.0 - cue.until / music.beat_seconds.max(0.1)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.lunge = f32::max(rush * rush, self.lunge * (-dt * 3.0).exp());
+        let land = (-(time - self.landed).max(0.0) * 2.2).exp();
+        self.spin += dt * (0.15 + 0.3 * music.energy + 2.2 * tight);
 
         let scatter = if self.scattered.is_some() { 1.0 } else { 0.0 };
         let snap = (-(time - self.reformed).max(0.0) * 2.5).exp();
         let morph = ((time - self.changed) / self.morph).clamp(0.0, 1.0);
-        let parts = &music.parts;
-        // Apart, a soft spring holds each particle on its place in the
-        // burst (`swarm_targets.glsl`), loose enough that the blast carries
-        // it past and it swings back: the picture full of streaks.
+        // Apart, a spring holds each particle on its place on the swelling
+        // burst (`swarm_targets.glsl`), damped enough that the shockwave
+        // grows as one crisp shell rather than overshooting into a haze.
         let pull = if scatter > 0.0 {
             30.0
         } else {
             20.0 * (1.0 + 5.0 * snap)
         };
-        let swirl = 0.05 + 0.5 * parts.snare + 0.25 * parts.fill + 0.3 * scatter;
-        let drag = if scatter > 0.0 { 1.8 } else { 4.2 + 8.0 * snap };
+        let swirl =
+            (0.25 + 1.2 * parts.snare + 0.5 * parts.fill) * (1.0 - 0.8 * tight) + 1.0 * scatter;
+        let drag = if scatter > 0.0 { 6.0 } else { 4.2 + 8.0 * snap };
         self.stream_clock += dt * (0.5 + 0.7 * music.energy);
-        let keep = 0.8 + 0.08 * scatter;
+        let keep = 0.7 + 0.08 * scatter;
+
+        // The camera: the two shapes' vantages, eased, then the music's
+        // moves on top.
+        let side = if section.unwrap_or(0) % 2 == 1 {
+            -1.0
+        } else {
+            1.0
+        };
+        let a = rig(self.from, music.beats, side, self.from_vantage);
+        let b = rig(self.to, music.beats, side, self.to_vantage);
+        let ease = smooth(morph);
+        let mut eye = mix3(a.eye, b.eye, ease);
+        let look = mix3(a.look, b.look, ease);
+        let roll = a.roll + (b.roll - a.roll) * ease + 0.3 * land * side;
+        let mut focal = a.focal + (b.focal - a.focal) * ease;
+        let toward = sub(look, eye);
+        let dolly =
+            0.06 * self.push + 0.15 * tight * (1.0 - rush) - 0.12 * self.lunge - 0.15 * land;
+        eye = mix3(eye, look, dolly);
+        focal *=
+            (1.0 - 0.07 * self.push) * (1.0 + 0.25 * tight * (1.0 - rush)) * (1.0 - 0.2 * land);
+        let forward = normalized(toward);
+        let flat_right = normalized(cross(forward, [0.0, 1.0, 0.0]));
+        let flat_up = cross(flat_right, forward);
+        let (s, c) = roll.sin_cos();
+        let right = [
+            flat_right[0] * c + flat_up[0] * s,
+            flat_right[1] * c + flat_up[1] * s,
+            flat_right[2] * c + flat_up[2] * s,
+        ];
+        let up = cross(right, forward);
+        self.eye = eye;
+        self.forward = forward;
+
         Cues {
             form: [
                 self.from as f32,
@@ -224,16 +467,49 @@ impl Choreography {
             ],
             forces: Forces {
                 force: [pull, swirl, drag, dt],
-                blast: [0.0, 0.0, blast, heat],
+                // Apart, everything flies from the shockwave's middle;
+                // together, a kick's blast from the shape's.
+                blast: if self.scattered.is_some() {
+                    [self.burst[0], self.burst[1], self.burst[2], blast]
+                } else {
+                    [0.0, 0.0, 0.0, blast]
+                },
                 stream: [
                     self.stream_clock,
-                    (parts.melody - 0.5) * 0.35,
+                    (parts.melody - 0.5) * 1.6,
                     parts.lead,
-                    0.09,
+                    0.5,
                 ],
+            },
+            moves: [
+                self.twist,
+                self.swap,
+                (0.6 * tight * (1.0 - rush) + 0.85 * rush).min(0.9),
+                self.spin,
+            ],
+            camera: Camera {
+                eye: [eye[0], eye[1], eye[2], focal],
+                right: [right[0], right[1], right[2], 0.0],
+                up: [up[0], up[1], up[2], 0.0],
+                forward: [forward[0], forward[1], forward[2], 0.0],
             },
             trail: keep.powf(dt * 60.0),
         }
+    }
+}
+
+/// Sets this frame's moves on a program: the shapes, the camera, and the
+/// stream (any the program reads).
+unsafe fn set_cues(gl: &Gl, program: &Program, cues: &Cues) {
+    unsafe {
+        set_vec4(gl, program, "uSwarmForm", cues.form);
+        set_vec4(gl, program, "uSwarmMove", cues.moves);
+        set_vec4(gl, program, "uSwarmStream", cues.forces.stream);
+        set_vec4(gl, program, "uSwarmBlast", cues.forces.blast);
+        set_vec4(gl, program, "uSwarmEye", cues.camera.eye);
+        set_vec4(gl, program, "uSwarmRight", cues.camera.right);
+        set_vec4(gl, program, "uSwarmUp", cues.camera.up);
+        set_vec4(gl, program, "uSwarmForward", cues.camera.forward);
     }
 }
 
@@ -244,7 +520,7 @@ pub struct Swarm {
     choreography: Choreography,
     /// The look the swarm is drawing; a new one starts it over.
     seed: Option<f32>,
-    trail: f32,
+    cues: Option<Cues>,
 }
 
 impl Swarm {
@@ -261,7 +537,9 @@ impl Swarm {
                 &vertex,
                 &particles::formation_source(include_str!("shaders/swarm_targets.glsl")),
             )?;
-            let Some(particles) = Particles::new(gl, compile, particles::SIDE) else {
+            let Some(particles) =
+                Particles::new(gl, compile, particles::SIDE, particles::FILM_SIDE)
+            else {
                 use glow::HasContext;
                 gl.delete_program(targets.program);
                 return None;
@@ -271,7 +549,7 @@ impl Swarm {
                 targets,
                 choreography: Choreography::new(0.0),
                 seed: None,
-                trail: 0.8,
+                cues: None,
             })
         }
     }
@@ -297,24 +575,26 @@ impl Swarm {
             let cues = self
                 .choreography
                 .step(music, music.section.map(|section| section.index));
-            self.trail = cues.trail;
+            self.cues = Some(cues);
             let form = |program: &Program| {
                 prepare(program);
-                super::gpu::set_vec4(gl, program, "uSwarmForm", cues.form);
-                super::gpu::set_vec4(gl, program, "uSwarmStream", cues.forces.stream);
+                set_cues(gl, program, &cues);
             };
             self.particles.form(gl, &self.targets, &form);
             self.particles.step(gl, &cues.forces, prepare);
         }
     }
 
-    /// The scene's own pass: how long its trails last.
+    /// The scene's own pass: how long its trails last, and the camera.
     ///
     /// # Safety
     /// Needs the GL context current, with `program` in use.
     pub unsafe fn bind(&self, gl: &Gl, program: &Program) {
         unsafe {
-            set_f32(gl, program, "uSwarmTrail", self.trail);
+            if let Some(cues) = &self.cues {
+                set_f32(gl, program, "uSwarmTrail", cues.trail);
+                set_cues(gl, program, cues);
+            }
         }
     }
 
@@ -324,10 +604,16 @@ impl Swarm {
     /// Needs the GL context current, inside the renderer's saved state.
     pub unsafe fn after(&self, gl: &Gl, target: &Target, prepare: &Prepare<'_>) {
         unsafe {
+            let Some(cues) = self.cues else { return };
             // Sized for 612 rows (the scene at 85% of 720p), larger or
-            // smaller with the scene.
-            let size = 2.6 * target.height as f32 / 612.0;
-            self.particles.draw(gl, target, size, 0.55, prepare);
+            // smaller with the scene; as bright in all, however many.
+            let size = 2.4 * target.height as f32 / 612.0;
+            let gain = 0.55 * 32_768.0 / self.particles.count() as f32;
+            let draw = |program: &Program| {
+                prepare(program);
+                set_cues(gl, program, &cues);
+            };
+            self.particles.draw(gl, target, size, gain, &draw);
         }
     }
 
@@ -474,7 +760,7 @@ mod tests {
                 .expect("no frame")
         };
         let landed = at(10.0);
-        assert!(landed.forces.blast[2] > 2.0, "{landed:?}");
+        assert!(landed.forces.blast[3] > 2.0, "{landed:?}");
         assert_eq!(landed.form[3], 1.0);
         assert!(
             landed.forces.force[0] < 40.0,
@@ -501,7 +787,7 @@ mod tests {
         });
         let blasts = frames
             .iter()
-            .filter(|(_, cues)| cues.forces.blast[2] > 0.0)
+            .filter(|(_, cues)| cues.forces.blast[3] > 0.0)
             .count();
         // Four beats in two seconds, the first on the first frame.
         assert_eq!(blasts, 4);

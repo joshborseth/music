@@ -1,9 +1,10 @@
 /*
- * The cover's palette, as the TV's `look.rs` makes it: the cover's two or
- * three real hues in OKLCH, completed to four with harmonies, each pushed
- * to its hue's most vivid color; a hot near-white and a deep shadow; and
- * how the music moves them each frame (`paint`). Keep the two in step:
- * `look.rs`'s `the_palette_matches_the_lab` checks numbers this gives.
+ * The cover's palette, as the TV's `look.rs` makes it: real cover swatches
+ * extracted in OKLCH (including true silver/chrome/charcoal neutrals on
+ * monochrome or sparse-accent covers), with subtle luminance, contrast, and
+ * tiny harmony breathing from the music (`paint`). Never invents off-cover
+ * neon or complementary hues. Keep in lockstep with `look.rs`
+ * (`the_palette_matches_the_lab`).
  */
 
 export type Rgb = [number, number, number]
@@ -14,31 +15,27 @@ const JOSHIFY: [Rgb, Rgb] = [
   [0.15, 0.85, 0.95],
 ]
 const BUCKETS = 36
-const GREY_CHROMA = 0.03
-const FULL_CHROMA = 0.08
-const DARKEST = 0.25
-const APART = 6
-const SECOND_SHARE = 0.15
-const VIVID_SHARE = 0.04
-const COLORED_SHARE = 0.01
-const LIGHTEST = 0.9
-const DARKEST_VIVID = 0.55
-const HOT: [number, number] = [0.93, 0.07]
-const DEEP: [number, number] = [0.22, 0.1]
-const DEEP_LEAN = 0.35
-const COOL = 270 / 360
-const SHADOW = 300 / 360
-const NEON = [355, 200, 135, 305, 50, 265]
-const SCHEMES: ReadonlyArray<[number, number, number]> = [
-  [55, 180, -35],
-  [150, 210, 40],
-  [-50, 30, 165],
-]
+const GREY_CHROMA = 0.025
+const FULL_CHROMA = 0.07
+const DARKEST = 0.12
+const APART = 4
+const SECOND_SHARE = 0.1
+const VIVID_SHARE = 0.015
+const COLORED_SHARE = 0.008
+const NEUTRAL_CHROMA = 0.03
+const NEUTRAL_BRIGHT = 0.65
+const MAX_NEUTRAL_CHROMA = 0.015
+const MAX_TURN = 8 / 360
+const MINOR_COOL = 4 / 360
 
-/** Hues in turns: the anchor, the second, two accents; the deep's hue. */
+/** A color in OKLCH: [lightness, chroma, hue in turns]. */
+export type Oklch = [number, number, number]
+
+/** Real cover swatches in OKLCH plus deep shadow and hot highlight. */
 export interface Palette {
-  readonly hues: [number, number, number, number]
-  readonly deep: number
+  readonly swatches: [Oklch, Oklch, Oklch, Oklch]
+  readonly deep: Oklch
+  readonly hot: Oklch
 }
 
 /** What the music does to the palette: the TV's `look::Mood`. */
@@ -61,23 +58,18 @@ export interface Painted {
 
 const rem1 = (x: number): number => ((x % 1) + 1) % 1
 
-/** The TV's `motion::hash`. */
-const hash = (input: number): number => {
-  let x = input >>> 0
-  x ^= x >>> 16
-  x = Math.imul(x, 0x7feb352d)
-  x ^= x >>> 15
-  x = Math.imul(x, 0x846ca68b)
-  x ^= x >>> 16
-  return x >>> 0
-}
+const clamp = (x: number, lo: number, hi: number): number =>
+  Math.min(hi, Math.max(lo, x))
 
 const smoothstep = (from: number, to: number, x: number): number => {
-  const t = Math.min(1, Math.max(0, (x - from) / (to - from)))
+  const t = clamp((x - from) / (to - from), 0, 1)
   return t * t * (3 - 2 * t)
 }
 
-const toward = (hue: number, to: number): number => rem1(to - hue + 0.5) - 0.5
+const isGold = (hue: number): boolean => {
+  const deg = rem1(hue) * 360
+  return deg >= 60 && deg <= 115
+}
 
 const linearOf = (l: number, c: number, hue: number): Rgb => {
   const a = c * Math.cos(hue * TAU)
@@ -107,32 +99,15 @@ const maxChroma = (l: number, hue: number): number => {
   return low
 }
 
-/** Where each hue is most vivid, every 5° (`target_lightness` in look.rs). */
-const LIGHTNESS: ReadonlyArray<number> = Array.from(
-  { length: 72 },
-  (_, index) => {
-    const h = index / 72
-    let best = [0, 0.5]
-    for (let step = 0; step < 70; step++) {
-      const l = 0.3 + step * 0.01
-      const c = maxChroma(l, h)
-      if (c > (best[0] ?? 0)) best = [c, l]
-    }
-    return Math.min(LIGHTEST, Math.max(DARKEST_VIVID, best[1] ?? 0.5))
-  },
-)
-const targetLightness = (hue: number): number => {
-  const table = LIGHTNESS
-  const at = rem1(hue) * 72
-  const index = Math.min(71, Math.floor(at))
-  const f = at - index
-  const here = table[index] ?? 0.7
-  return here + ((table[(index + 1) % 72] ?? here) - here) * f
+const clampSwatch = (l: number, c: number, hue: number): Oklch => {
+  const clampedL = clamp(l, 0.32, 0.93)
+  const h = rem1(hue)
+  return [clampedL, Math.min(c, maxChroma(clampedL, h)), h]
 }
 
 const fromOklch = (l: number, c: number, hue: number): Rgb => {
   const encoded = (channel: number) => {
-    const x = Math.min(1, Math.max(0, channel))
+    const x = clamp(channel, 0, 1)
     return x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055
   }
   const [r, g, b] = linearOf(l, c, hue)
@@ -153,51 +128,109 @@ const oklab = (rgb: Rgb): Rgb => {
   ]
 }
 
-const hueOf = (rgb: Rgb): number => {
-  const [, a, b] = oklab(rgb)
-  return rem1(Math.atan2(b, a) / TAU)
+const oklchOf = (rgb: Rgb): Oklch => {
+  const [l, a, b] = oklab(rgb)
+  return [
+    l,
+    Math.hypot(a, b),
+    a === 0 && b === 0 ? 0 : rem1(Math.atan2(b, a) / TAU),
+  ]
 }
 
-const fromHues = (found: ReadonlyArray<number>, seed: number): Palette => {
-  const anchor = found[0] ?? 0
-  const hues = found.slice(0, 4)
-  if (hues.length === 1) {
-    const scheme = SCHEMES[seed % SCHEMES.length] ?? [55, 180, -35]
-    const way = ((seed >>> 4) & 1) === 0 ? 1 : -1
-    for (const degrees of scheme)
-      hues.push(rem1(anchor + (way * degrees) / 360))
+const fromReal = (
+  real: ReadonlyArray<Oklch>,
+  neutralShare: number,
+  brightNeutralL: number,
+  nh: number,
+  nc: number,
+): Palette => {
+  const s0 = real[0] ?? [0.7, 0.15, 0.4]
+  const [l0, c0, h0] = s0
+  let swatches: [Oklch, Oklch, Oklch, Oklch]
+  if (real.length === 1) {
+    const hDeep = h0 - (isGold(h0) ? 12 / 360 : 10 / 360)
+    if (neutralShare > 0.75) {
+      swatches = [
+        s0,
+        [clamp(brightNeutralL, 0.8, 0.94), Math.min(nc, 0.015), nh],
+        [0.58, Math.min(nc, 0.015), nh],
+        clampSwatch(clamp(l0 * 0.82, 0.42, 0.76), c0 * 0.92, hDeep),
+      ]
+    } else if (neutralShare > 0.4) {
+      swatches = [
+        s0,
+        [clamp(brightNeutralL, 0.78, 0.93), Math.min(c0 * 0.12, 0.025), h0],
+        clampSwatch(clamp(l0 * 0.72, 0.36, 0.68), c0 * 0.92, hDeep),
+        clampSwatch(clamp(l0 * 1.12, 0.72, 0.92), c0 * 0.75, h0 + 8 / 360),
+      ]
+    } else {
+      swatches = [
+        s0,
+        clampSwatch(clamp(l0 * 1.12, 0.72, 0.91), c0 * 0.8, h0 + 10 / 360),
+        clampSwatch(clamp(l0 * 0.74, 0.38, 0.68), c0 * 0.95, hDeep),
+        clampSwatch(clamp(l0 * 0.9, 0.54, 0.8), c0 * 0.65, h0 + 4 / 360),
+      ]
+    }
+  } else if (real.length === 2) {
+    const s1 = real[1] ?? s0
+    const [l1, c1, h1] = s1
+    const h1Deep = h1 - (isGold(h1) ? 12 / 360 : 10 / 360)
+    swatches = [
+      s0,
+      s1,
+      neutralShare > 0.25
+        ? [clamp(brightNeutralL, 0.78, 0.92), 0.018, nh]
+        : clampSwatch(clamp(l0 * 1.12, 0.72, 0.91), c0 * 0.78, h0 + 8 / 360),
+      clampSwatch(clamp(l1 * 0.74, 0.38, 0.68), c1 * 0.92, h1Deep),
+    ]
+  } else if (real.length === 3) {
+    const s1 = real[1] ?? s0
+    const s2 = real[2] ?? s0
+    swatches = [
+      s0,
+      s1,
+      s2,
+      neutralShare > 0.2
+        ? [clamp(brightNeutralL, 0.78, 0.92), 0.018, nh]
+        : clampSwatch(clamp(l0 * 1.12, 0.72, 0.91), c0 * 0.78, h0 + 8 / 360),
+    ]
+  } else {
+    swatches = [s0, real[1] ?? s0, real[2] ?? s0, real[3] ?? s0]
   }
-  while (hues.length < 4) {
-    const sorted = [...hues].sort((x, y) => x - y)
-    let widest = -1
-    let at = 0
-    sorted.forEach((hue, index) => {
-      const next = sorted[(index + 1) % sorted.length] ?? hue
-      let gap = rem1(next - hue)
-      if (gap === 0) gap = 1
-      if (gap > widest) {
-        widest = gap
-        at = hue + gap / 2
-      }
-    })
-    hues.push(rem1(at))
-  }
+  const deepC =
+    neutralShare > 0.75 ? Math.min(nc, 0.015) : Math.min(c0 * 0.28, 0.04)
+  const deepH = neutralShare > 0.75 ? nh : h0
+  // The hot white is the cover's own white where it has one, and only a
+  // breath of the anchor where it has none.
+  const hot: Oklch =
+    neutralShare > 0.2
+      ? [0.97, Math.min(nc, 0.008), nh]
+      : [0.96, Math.min(c0 * 0.05, 0.008), h0]
   return {
-    hues: [hues[0] ?? 0, hues[1] ?? 0, hues[2] ?? 0, hues[3] ?? 0],
-    deep: rem1(anchor + DEEP_LEAN * toward(anchor, COOL)),
+    swatches,
+    deep: [0.11, deepC, deepH],
+    hot,
   }
 }
 
 /** Joshify's green and teal, completed: the palette without a cover. */
-export const joshifyPalette = (): Palette => fromHues(JOSHIFY.map(hueOf), 0)
+export const joshifyPalette = (): Palette =>
+  fromReal(JOSHIFY.map(oklchOf), 0, 0.88, 0, 0)
 
 /** The palette of a cover's RGBA bytes: the TV's `Palette::of`. */
 export const paletteOf = (pixels: Uint8ClampedArray | Uint8Array): Palette => {
   const area = new Array<number>(BUCKETS).fill(0)
   const vivid = new Array<number>(BUCKETS).fill(0)
+  const sumW = new Array<number>(BUCKETS).fill(0)
+  const sumL = new Array<number>(BUCKETS).fill(0)
+  const sumC = new Array<number>(BUCKETS).fill(0)
   const wayX = new Array<number>(BUCKETS).fill(0)
   const wayY = new Array<number>(BUCKETS).fill(0)
-  let light = 0
+  let neutralCount = 0
+  let neutralA = 0
+  let neutralB = 0
+  let brightSum = 0
+  let brightCount = 0
   const count = Math.max(1, pixels.length / 4)
   for (let i = 0; i < pixels.length; i += 4) {
     const [l, a, b] = oklab([
@@ -205,39 +238,83 @@ export const paletteOf = (pixels: Uint8ClampedArray | Uint8Array): Palette => {
       (pixels[i + 1] ?? 0) / 255,
       (pixels[i + 2] ?? 0) / 255,
     ])
-    light += l
     const chroma = Math.hypot(a, b)
+    if (chroma < NEUTRAL_CHROMA) {
+      neutralCount += 1
+      neutralA += a
+      neutralB += b
+      if (l > NEUTRAL_BRIGHT) {
+        brightSum += l
+        brightCount += 1
+      }
+    }
     if (chroma < GREY_CHROMA || l < DARKEST) continue
     const hue = rem1(Math.atan2(b, a) / TAU)
     const bucket = Math.min(BUCKETS - 1, Math.floor(hue * BUCKETS))
     const weight =
       smoothstep(GREY_CHROMA, FULL_CHROMA, chroma) * (0.5 + 2.5 * chroma)
+    const vividW = weight * chroma * chroma
     area[bucket] = (area[bucket] ?? 0) + weight
-    vivid[bucket] = (vivid[bucket] ?? 0) + weight * chroma * chroma
+    vivid[bucket] = (vivid[bucket] ?? 0) + vividW
+    sumW[bucket] = (sumW[bucket] ?? 0) + vividW
+    sumL[bucket] = (sumL[bucket] ?? 0) + l * vividW
+    sumC[bucket] = (sumC[bucket] ?? 0) + chroma * vividW
     wayX[bucket] = (wayX[bucket] ?? 0) + (a / chroma) * weight
     wayY[bucket] = (wayY[bucket] ?? 0) + (b / chroma) * weight
   }
+  const neutralShare = neutralCount / count
+  const brightNeutralL = brightCount > 0 ? brightSum / brightCount : 0.88
+  const na = neutralCount > 0 ? neutralA / neutralCount : 0
+  const nb = neutralCount > 0 ? neutralB / neutralCount : 0
+  const ncRaw = Math.hypot(na, nb)
+  const nh = ncRaw < 1e-4 ? 0 : rem1(Math.atan2(nb, na) / TAU)
+  const nc = Math.min(ncRaw, MAX_NEUTRAL_CHROMA)
+
+  const total = area.reduce((sum, w) => sum + w, 0)
+  if (total < count * COLORED_SHARE) {
+    return {
+      swatches: [
+        [0.88, Math.min(nc, 0.012), nh],
+        [0.66, Math.min(nc, 0.016), nh],
+        [0.42, Math.min(nc, 0.014), nh],
+        [0.95, Math.min(nc, 0.008), nh],
+      ],
+      deep: [0.11, Math.min(nc, 0.01), nh],
+      hot: [0.96, Math.min(nc, 0.008), nh],
+    }
+  }
+
   const around = (center: number) =>
     [0, 1, 2].map(step => (center + BUCKETS - 1 + step) % BUCKETS)
   const run = (weights: ReadonlyArray<number>, center: number) =>
     around(center).reduce((sum, b) => sum + (weights[b] ?? 0), 0)
   let lead = 0
   for (let b = 1; b < BUCKETS; b++) if (run(area, b) > run(area, lead)) lead = b
-  const seed = hash(Math.floor((light / count) * 64) * 64 + lead)
-  const total = area.reduce((sum, w) => sum + w, 0)
-  if (total < count * COLORED_SHARE) {
-    const neon = (NEON[seed % NEON.length] ?? 0) / 360
-    return fromHues([neon], seed >>> 8)
-  }
-  const mean = (center: number) => {
+
+  const cluster = (center: number): Oklch => {
+    let w = 0
+    let lSum = 0
+    let cSum = 0
     let x = 0
     let y = 0
     for (const b of around(center)) {
+      w += sumW[b] ?? 0
+      lSum += sumL[b] ?? 0
+      cSum += sumC[b] ?? 0
       x += wayX[b] ?? 0
       y += wayY[b] ?? 0
     }
-    return rem1(Math.atan2(y, x) / TAU)
+    const denom = Math.max(w, 1e-6)
+    const covL = lSum / denom
+    const covC = cSum / denom
+    const covH = rem1(Math.atan2(y, x) / TAU)
+    const l = clamp(covL, 0.45, 0.86)
+    const refL = clamp(covL, 0.32, 0.9)
+    const relC = clamp(covC / Math.max(maxChroma(refL, covH), 0.02), 0, 1)
+    const c = maxChroma(l, covH) * clamp(relC ** 0.72, 0.2, 0.95)
+    return [l, c, covH]
   }
+
   const chosen = [lead]
   const free = (b: number) =>
     chosen.every(c => {
@@ -263,63 +340,66 @@ export const paletteOf = (pixels: Uint8ClampedArray | Uint8Array): Palette => {
   if (second !== undefined) chosen.push(second)
   const vividest = pick(vivid, VIVID_SHARE)
   if (vividest !== undefined) chosen.push(vividest)
-  if (chosen.length < 3) {
-    const third = pick(area, SECOND_SHARE)
-    if (third !== undefined) chosen.push(third)
+  if (chosen.length < 4) {
+    const fourth = pick(area, SECOND_SHARE) ?? pick(vivid, VIVID_SHARE)
+    if (fourth !== undefined) chosen.push(fourth)
   }
-  return fromHues(chosen.map(mean), seed >>> 8)
+  return fromReal(chosen.map(cluster), neutralShare, brightNeutralL, nh, nc)
 }
 
 /** The colors for this frame of music: the TV's `Palette::paint`. */
 export const paint = (palette: Palette, mood: Mood): Painted => {
-  const moved = (hue: number) => {
-    const turned = hue + mood.turn
-    // A few degrees at most (`MINOR_COOL` in look.rs).
-    const cool = Math.max(
-      -7 / 360,
-      Math.min(7 / 360, 0.15 * toward(turned, COOL)),
-    )
-    return rem1(turned + mood.minor * cool)
+  const turn = clamp(mood.turn, -MAX_TURN, MAX_TURN)
+  const minorCool = -MINOR_COOL * mood.minor
+  const moved = (hue: number) => rem1(hue + turn + minorCool)
+  const lighter = 1 - 0.06 * mood.minor + 0.06 * mood.chordChange
+  const chromaScale = 0.92 + 0.1 * clamp(mood.intensity, 0, 1)
+  const paintSwatch = ([l, c, h]: Oklch): Rgb => {
+    const hue = moved(h)
+    const outL = clamp(l * lighter, 0.05, 0.97)
+    const outC =
+      c <= 0.025 ? c : Math.min(c * chromaScale, maxChroma(outL, hue))
+    return fromOklch(outL, outC, hue)
   }
-  const lighter = 1 - 0.07 * mood.minor + 0.05 * mood.chordChange
-  const vividness = 0.9 + 0.1 * Math.min(1, Math.max(0, mood.intensity))
-  const color = (hue: number): Rgb => {
-    const h = moved(hue)
-    const l = Math.min(0.97, targetLightness(h) * lighter)
-    return fromOklch(l, maxChroma(l, h) * vividness, h)
-  }
-  const fixed = ([l, c]: [number, number], hue: number): Rgb => {
-    const h = moved(hue)
-    return fromOklch(l, Math.min(c, maxChroma(l, h)), h)
+  const fixed = ([l, c, h]: Oklch): Rgb => {
+    const hue = moved(h)
+    return fromOklch(l, Math.min(c, maxChroma(l, hue)), hue)
   }
   const [a, d, e, f] = [
-    color(palette.hues[0]),
-    color(palette.hues[1]),
-    color(palette.hues[2]),
-    color(palette.hues[3]),
+    paintSwatch(palette.swatches[0]),
+    paintSwatch(palette.swatches[1]),
+    paintSwatch(palette.swatches[2]),
+    paintSwatch(palette.swatches[3]),
   ]
-  // The anchor's shades lean toward violet as they deepen.
-  const shade = (depth: number, lean: number): Rgb => {
-    const moved0 = moved(palette.hues[0])
-    const h = rem1(moved0 + lean * toward(moved0, SHADOW))
-    const l = targetLightness(h) * lighter * depth
-    return fromOklch(l, maxChroma(l, h) * vividness, h)
+  const shade = (depth: number, goldShift: number): Rgb => {
+    const [l0, c0, h0] = palette.swatches[0]
+    const shift = isGold(h0) ? goldShift : goldShift * 0.35
+    const hue = moved(h0 + shift)
+    const outL = clamp(l0 * lighter * depth, 0.08, 0.95)
+    const outC =
+      c0 <= 0.025
+        ? c0
+        : Math.min(
+            c0 * chromaScale * (0.85 + 0.15 * depth),
+            maxChroma(outL, hue),
+          )
+    return fromOklch(outL, outC, hue)
   }
   const from = (index: number) =>
-    rem1((palette.hues[index] ?? 0) - palette.hues[0])
+    rem1((palette.swatches[index]?.[2] ?? 0) - palette.swatches[0][2])
   const order = [1, 2, 3].sort((x, y) => from(x) - from(y))
   const all = [a, d, e, f]
   return {
     anchor: a,
     named: [
       ['uColorA', a],
-      ['uColorB', shade(0.8, 0.2)],
-      ['uColorC', shade(0.6, 0.45)],
+      ['uColorB', shade(0.78, -8 / 360)],
+      ['uColorC', shade(0.56, -15 / 360)],
       ['uColorD', d],
       ['uColorE', e],
       ['uColorF', f],
-      ['uColorHot', fixed(HOT, palette.hues[0])],
-      ['uColorDeep', fixed(DEEP, palette.deep)],
+      ['uColorHot', fixed(palette.hot)],
+      ['uColorDeep', fixed(palette.deep)],
     ],
     ring: [
       a,
@@ -327,6 +407,6 @@ export const paint = (palette: Palette, mood: Mood): Painted => {
       all[order[1] ?? 2] ?? e,
       all[order[2] ?? 3] ?? f,
     ],
-    shift: rem1(0.005 * mood.drive + mood.turn),
+    shift: rem1(0.005 * mood.drive + turn),
   }
 }

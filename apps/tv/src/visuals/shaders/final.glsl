@@ -1,8 +1,8 @@
 // THE PICTURE: the scene, its glow, and the camera tricks that tie it all
 // to the music: a punch in on the kick, the light lifting with it, a shake
 // and the light closing in as a drop builds, a flash in the cover's color
-// and split colors when it lands. Then the grade (saturation, and a
-// filmic curve whose highlights burn white-hot), the vignette, and what
+// when it lands. Then the grade (saturation, and a filmic curve whose
+// highlights burn white-hot), the vignette, and what
 // the app's words need, which the UI would otherwise paint as full-screen
 // layers on top (`ui/app.slint`, NOW PLAYING, draws them only without
 // visuals). The picture is never dimmed as a whole: only where words are
@@ -18,12 +18,14 @@
 // THE MOMENTS. While one scene takes over from another, the old one has
 // stopped drawing and its last frame waits, frozen, in `uSceneB`; the new
 // one draws into `uSceneA` every frame, and this pass destroys the frozen
-// frame to show it (over `uMix`, transition.rs): it shatters
-// into shards flying at the camera, melts away in drips, rushes past the
-// camera through a hole that opens in it, is dragged along the new scene's
-// shapes until it smears (a datamosh), or is swept away by an edge in the
-// cover's color. The beat before a build's landing the dark closes in to a
-// point (`uCueInhale`).
+// frame to show it (over `uMix`, transition.rs), in a beat or a beat and a
+// half, most of it in the first instant: it shatters into shards flying
+// past the camera, tears away in drips, rushes past the camera through a
+// hole that opens in it, is dragged along the new scene's shapes until it
+// smears (a datamosh), or is swept off by a blade of light in a whip pan.
+// Each change reads the new scene itself, pushed in a little as it comes.
+// The beat before a build's landing the dark closes in to a point
+// (`uCueInhale`).
 //
 // Each change is its own program, this file compiled with `TRANSITION`
 // defined as its number (1 shatter, 2 melt, 3 zoom through, 4 datamosh,
@@ -98,24 +100,27 @@ vec3 frozen(highp vec2 uv) {
 #if TRANSITION == 1
 // SHATTER: the frozen frame breaks like glass struck in the middle, into
 // shards (Voronoi cells, their points from the noise texture) small at the
-// strike and larger outward, which fly at the camera: the whole sheet
-// rushes closer while each shard drifts, turns, and tilts its own way,
-// lit along its edges in the cover's color, and drops away, the middle
-// first, showing the new scene behind through the widening cracks. Most of
-// it happens at once, on the beat, then slows.
+// strike and larger outward, which fly past the camera: the whole sheet
+// rushes closer while each shard drifts, turns, and tilts its own way, lit
+// along its edges in the cover's color and its hot white, and drops away,
+// the middle first. Most of it happens in the first instant, then slows
+// (a cubic ease out), and the last shard is gone at 0.88 of the change.
+// The new scene behind punches in from a little farther away.
 //
 // The two shards nearest each place were worked out once for the change
 // (`shards.glsl`, `uShards`), so each pixel here reads them instead of
-// searching four: the sheet coming closer only reads them nearer the
-// middle. Which of the two is nearer, and the edge between them, are
-// worked out here, so the cracks stay sharp.
+// searching four. Which of the two is nearer, and the edge between them,
+// are worked out here, so the cracks stay sharp.
 uniform sampler2D uShards;
-vec3 shatter(vec3 fresh, highp vec2 uv, float t) {
+vec3 shatter(highp vec2 uv, float t) {
   highp vec2 aspect = vec2(uRes.x / uRes.y, 1.0);
-  float fast = 1.0 - (1.0 - t) * (1.0 - t);
-  // The whole sheet flies at the camera; the shards spread with it.
-  float zoom = 1.0 + 2.4 * fast * fast;
-  highp vec2 at = 0.5 + (uv - 0.5) / zoom;
+  float inv = 1.0 - t;
+  float fast = 1.0 - inv * inv * inv;
+  highp vec2 c = uv - 0.5;
+  vec3 fresh = live(c * mix(0.78, 1.0, fast) + 0.5);
+  if (t >= 0.88) return fresh;
+  float zoom = 1.0 + 4.8 * fast * fast;
+  highp vec2 at = 0.5 + c / zoom;
   highp vec2 g = toShards((at - 0.5) * aspect);
   ivec2 size = textureSize(uShards, 0);
   ivec2 texel = clamp(ivec2(at * vec2(size)), ivec2(0), size - 1);
@@ -124,172 +129,178 @@ vec3 shatter(vec3 fresh, highp vec2 uv, float t) {
   vec4 first = shard(cells.xy, shift);
   vec4 other = shard(cells.zw, shift);
   // Each shard's point drifts its own way as it goes.
-  float drift = 0.24 * fast;
+  float drift = 0.42 * fast;
   highp vec2 firstAt = cells.xy + 0.2 + 0.6 * first.rg + (first.gr - 0.5) * drift;
   highp vec2 otherAt = cells.zw + 0.2 + 0.6 * other.rg + (other.gr - 0.5) * drift;
   float toFirst = length(vec2(g - firstAt));
   float toOther = length(vec2(g - otherAt));
-  // The nearer of the two is this place's shard (picked without a
-  // branch: neighbouring pixels pick differently, and a GPU would then
-  // run both).
+  // The nearer of the two is this place's shard (picked without a branch:
+  // neighbouring pixels pick differently, and a GPU would then run both).
   float second = step(toOther, toFirst);
   vec4 chosen = mix(first, other, second);
   highp vec2 cell = mix(cells.xy, cells.zw, second);
   highp vec2 moved = mix(firstAt, otherAt, second);
   float edge = abs(toOther - toFirst);
   highp vec2 point = cell + 0.2 + 0.6 * chosen.rg;
-  // Each shard turns and grows (comes nearer) at its own pace.
-  float spin = (fract(chosen.r * 31.7) - 0.5) * 1.6 * fast;
-  float nearer = 1.0 + 1.5 * fract(chosen.g * 23.1) * fast;
-  // Turned by `spin` (small enough that 1 - spin²/2 and spin stand in
-  // for its cosine and sine).
+  // Each shard turns and grows (comes nearer) at its own pace, turned by
+  // `spin` (1 - spin²/2 and spin standing in for its cosine and sine).
+  float spin = (fract(chosen.r * 31.7) - 0.5) * 2.8 * fast;
+  float nearer = 1.0 + 3.0 * fract(chosen.g * 23.1) * fast;
   highp vec2 off = (g - moved) / nearer;
   highp vec2 turned = vec2(1.0 - 0.5 * spin * spin, spin);
   highp vec2 home = point + vec2(turned.x * off.x - turned.y * off.y, turned.y * off.x + turned.x * off.y);
   vec3 old = frozen(fromShards(home) / aspect + 0.5);
   // A shard tilting catches the light, or turns from it.
-  old *= 1.0 + 1.4 * (chosen.b - 0.5) * fast;
+  old *= 1.0 + 1.8 * (chosen.b - 0.5) * fast;
   // The middle goes first, the shards flying out from a hole punched
   // through; the last are gone before the end.
-  float life = 0.04 + 0.4 * fract(chosen.r * 7.3 + chosen.g) + 0.48 * smoothstep(0.0, 3.0, length(point));
-  float crack = 0.01 + 0.2 * fast * fast;
+  float life = 0.03 + 0.34 * fract(chosen.r * 7.3 + chosen.g) + 0.46 * smoothstep(0.0, 2.8, length(point));
+  float crack = 0.015 + 0.26 * fast * fast;
   float solid = step(t, life) * smoothstep(crack, crack + 0.02, edge);
-  // The cracks flash in the cover's color the moment they open, then the
-  // shards' edges keep a glint.
-  float rim = (1.0 - smoothstep(0.0, crack + 0.035, edge)) * step(t, life);
-  vec3 lit = mix(uColorA, vec3(1.0), 0.45) * rim * (0.35 + 2.0 * (1.0 - fast));
+  // The cracks flash the moment they open, then the edges keep a glint.
+  float rim = (1.0 - smoothstep(0.0, crack + 0.038, edge)) * step(t, life);
+  vec3 lit = mix(uColorA, uColorHot, 0.55) * rim * (0.45 + 2.4 * (1.0 - fast));
   return mix(fresh, old, solid) + lit;
 }
 
 #elif TRANSITION == 2
-// MELT: the frozen frame slides down the screen in drips, each column at
+// MELT: the frozen frame tears down the screen in drips, each column at
 // its own pace (fractal noise across: a slow wave, and its fine detail
-// raised to make a few long fingers), smeared as it goes, with a wet
-// bright lip at its top edge; the new scene shows above it.
-vec3 melt(vec3 fresh, highp vec2 uv, float t) {
+// raised to make a few long fingers), fast at first and slowing, smeared
+// as it goes, with a molten lip at its top edge in the cover's color; the
+// new scene comes forward behind it.
+vec3 melt(highp vec2 uv, float t) {
+  float inv = 1.0 - t;
+  float ease = 1.0 - inv * inv;
+  highp vec2 c = uv - 0.5;
+  vec3 fresh = live(c * mix(0.86, 1.0, ease) + 0.5);
   highp float x = uv.x * uRes.x / uRes.y;
-  vec2 drips = fbm2(vec2(x * 4.0, uTransSeed * 8.0));
+  vec2 drips = fbm2(vec2(x * 5.0, uTransSeed * 8.0));
   float wave = drips.x;
-  float finger = smoothstep(0.4, 0.8, drips.y);
+  float finger = smoothstep(0.35, 0.78, drips.y);
   finger = finger * finger;
-  float fall = t * t * (0.9 + 1.2 * wave + 2.6 * finger) + 0.03 * t;
+  float fall = ease * (1.1 + 1.4 * wave + 3.0 * finger) + 0.04 * t;
   float top = 1.0 - fall;
   if (uv.y > top) return fresh;
   // The nearer the lip, the more it is smeared from above.
-  float near = clamp((top - uv.y) / 0.3, 0.0, 1.0);
-  highp float from = uv.y + fall * mix(0.55, 1.0, near * near);
+  float near = clamp((top - uv.y) / 0.28, 0.0, 1.0);
+  highp float from = uv.y + fall * mix(0.6, 1.0, near * near);
   vec3 old = frozen(vec2(uv.x, from));
-  float lip = 1.0 - smoothstep(0.0, 0.02, top - uv.y);
-  return old * (1.0 + 1.6 * lip) + mix(uColorA, vec3(1.0), 0.3) * 0.3 * lip;
+  float lip = 1.0 - smoothstep(0.0, 0.025, top - uv.y);
+  return old * (1.0 + 1.9 * lip) + mix(uColorA, uColorHot, 0.5) * 0.45 * lip;
 }
 
 #elif TRANSITION == 3
-// ZOOM THROUGH: the frozen frame rushes past the camera, streaking, as a
-// hole opens in its middle and grows past the corners, the new scene
-// coming up from behind through it, its rim lit.
+// ZOOM THROUGH: the frozen frame rushes past the camera, streaking (four
+// reads along the rush), as a hole opens in its middle and grows past the
+// corners, its rim lit; the new scene comes up from behind through it,
+// from close in, rolling a little into place.
 vec3 zoomThrough(highp vec2 uv, float t) {
   highp vec2 aspect = vec2(uRes.x / uRes.y, 1.0);
   highp vec2 c = uv - 0.5;
-  float ease = t * t;
-  float z = 1.0 + 6.0 * ease;
+  float inv = 1.0 - t;
+  float ease = 1.0 - inv * inv * sqrt(max(inv, 0.0));
+  float z = 1.0 + 14.0 * ease * ease;
   highp vec2 at = c / z;
-  // Streaks along the rush: two reads toward the middle.
-  float streak = 0.1 * t;
-  vec3 old = 0.55 * frozen(at + 0.5) + 0.45 * frozen(at * (1.0 - streak) + 0.5);
+  float streak = 0.16 * ease;
+  vec3 old = 0.40 * frozen(at + 0.5)
+           + 0.28 * frozen(at * (1.0 - streak * 0.4) + 0.5)
+           + 0.20 * frozen(at * (1.0 - streak * 0.8) + 0.5)
+           + 0.12 * frozen(at * (1.0 - streak * 1.2) + 0.5);
   highp vec2 q = c * aspect;
-  float r = 1.25 * t * sqrt(t);
+  float r = 1.45 * ease;
   // Ragged around the ring: waves along its direction, no angle needed.
   highp float far = length(q);
   vec2 way = q / max(far, 1e-3);
   float seed = uTransSeed * 40.0;
-  float d = far + 0.025 * (sin(way.x * 7.0 + seed) + sin(way.y * 11.0 - seed + 3.0 * t));
-  float open = 1.0 - smoothstep(r - 0.03, r + 0.03, d);
-  // The new scene comes from behind, growing to its place.
-  vec3 fresh = live(c * mix(0.55, 1.0, sqrt(t)) + 0.5);
-  float rim = (1.0 - smoothstep(0.0, 0.05, abs(d - r))) * (1.0 - t) * step(0.01, t);
-  return mix(old * (1.0 + 0.8 * ease), fresh, open) + mix(uColorA, vec3(1.0), 0.4) * rim * 1.4;
+  float d = far + 0.005 * (sin(way.x * 7.0 + seed) + sin(way.y * 11.0 - seed + 4.0 * t));
+  float open = 1.0 - smoothstep(r - 0.015, r + 0.015, d);
+  float rollDir = uTransSeed < 0.5 ? 1.0 : -1.0;
+  highp vec2 freshQ = rot(0.18 * (1.0 - ease) * rollDir) * (q * mix(1.75, 1.0, ease));
+  vec3 fresh = live(clamp(freshQ / aspect + 0.5, 0.0, 1.0));
+  float rimCore = (1.0 - smoothstep(0.0, 0.022, abs(d - r))) * (1.0 - t) * step(0.01, t);
+  float rimHalo = (1.0 - smoothstep(0.0, 0.055, abs(d - r))) * (1.0 - t) * step(0.01, t);
+  vec3 portalGlow = uColorHot * rimCore * 1.4 + uColorA * rimHalo * 0.9;
+  return mix(old * (1.0 + 1.1 * ease), fresh, open) + portalGlow;
 }
 
 #elif TRANSITION == 4
 // DATAMOSH: as a broken video stream does, the frozen frame's pixels are
-// dragged along the new scene's shapes, further each frame, and smear,
-// keeping a stale tint in blocks, as a stream missing its keyframe; then
-// the new scene breaks through, its brightest shapes first, and last in
-// blocks.
+// dragged along the new scene's shapes, further each frame, and bands of
+// rows shear sideways, as a stream missing its keyframe; then the new
+// scene breaks through, its brightest shapes first, and the rest in
+// blocks by 0.78 of the change.
 //
 // The drag is kept: this pass also writes the frozen frame, dragged one
 // step on, into the other of its pair (`moshOut`, gpu.rs), which the next
-// frame reads, so what was dragged stays dragged and smears build up, as
-// in a stream whose every frame moves the last one's pixels on. It
+// frame reads, so what was dragged stays dragged and smears build up. It
 // follows the incoming scene's slope (the glow's alpha, how bright the
 // incoming scene is around each place: `bright.glsl`), turned a quarter
 // so pixels run along its shapes' outlines rather than piling onto them,
 // with a little down the slope; flat parts sway in slow waves. Whole
 // pixels at a time, as a stream's motion does: the copied pixels stay
-// sharp, however far they go. The frozen frame shows as dragged here,
-// where it is, so the camera's punch and shake leave it be: it is read
-// once, for both.
+// sharp, however far they go.
 layout(location = 1) out vec4 moshOut;
 // Sixtieths of a second since the last frame.
 uniform float uTransStep;
 
-// The frozen frame at `uv` (its own place, not the camera's), dragged one
-// step on, `here` the incoming scene's brightness there.
 vec4 moshStep(highp vec2 uv, float here) {
-  // The incoming scene's slope, across two pixels of the glow.
   highp vec2 d = 2.0 / vec2(textureSize(uBloom, 0));
   vec2 slope = vec2(texture(uBloom, uv + vec2(d.x, 0.0)).a - here, texture(uBloom, uv + vec2(0.0, d.y)).a - here);
   float steep = length(slope);
   vec2 way = slope / max(steep, 1e-4);
-  // The way it turns flips with the change's seed.
   float turn = uTransSeed < 0.5 ? 1.0 : -1.0;
   vec2 flow = (vec2(-way.y, way.x) * turn + 0.5 * way) * smoothstep(0.004, 0.08, steep);
-  // Flat parts sway too, in slow waves across the picture (triangle
-  // waves: a sine costs more).
-  highp vec2 wave = uv * vec2(5.0, 4.0) + uTransSeed * 13.0 + uMix * 1.5;
-  flow += (abs(fract(wave.yx * 0.16) - 0.5) - 0.25) * 1.4;
-  // Pixels a step: faster as the change goes on, then whole pixels.
-  float pixels = (2.0 + 5.0 * uMix) * uTransStep;
+  highp vec2 wave = uv * vec2(5.0, 4.0) + uTransSeed * 13.0 + uMix * 2.5;
+  flow += (abs(fract(wave.yx * 0.16) - 0.5) - 0.25) * 1.6;
+  float pixels = (5.0 + 14.0 * uMix) * uTransStep;
   ivec2 size = textureSize(uSceneB, 0);
-  ivec2 at = ivec2(uv * vec2(size)) - ivec2(floor(flow * pixels + 0.5));
+  highp float rowBand = floor(uv.y * 18.0);
+  float shear = (hash12(vec2(rowBand, floor(uMix * 12.0) + uTransSeed * 19.0)) - 0.5) * 24.0 * uMix * uTransStep;
+  ivec2 at = ivec2(uv * vec2(size)) - ivec2(floor(flow * pixels + vec2(shear, 0.0) + 0.5));
   return texelFetch(uSceneB, clamp(at, ivec2(0), size - 1), 0);
 }
 
-vec3 datamosh(vec3 fresh, vec3 old, highp vec2 uv, float t, float incoming) {
-  highp vec2 block = floor(uv * uRes / 16.0);
+vec3 datamosh(vec3 old, highp vec2 uv, float t, float incoming) {
+  float inv = 1.0 - t;
+  float ease = 1.0 - inv * inv;
+  highp vec2 c = uv - 0.5;
+  vec3 fresh = live(c * mix(0.84, 1.0, ease) + 0.5);
+  highp vec2 block = floor(uv * uRes / 18.0);
   float jitter = hash12(block + uTransSeed * 17.0);
-  old = mix(old, old.gbr, 0.2 * t * step(0.7, fract(jitter * 13.0)));
-  // The new scene's bright shapes come through as it goes on, the
-  // brightest first...
-  float through = smoothstep(0.5, 0.8, 1.4 * incoming + 0.6 * t - 0.1) * smoothstep(0.0, 0.3, t);
-  // ...and the rest a block at a time, at the end.
-  through = max(through, step(fract(jitter * 31.0 + 0.37), t * 3.0 - 2.0));
-  return mix(old, fresh, through);
+  float through = smoothstep(0.45, 0.78, 1.5 * incoming + 0.85 * t - 0.1) * smoothstep(0.0, 0.22, t);
+  through = max(through, step(fract(jitter * 31.0 + 0.37), t / 0.78));
+  return mix(old, fresh, clamp(through, 0.0, 1.0));
 }
 
 #elif TRANSITION == 5
-// WIPE: an edge in the cover's color sweeps across, ragged like ink, at
-// an angle each change picks; ahead of it the frozen frame is dragged
-// toward it (a slit scan), behind it the new scene shows.
-vec3 wipe(vec3 fresh, highp vec2 uv, float t) {
+// WIPE: a whip pan. A blade of light in the cover's color sweeps across
+// at an angle each change picks; ahead of it the frozen frame is dragged
+// toward it (a slit scan), behind it the new scene swings in from the way
+// the blade came, settling as it goes.
+vec3 wipe(highp vec2 uv, float t) {
   highp vec2 aspect = vec2(uRes.x / uRes.y, 1.0);
   float angle = uTransSeed * TAU;
   vec2 dir = vec2(cos(angle), sin(angle));
-  highp vec2 q = (uv - 0.5) * aspect;
+  highp vec2 c = uv - 0.5;
+  float inv = 1.0 - t;
+  float ease = 1.0 - inv * inv * inv;
+  highp vec2 freshUv = c * mix(0.88, 1.0, ease) + 0.5 + dir * (1.0 - ease) * 0.14;
+  vec3 fresh = live(clamp(freshUv, 0.0, 1.0));
+  highp vec2 q = c * aspect;
   float reach = 0.5 * (abs(dir.x) * aspect.x + abs(dir.y));
   float across = dot(q, vec2(-dir.y, dir.x));
   float s = 0.5 + 0.5 * dot(q, dir) / reach;
-  s += 0.1 * (fbm(vec2(across * 4.0, uTransSeed * 8.0)) - 0.5);
-  float ease = t * t * (3.0 - 2.0 * t);
+  s += 0.025 * (fbm(vec2(across * 4.0, uTransSeed * 8.0)) - 0.5);
   float at = mix(-0.16, 1.16, ease);
   float ahead = s - at;
-  if (ahead < -0.04) return fresh;
-  // Dragged toward the edge as it comes: the slit scan.
-  float pull = 1.0 - smoothstep(0.0, 0.22, ahead);
-  vec3 old = frozen(uv - dir / aspect * pull * 0.12 * reach);
-  float band = 1.0 - smoothstep(0.0, 0.04, abs(ahead + 0.01));
+  if (ahead < -0.02) return fresh;
+  float pull = 1.0 - smoothstep(0.0, 0.24, ahead);
+  vec3 old = frozen(uv - dir / aspect * pull * 0.24 * reach);
+  float bladeCore = 1.0 - smoothstep(0.0, 0.015, abs(ahead));
+  float bladeFlare = 1.0 - smoothstep(0.0, 0.045, abs(ahead));
   vec3 color = ahead < 0.0 ? fresh : old;
-  return mix(color, mix(uColorA, vec3(1.0), 0.25) * 1.3, band);
+  return color + uColorHot * bladeCore * 1.2 + uColorA * bladeFlare * 0.9;
 }
 
 #endif
@@ -303,11 +314,11 @@ void main() {
   c = c * (uPunch - uBulge * dot(c, c)) + uShake;
   highp vec2 uv = c + 0.5;
 
-  // Split the colors outward when a drop builds and lands. Until the
+  // Split the colors outward (`uSplit`, kept at 0 for now: the fringes
+  // were colors no cover has). Until the
   // split reaches half a pixel in the corners, the scene is read once.
-  // While a change runs, its own reads take the place of the split's: the
-  // change is the show, and a change costs no more than a scene alone
-  // plus a few reads.
+  // While a change runs, each transition samples the incoming scene with
+  // its own 3D punch/motion directly.
   vec4 bloom = texture(uBloom, uv);
   vec3 color;
 #if TRANSITION == 0
@@ -317,23 +328,17 @@ void main() {
     highp vec2 dir = c * uSplit;
     color = vec3(live(uv + dir).r, live(uv).g, live(uv - dir).b);
   }
-#elif TRANSITION != 3
-  color = live(uv);
-#endif
-
-  // A change of scene: the frozen frame destroyed, the new scene showing
-  // through.
-#if TRANSITION == 1
-  color = shatter(color, uv, clamp(uMix, 0.0, 1.0));
+#elif TRANSITION == 1
+  color = shatter(uv, clamp(uMix, 0.0, 1.0));
 #elif TRANSITION == 2
-  color = melt(color, uv, clamp(uMix, 0.0, 1.0));
+  color = melt(uv, clamp(uMix, 0.0, 1.0));
 #elif TRANSITION == 3
   color = zoomThrough(uv, clamp(uMix, 0.0, 1.0));
 #elif TRANSITION == 4
   moshOut = moshStep(vUv, bloom.a);
-  color = datamosh(color, moshOut.rgb, uv, clamp(uMix, 0.0, 1.0), bloom.a);
+  color = datamosh(moshOut.rgb, uv, clamp(uMix, 0.0, 1.0), bloom.a);
 #elif TRANSITION == 5
-  color = wipe(color, uv, clamp(uMix, 0.0, 1.0));
+  color = wipe(uv, clamp(uMix, 0.0, 1.0));
 #endif
 
   // The light lifts on the kick and through a drop, and glows.

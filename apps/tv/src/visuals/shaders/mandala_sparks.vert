@@ -1,62 +1,50 @@
-// MANDALA (sparks): points riding the seed ring and the petals' outer
-// tips, mirrored into every petal like the lace, so the feedback carries
-// each one out as a thread of filigree. The hats strike them: on each
-// hat a new scatter, hot and a pixel or two across, most of it out on the
-// tips. A film throws tens of thousands, the TV a few hundred.
+// MANDALA (sparks): motes hanging in the dome's air, most in the shaft of
+// light under the oculus, seen through the scene's own camera, so the near
+// ones are big and slide past the far ones. The hats light a new scatter of
+// them; the landing throws them all outward with the tiers. A film throws
+// tens of thousands, the TV a few hundred.
 
 out vec3 vColor;
 
 void main() {
-  float n = mandalaFolds();
-  int copies = int(2.0 * n + 0.5);
-  int id = gl_VertexID / copies;
-  int copy = gl_VertexID - id * copies;
-  float sparks = float(uVertices / copies);
-  float k = float(id);
-
-  // A new scatter every sixteenth; the hats light it.
+  float k = float(gl_VertexID);
+  float sparks = float(uVertices);
   highp float sixteenth = floor(uBeats * 4.0);
-  float h1 = hash12(vec2(k * 1.37, sixteenth + uSeed * 17.0));
-  float h2 = hash12(vec2(k * 2.91 + 5.0, sixteenth * 1.3 + 2.0));
-  float h3 = hash12(vec2(k * 0.73 + 9.0, sixteenth * 0.7 + 4.0));
-  float lit = 0.15 + 0.85 * max(uHat, 0.5 * uAccent) + 0.5 * uDrop;
-  // The share of sparks shown: more on the hats, all on a landing.
-  float shown = step(h3, 0.25 + 0.75 * lit) * (1.0 - uStop);
-  if (shown < 0.5 || copy >= copies) {
+  float h1 = hash12(vec2(k * 1.37, 3.0 + uSeed * 17.0));
+  float h2 = hash12(vec2(k * 2.91 + 5.0, 1.0));
+  float h3 = hash12(vec2(k * 0.73 + 9.0, 4.0));
+  float flick = hash12(vec2(k * 0.31 + 2.0, sixteenth));
+  mandalaSetup();
+  vec2 land = mdLand;
+  float lit = 0.2 + 0.8 * max(uHat, 0.5 * uAccent) + 0.6 * land.y;
+  // A few thousand at most, so they read as motes, not grain.
+  float few = step(hash12(vec2(k * 0.17, 7.0)), 1500.0 / sparks);
+  float shown = step(flick, 0.2 + 0.8 * lit) * few * (1.0 - uStop);
+
+  // In the shaft mostly, drifting slowly up; the landing throws them out.
+  float rr = 0.42 * sqrt(h1) * (1.0 + 1.8 * land.y) + step(0.8, h3) * 0.4;
+  float a = h2 * TAU + uSceneTime * 0.08 * (h3 - 0.5);
+  float y = mix(-0.7, 0.95, fract(h3 + uSceneTime * 0.015 * (0.5 + h1)));
+  vec3 at = vec3(rr * cos(a), y, rr * sin(a));
+
+  vec3 ro, fw, rt, up;
+  float focal;
+  mandalaCamera(ro, fw, rt, up, focal);
+  vec3 dv = at - ro;
+  float z = dot(dv, fw);
+  if (shown < 0.5 || z < 0.05) {
     gl_Position = NOWHERE;
     gl_PointSize = 1.0;
     vColor = vec3(0.0);
     return;
   }
-
-  // Across the half-petal, and out from the ring: most on it, the rest
-  // a dust between it and the middle (and, in a film, out past it).
-  float across = h1;
-  float ring = mandalaRing();
-  float w = wave(across * 0.5 + 0.25);
-  float out_ = h2 * h2;
-#ifdef FILM
-  float radius = mix(ring + 0.03 * w * (0.5 + uEnergy), mix(0.01, ring * 2.6, h2), step(0.35, h3));
-#else
-  float radius = mix(ring + 0.03 * w * (0.5 + uEnergy), ring * (0.3 + 0.7 * out_), step(0.6, h3));
-#endif
-  // On a hat, half of them go out to the petal tips: near the mirror
-  // lines, anywhere out to the frame's edge.
-  float tip = step(0.5, h1) * smoothstep(0.15, 0.5, uHat);
-  radius = mix(radius, 0.35 + 0.7 * h2, tip);
-  across = mix(across, across * 0.12, tip);
-  float wedge = TAU / n;
-  float turn = mandalaTurn(n, mandalaSnares());
-  float half_ = float(copy / 2);
-  float side = float(copy - (copy / 2) * 2) * 2.0 - 1.0;
-  float angle = -turn + half_ * wedge + side * across * 0.5 * wedge;
-  vec2 at = MANDALA_CENTRE + radius * vec2(cos(angle), sin(angle));
-  gl_Position = placed(at);
+  vec2 screen = vec2(dot(dv, rt), dot(dv, up)) * focal / z + MANDALA_CENTRE;
+  gl_Position = placed(screen);
 
   float scale = uRes.y / 1080.0;
-  gl_PointSize = max(1.0, (1.0 + 2.0 * h1 * h2 + 1.5 * uHat) * max(scale, 0.5) * 2.0);
-  // Hot white cores tinted by the accents, fewer and brighter on the TV.
-  vec3 hue = mix(uColorE, uColorF, step(0.5, h2));
-  float level = (0.12 + 0.3 * lit + 0.6 * tip) * (0.4 + 0.6 * h1) * (40.0 / (40.0 + sqrt(sparks)));
-  vColor = mix(hue, uColorHot, 0.45) * level;
+  gl_PointSize = clamp((1.5 + 2.5 * h1 + 2.0 * uHat) * scale * 0.9 / z, 1.0, 14.0 * max(scale, 0.5));
+  vec3 hue = uPalette[int(mod(k, 4.0))];
+  vec3 uColorHotN = mix(vec3(max(uColorHot.r, max(uColorHot.g, uColorHot.b))), uColorHot, 0.35);
+  float level = (0.2 + 0.5 * lit) * (0.4 + 0.6 * h1) * 0.6;
+  vColor = mix(hue, uColorHotN, 0.5) * level;
 }

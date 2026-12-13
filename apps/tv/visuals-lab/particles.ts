@@ -28,6 +28,15 @@ export interface SimMusic {
   readonly drop: number
   readonly energy: number
   readonly section: string
+  /** How far a build has wound up (0 to 1); the TV's `tension`. */
+  readonly tension?: number
+  /** The song's choreography this frame (`moments.ts`'s `Cues`). */
+  readonly cue?: {
+    readonly until: number
+    readonly build: number
+    readonly since: number
+    readonly landed: number
+  }
   readonly parts: {
     readonly snare: number
     readonly fill: number
@@ -65,7 +74,8 @@ export interface Sim {
 
 export const STATE_UNIT = 11
 export const STATE2_UNIT = 12
-/** The particle texture: one particle a texel (`particles::SIDE`). */
+/** The particle texture: one particle a texel (`particles::SIDE`). The
+ * lab draws the TV's count; a film draws `particles::FILM_SIDE`. */
 export const SIDE: [number, number] = [256, 128]
 
 const VERSION = '#version 300 es\n'
@@ -272,23 +282,131 @@ export const makeParticles = (tools: SimTools, side: [number, number]) => {
 
 // THE SWARM'S MOVES -------------------------------------------------------
 
-const COVER = 0
+const RIBBON = 0
+const TUNNEL = 1
+const COVER = 2
+// The landscape, shape 3 (TERRAIN in swarm.rs), is the one left over.
 const SHAPES = 4
 const PHRASE_BARS = 8
-const MORPH_SECONDS = 1.6
+const MORPH_SECONDS = 1.2
 const SNAP_SECONDS = 0.2
 const NO_BEAT_SECONDS = 20
 const NO_BEAT_BARS_SECONDS = 4
 const KICK_RISE = 0.2
+const SNARE_RISE = 0.3
 const DROP_RISE = 0.3
+const BURST_AHEAD = 1.7
+const BIG_LANDING = 0.3
 const APART_BEATS = 1.5
 const APART_SECONDS = 1.2
 const LONGEST_STEP = 1 / 20
+const SNARE_TWIST = 0.42
+/** `cues::FAR`: no build under way. */
+const FAR = 99
+
+type Vec3 = [number, number, number]
+
+/** The camera (`swarm.rs`'s `Camera`). */
+export interface Camera {
+  readonly eye: Vec4
+  readonly right: Vec4
+  readonly up: Vec4
+  readonly forward: Vec4
+}
 
 export interface Cues {
   readonly form: Vec4
   readonly forces: Forces
+  readonly moves: Vec4
+  readonly camera: Camera
   readonly trail: number
+}
+
+interface Rig {
+  readonly eye: Vec3
+  readonly look: Vec3
+  readonly roll: number
+  readonly focal: number
+}
+
+/** `swarm.rs`'s `rig`: where the camera sees each shape from. */
+const rig = (
+  shape: number,
+  beats: number,
+  side: number,
+  vantage: number,
+): Rig => {
+  const PI = Math.PI
+  const TAU = 2 * PI
+  if (shape === RIBBON) {
+    const yaw = side * (vantage * TAU + (beats * TAU) / 64)
+    const distance = 4.3 + 1.2 * vantage + 0.6 * Math.sin((beats * PI) / 23)
+    const height = 1.9 + 0.9 * Math.sin((beats * PI) / 32 + vantage * 5)
+    return {
+      eye: [Math.sin(yaw) * distance, height, Math.cos(yaw) * distance],
+      look: [0, -0.3, 0],
+      roll: 0.15 * Math.sin((beats * PI) / 16),
+      focal: 0.8,
+    }
+  }
+  if (shape === TUNNEL) {
+    return {
+      eye: [
+        0.35 * Math.sin((beats * PI) / 8),
+        0.25 * Math.sin((beats * PI) / 12 + 1),
+        4.2,
+      ],
+      look: [
+        0.6 * side * Math.sin((beats * PI) / 16),
+        0.35 * Math.sin((beats * PI) / 20),
+        -6,
+      ],
+      roll: side * (0.35 * Math.sin((beats * PI) / 16) + (beats * TAU) / 128),
+      focal: 0.7,
+    }
+  }
+  if (shape === COVER) {
+    const yaw = side * 0.45 * Math.sin((beats * PI) / 32 + vantage * 6)
+    const pitch = 0.3 * Math.sin((beats * PI) / 24 + 1)
+    const distance = 3.5 + 0.3 * Math.sin((beats * PI) / 24)
+    return {
+      eye: [
+        Math.sin(yaw) * Math.cos(pitch) * distance,
+        Math.sin(pitch) * distance,
+        Math.cos(yaw) * Math.cos(pitch) * distance,
+      ],
+      look: [0, 0, 0],
+      roll: 0.1 * side * Math.sin((beats * PI) / 16),
+      focal: 0.95,
+    }
+  }
+  // Low over the landscape (TERRAIN), banking.
+  const x = side * 1.4 * Math.sin((beats * PI) / 32 + vantage * 4)
+  return {
+    eye: [x, 0.25 + 0.3 * Math.abs(Math.sin((beats * PI) / 16)), 4.6],
+    look: [x * 0.4, -0.9, -6],
+    roll: -x * 0.12,
+    focal: 0.75,
+  }
+}
+
+const mix3 = (a: Vec3, b: Vec3, f: number): Vec3 => [
+  a[0] + (b[0] - a[0]) * f,
+  a[1] + (b[1] - a[1]) * f,
+  a[2] + (b[2] - a[2]) * f,
+]
+const cross = (a: Vec3, b: Vec3): Vec3 => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+]
+const normalized = (a: Vec3): Vec3 => {
+  const length = Math.max(1e-6, Math.hypot(a[0], a[1], a[2]))
+  return [a[0] / length, a[1] / length, a[2] / length]
+}
+const smooth = (x: number): number => {
+  const t = Math.min(1, Math.max(0, x))
+  return t * t * (3 - 2 * t)
 }
 
 /** `swarm.rs`'s `Choreography`: the same moves from the same music. */
@@ -308,6 +426,8 @@ export const choreography = (seed: number) => {
   }
   let from = COVER
   let to = COVER
+  let fromVantage = seed
+  let toVantage = seed
   let changed = 0
   let morphSeconds = MORPH_SECONDS
   let bar: number | null = null
@@ -318,15 +438,29 @@ export const choreography = (seed: number) => {
   let sectionChanged = false
   let lastTime: number | null = null
   let lastKick = 0
+  let lastSnare = 0
   let lastDrop = 0
+  let lastSince = Infinity
   let scattered: number | null = null
   let reformed = -Infinity
+  let landed = -Infinity
+  let eyeWas: Vec3 = [0, 0, 4.3]
+  let forwardWas: Vec3 = [0, 0, -1]
+  let burst: Vec3 = [0, 0, 0]
   let streamClock = seed * 40
+  let push = 0
+  let lunge = 0
+  let snares = 0
+  let twist = 0
+  let swap = 0
+  let spin = seed * 6
 
   const change = (time: number, morph: number) => {
     const step = 1 + (nextRandom() % (SHAPES - 1))
     from = to
     to = (to + step) % SHAPES
+    fromVantage = toVantage
+    toVantage = (nextRandom() >>> 8) / 16777216
     changed = time
     morphSeconds = morph
     barsOn = 0
@@ -355,14 +489,23 @@ export const choreography = (seed: number) => {
     const newBeat = beat !== null && thisBeat > beat
     beat = thisBeat
 
-    const dropped = music.drop - lastDrop > DROP_RISE
+    const parts = music.parts
+    const cue = music.cue ?? { until: FAR, build: 0, since: FAR, landed: 0 }
+    const planned =
+      cue.since < lastSince && cue.since < 0.1 && cue.landed >= BIG_LANDING
+    lastSince = cue.since
+    const dropped = music.drop - lastDrop > DROP_RISE || planned
     lastDrop = music.drop
     let blast = 0
-    let heat = 0
-    if (dropped) {
+    if (dropped && scattered === null) {
       scattered = time
-      blast += 2.2
-      heat = 0.1
+      landed = time
+      burst = [
+        eyeWas[0] + BURST_AHEAD * forwardWas[0],
+        eyeWas[1] + BURST_AHEAD * forwardWas[1],
+        eyeWas[2] + BURST_AHEAD * forwardWas[2],
+      ]
+      blast += 16
     }
     const beatless = time - barChanged > NO_BEAT_BARS_SECONDS
     if (scattered !== null) {
@@ -389,29 +532,120 @@ export const choreography = (seed: number) => {
     const rise = music.kick - lastKick
     lastKick = music.kick
     if (rise > KICK_RISE) {
-      blast += rise * (0.35 + 0.55 * music.energy)
-      heat = Math.max(heat, 0.35 * rise)
+      blast += rise * (0.7 + 1.2 * music.energy)
+      push = Math.min(1.5, push + rise)
     }
+    push *= Math.exp(-dt * 7)
+    if (parts.snare - lastSnare > SNARE_RISE) snares++
+    lastSnare = parts.snare
+    const follow = 1 - Math.exp(-dt * 16)
+    twist += (snares * SNARE_TWIST - twist) * follow
+    swap += ((snares % 2) - swap) * follow
+
+    const building = cue.until < FAR
+    const tight = Math.pow(
+      Math.max(music.tension ?? 0, building ? cue.build : 0),
+      1.5,
+    )
+    const rush = building
+      ? Math.min(
+          1,
+          Math.max(0, 1 - cue.until / Math.max(0.1, music.beatSeconds)),
+        )
+      : 0
+    lunge = Math.max(rush * rush, lunge * Math.exp(-dt * 3))
+    const land = Math.exp(-Math.max(0, time - landed) * 2.2)
+    spin += dt * (0.15 + 0.3 * music.energy + 2.2 * tight)
 
     const scatter = scattered !== null ? 1 : 0
     const snap = Math.exp(-Math.max(0, time - reformed) * 2.5)
     const morph = Math.min(1, Math.max(0, (time - changed) / morphSeconds))
-    const parts = music.parts
     const pull = scatter > 0 ? 30 : 20 * (1 + 5 * snap)
-    const swirl = 0.05 + 0.5 * parts.snare + 0.25 * parts.fill + 0.3 * scatter
-    const drag = scatter > 0 ? 1.8 : 4.2 + 8 * snap
+    const swirl =
+      (0.25 + 1.2 * parts.snare + 0.5 * parts.fill) * (1 - 0.8 * tight) +
+      1 * scatter
+    const drag = scatter > 0 ? 6 : 4.2 + 8 * snap
     streamClock += dt * (0.5 + 0.7 * music.energy)
-    const keep = 0.8 + 0.08 * scatter
+    const keep = 0.7 + 0.08 * scatter
+
+    const side = section !== null && sectionIndex(section) % 2 === 1 ? -1 : 1
+    const a = rig(from, music.beats, side, fromVantage)
+    const b = rig(to, music.beats, side, toVantage)
+    const ease = smooth(morph)
+    let eye = mix3(a.eye, b.eye, ease)
+    const look = mix3(a.look, b.look, ease)
+    const roll = a.roll + (b.roll - a.roll) * ease + 0.3 * land * side
+    let focal = a.focal + (b.focal - a.focal) * ease
+    const toward: Vec3 = [look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]]
+    const dolly =
+      0.06 * push + 0.15 * tight * (1 - rush) - 0.12 * lunge - 0.15 * land
+    eye = mix3(eye, look, dolly)
+    focal *=
+      (1 - 0.07 * push) * (1 + 0.25 * tight * (1 - rush)) * (1 - 0.2 * land)
+    const forward = normalized(toward)
+    const flatRight = normalized(cross(forward, [0, 1, 0]))
+    const flatUp = cross(flatRight, forward)
+    const s = Math.sin(roll)
+    const c = Math.cos(roll)
+    const right: Vec3 = [
+      flatRight[0] * c + flatUp[0] * s,
+      flatRight[1] * c + flatUp[1] * s,
+      flatRight[2] * c + flatUp[2] * s,
+    ]
+    const up = cross(right, forward)
+    eyeWas = eye
+    forwardWas = forward
+
     return {
       form: [from, to, morph, scattered === null ? 0 : 1 + (time - scattered)],
       forces: {
         force: [pull, swirl, drag, dt],
-        blast: [0, 0, blast, heat],
-        stream: [streamClock, (parts.melody - 0.5) * 0.35, parts.lead, 0.09],
+        blast:
+          scattered !== null
+            ? [burst[0], burst[1], burst[2], blast]
+            : [0, 0, 0, blast],
+        stream: [streamClock, (parts.melody - 0.5) * 1.6, parts.lead, 0.5],
+      },
+      moves: [
+        twist,
+        swap,
+        Math.min(0.9, 0.6 * tight * (1 - rush) + 0.85 * rush),
+        spin,
+      ],
+      camera: {
+        eye: [eye[0], eye[1], eye[2], focal],
+        right: [right[0], right[1], right[2], 0],
+        up: [up[0], up[1], up[2], 0],
+        forward: [forward[0], forward[1], forward[2], 0],
       },
       trail: Math.pow(keep, dt * 60),
     }
   }
+}
+
+/** The lab names its sections; the TV numbers them. A stable number from
+ * the name stands in, so the camera's side flips from one to the next. */
+const sectionIndex = (name: string): number => {
+  let hash = 0
+  for (let i = 0; i < name.length; i++)
+    hash = (hash * 31 + name.charCodeAt(i)) | 0
+  return Math.abs(hash)
+}
+
+/** `swarm.rs`'s `set_cues`: the shapes, the camera, the stream, the blast. */
+const setCues = (
+  gl: WebGL2RenderingContext,
+  program: LabProgram,
+  cues: Cues,
+) => {
+  setVec4(gl, program, 'uSwarmForm', cues.form)
+  setVec4(gl, program, 'uSwarmMove', cues.moves)
+  setVec4(gl, program, 'uSwarmStream', cues.forces.stream)
+  setVec4(gl, program, 'uSwarmBlast', cues.forces.blast)
+  setVec4(gl, program, 'uSwarmEye', cues.camera.eye)
+  setVec4(gl, program, 'uSwarmRight', cues.camera.right)
+  setVec4(gl, program, 'uSwarmUp', cues.camera.up)
+  setVec4(gl, program, 'uSwarmForward', cues.camera.forward)
 }
 
 // THE SCENE -----------------------------------------------------------------
@@ -427,7 +661,7 @@ export const makeSwarm = (tools: SimTools): Sim => {
   const particles = makeParticles(tools, SIDE)
   let moves = choreography(0)
   let seed: number | null = null
-  let trail = 0.8
+  let cues: Cues | null = null
   return {
     ready: targets !== null && particles !== null,
     before: (music, newSeed, prepare) => {
@@ -437,18 +671,32 @@ export const makeSwarm = (tools: SimTools): Sim => {
         moves = choreography(newSeed)
         particles.reset()
       }
-      const cues = moves(music)
-      trail = cues.trail
+      const now = moves(music)
+      cues = now
       particles.form(targets, program => {
         prepare(program)
-        setVec4(gl, program, 'uSwarmForm', cues.form)
-        setVec4(gl, program, 'uSwarmStream', cues.forces.stream)
+        setCues(gl, program, now)
       })
-      particles.step(cues.forces, prepare)
+      particles.step(now.forces, prepare)
     },
-    bind: program => setFloat(gl, program, 'uSwarmTrail', trail),
+    bind: program => {
+      if (cues === null) return
+      setFloat(gl, program, 'uSwarmTrail', cues.trail)
+      setCues(gl, program, cues)
+    },
     after: (target, prepare) => {
-      particles?.draw(target, (2.6 * target.height) / 612, 0.55, prepare)
+      const now = cues
+      if (now === null) return
+      const count = SIDE[0] * SIDE[1]
+      particles?.draw(
+        target,
+        (2.4 * target.height) / 612,
+        (0.55 * 32768) / count,
+        program => {
+          prepare(program)
+          setCues(gl, program, now)
+        },
+      )
     },
     reset: () => {
       seed = null

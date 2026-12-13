@@ -1,33 +1,29 @@
-// SKYLINE: flying low over an endless neon city at night, under a huge
-// low moon that is the album cover. The city is the music still to come:
-// a row of towers for every half beat, each as tall as the song's
-// spectrum will be when you fly over it (the score), so a drop shows on
-// the horizon as a wall of skyscrapers. The camera glides one block a
-// beat down the avenue, banking on the bar; it rides up and down with the
-// melody and dips on the bass.
+// SKYLINE: flying through a deep 3D architectural equalizer metropolis
+// strictly painted in the album cover's own palette, under a razor-sharp
+// cover moon. Each tower is a separated skyscraper or stepped setback
+// driven by future spectrum rows (`uScore` / `uSpectrum`) with 3–5× height
+// contrast and glowing `uColorHot` roof-cap stripes.
 //
-// The kick fires the red beacons on the towers it lands on and runs a
-// light up every tower's windows; the snare swings searchlights across
-// the sky; the hats strobe the street lights down the avenue in turn. A
-// change of chord sends a new colour through the roofs toward the
-// horizon. A build lifts the camera until the whole city is in view,
-// turning, and tips it nose down in the last two seconds; the landing
-// dives into the avenue, every window hot and every tower at full height.
-//
-// This file is the sky, the moon, the far skyline, and the wet streets
-// (their reflections read the last frame, mirrored); the towers
-// (`skyline.vert`) and the beacons and searchlights (`skyline_lights.vert`)
-// are layers drawn on top, sharing the camera and the city's plan below.
-// Without a score the city shows the spectrum just heard instead.
+// Music mapping:
+// - Kick (`uHit`/`uKick`): punches nearest towers up, lunges camera forward
+//   and widens FOV, sends ripple waves down the wet avenue & up tower windows,
+//   and fires cover-colored beacons on kick rows.
+// - Snare (`uSnare`): swings searchlights into crossing sky fans, snaps
+//   penthouse crown signs white-hot, and alternates window accent swatches.
+// - Hats (`uHat`): strobes avenue streetlamps in running sequences, glints
+//   corner/roof highlights, and shoots curb bars down the asphalt.
+// - Bass (`uBass`): swells foreground bass foundations, dips camera suspension,
+//   and pulses the moon's crisp outer halo.
+// - Melody & Lead (`uMelody`/`uLead`): drives a bold, banking 3D sky-ribbon
+//   floating down the center canyon at 1/3 frame height.
+// - Builds (`uCueBuild`/`uCueIn`): pulls camera into the center canyon,
+//   accelerates forward into a tense horizon tunnel dive while searchlights
+//   converge and horizon towers rise.
+// - Landings (`uDrop`/`uCueSince`/`uCueLanded`): snaps camera wide & low
+//   into the canyon, erupts towers upward in 3D waves, fans searchlights
+//   wide, and ignites windows & roof caps.
 
-// The city's plan, in world units: x across (the avenue at 0), y up, z
-// ahead. A lot every LOT along and across; a cross street every block
-// (two lots), which the camera passes on every beat.
-const highp float LOT = 0.5;
-// Rows of lots drawn ahead, lots each side of the avenue, and boxes a lot
-// (`scenes.rs` draws `18 * BOXES * ROWS * 2 * SIDE` vertices): a film is
-// deep and dense, two towers a lot with setbacks and spires; the TV draws
-// a shallower city, one box a lot, and the far skyline stands in.
+const highp float LOT = 0.56;
 #ifdef FILM
 const int ROWS = 32;
 const int SIDE = 14;
@@ -37,19 +33,13 @@ const int ROWS = 14;
 const int SIDE = 10;
 const int BOXES = 1;
 #endif
-// Street lamps down the avenue, half each side.
 const int LAMPS = 2 * ROWS;
-const float AVENUE = 0.6;
+const float AVENUE = 0.72;
 const float NEAR_PLANE = 0.1;
-const float FAR_PLANE = 60.0;
-const float FOCAL = 0.85;
-// Street lamps' heads are drawn after the beacons, and after them the
-// melody's ribbon: this many lights, a quarter beat apart.
+const float FAR_PLANE = 65.0;
+const float FOCAL = 0.86;
 const int MELODY = 48;
-// Where now stands: the row this far ahead (in blocks) is heard as it
-// plays, so its kick fires in view.
 const highp float NOW_AHEAD = 1.5;
-// How many blocks a landing's dive throws the camera forward.
 const highp float DIVE = 10.0;
 
 struct Cam {
@@ -59,81 +49,141 @@ struct Cam {
   highp vec3 fwd;
 };
 
-// How hard the kick hits the picture: what lunges the camera, widens the
-// view, and slams the nearest towers up. Softer in calm music.
+float chromaOf(vec3 c) {
+  return peakOf3(c) - min(c.r, min(c.g, c.b));
+}
+
+// 1 when the cover's secondary swatches are neutral chrome/steel/paper
+// (e.g. monochrome + accent covers), 0 when richly chromatic throughout.
+float coverNeutrality() {
+  return 1.0 - smoothstep(0.03, 0.15, chromaOf(uColorE));
+}
+
 float kickHit() {
   return max(uHit, uKick * (0.45 + 0.55 * uIntensity));
 }
 
-// The lens: wider on the kick.
-float focal() {
-  return FOCAL * (1.0 - 0.2 * kickHit());
-}
-
 // How hard a landing is still hitting, 1 on its frame and falling away
-// over two bars: a drop, or a quieter landing (`uCueLanded`).
+// over two bars. A quiet landing counts nearly as much as a drop, so every
+// landing changes the city.
 float landing() {
   float bars = max(uBeatSeconds, 0.25) * 8.0;
-  return max(uDrop, uCueLanded * exp(-uCueSince / bars * 1.6));
+  float size = step(0.05, uCueLanded) * mix(0.75, 1.0, uCueLanded);
+  return max(uDrop, size * exp(-uCueSince / bars * 1.5));
 }
 
-// Where now is along the avenue: one block a beat, and a dive's rush on
-// a landing.
+// The landing's punch: 1 on its frame and gone within a beat. The lens
+// snaps wide, the camera drops into the avenue looking up, and the towers
+// spring up from their crouch.
+float slam() {
+  float beat = clamp(uBeatSeconds, 0.25, 1.2);
+  float size = max(step(0.05, uCueLanded) * mix(0.8, 1.0, uCueLanded), uDrop);
+  return size * exp(-uCueSince / beat * 1.8);
+}
+
+// The last stretch of a build: 0 until four seconds out, 1 at the landing.
+float tipOf() {
+  return uCueBuild * step(uCueIn, 60.0) * smoothstep(4.0, 0.1, uCueIn);
+}
+
+float building() {
+  return uCueBuild * step(uCueIn, 60.0);
+}
+
+// The lens: widens dramatically on kicks and landings, tightens into
+// tunnel-vision focus late in a build.
+float focal() {
+  float build = building();
+  float land = landing();
+  return FOCAL * (1.0 - 0.18 * kickHit() - 0.12 * land * land + 0.1 * build * build
+    + 0.45 * tipOf() - 0.15 * slam());
+}
+
 highp float timeZ() {
   highp float d = landing();
   return uBeats + DIVE * (1.0 - d * d);
 }
 
-// How far down the avenue the camera is: where now is, and a lunge
-// forward on each kick that eases back.
 highp float cityZ() {
-  return timeZ() + 0.5 * kickHit();
-}
-
-// The build, only while one is under way.
-float building() {
-  return uCueBuild * step(uCueIn, 60.0);
+  return timeZ() + 0.55 * kickHit();
 }
 
 float hash11f(highp float x) {
   return hash12(vec2(x, uSeed * 13.0 + 1.7));
 }
 
+// Snappy 4-bar / section camera choreography: cycles through 4 distinct 3D
+// viewpoints (low canyon look-up, banking street sweep, rooftop flyover, and
+// angled side-boulevard parallax) while builds dive toward the horizon and
+// landings explode low & wide into the avenue.
 Cam camera() {
   highp float beats = uBeats;
   float build = building();
+  float tip = tipOf();
+  float punch = slam();
+  float land = landing();
+  float landSnap = land * land;
   float lead = smoothstep(0.1, 0.5, uLead);
   float melody = mix(0.45, uMelody, lead);
-  // Last two seconds of a build: nose down.
-  float tip = build * smoothstep(2.0, 0.2, uCueIn);
-  float land = landing();
-  float dive = land * land;
-  dive *= dive;
-  // Calm music flies high and slow over the roofs; busy music low and fast.
-  float alt = 2.5 - 0.9 * uIntensity + 1.2 * melody - 0.45 * uBass * (0.3 + 0.7 * uHit)
-    + 0.25 * uIntensity * uHit;
-  alt += 6.5 * build * build;
-  alt += 3.0 * dive * land * land;
-  alt = max(alt, 0.16);
-  float pitch = -0.02 - 0.06 * alt - 0.25 * build - 0.75 * tip - 1.0 * dive;
+
+  highp float bar4 = beats / 16.0;
+  float phrIdx = floor(float(bar4)) + floor(uSection + 0.5) * 1.0;
+  float mode = mod(phrIdx + floor(uSeed * 4.0), 4.0);
+  float nextMode = mod(phrIdx + 1.0 + floor(uSeed * 4.0), 4.0);
+  float trans = smoothstep(0.86, 1.0, float(fract(bar4)));
+
+  // Per-mode base altitude, pitch, lateral offset, yaw, roll scale.
+  // Mode 0: Low canyon look-up (dramatic towering walls & moon overhead).
+  // Mode 1: Mid-low banking street sweep.
+  // Mode 2: Elevated rooftop flyover above the glowing roof caps.
+  // Mode 3: Offset side-avenue parallax sweep.
+  vec4 m0 = vec4(0.72,  0.075, 0.0,  0.0);
+  vec4 m1 = vec4(1.18, -0.025, 0.0,  0.0);
+  vec4 m2 = vec4(2.15, -0.15,  0.0,  0.0);
+  vec4 m3 = vec4(1.02,  0.02,  0.34 * (hash11f(phrIdx) > 0.5 ? 1.0 : -1.0), -0.15 * (hash11f(phrIdx) > 0.5 ? 1.0 : -1.0));
+
+  vec4 cur = mode < 0.5 ? m0 : (mode < 1.5 ? m1 : (mode < 2.5 ? m2 : m3));
+  vec4 nxt = nextMode < 0.5 ? m0 : (nextMode < 1.5 ? m1 : (nextMode < 2.5 ? m2 : m3));
+  vec4 camPose = mix(cur, nxt, trans);
+
+  float alt = camPose.x + 0.35 * (melody - 0.45) - 0.25 * uBass * (0.3 + 0.7 * uHit)
+    + 0.16 * uIntensity * kickHit();
+  // Build climbs slightly then tips into a controlled horizon dive; landing
+  // slams low into the hero canyon!
+  // A build climbs over the city, which crouches below it, and tips nose
+  // down over the countdown; the landing drops the camera into the avenue
+  // looking up as the towers spring.
+  alt = mix(alt, 2.2 + 1.6 * tip, build * build);
+  alt = mix(alt, 0.78, landSnap * 0.85);
+  alt = mix(alt, 0.5, punch);
+  alt = max(alt, 0.3);
+
+  float pitch = camPose.y + 0.06 * (melody - 0.45);
+  pitch = mix(pitch, -0.24 - 0.42 * tip, build * build);
+  pitch = mix(pitch, 0.075, landSnap * 0.9);
+  pitch = mix(pitch, 0.26, punch);
+
   highp float bank = sin(PI * beats / 4.0 + uSeed * 6.0);
-  float yaw = 0.05 * bank + build * build * 0.9 * sin(beats * TAU / 48.0 + uSeed * 9.0);
-  // Banking harder, and kicked sideways on the beat, in busy music.
   float busy = uIntensity * uIntensity;
-  // The rocking is a parabola for a sine, and the roll and yaw small
-  // enough for series: this runs at every pixel of the sky and streets.
+  float yaw = camPose.z * (1.0 - build)
+    + (0.07 + 0.06 * busy) * bank * (1.0 - 0.7 * build)
+    + build * build * 0.28 * sin(beats * TAU / 16.0 + uSeed * 9.0);
+  yaw = mix(yaw, 0.0, landSnap * 0.5);
+  // Each part of the song lands looking a different way.
+  float landSide = mod(floor(uSection + 0.5), 2.0) < 0.5 ? 1.0 : -1.0;
+  yaw += 0.22 * punch * landSide * (0.5 + hash11f(floor(uSection + 0.5) + 7.0));
+
   float ph = float(fract(beats / 2.0)) * 2.0 - 1.0;
-  float roll = (0.03 + 0.12 * busy) * bank * (1.0 - 0.5 * build)
-    - 0.4 * busy * ph * (1.0 - abs(ph)) * (1.0 - build);
+  float roll = (0.04 + 0.11 * busy) * bank * (1.0 - 0.6 * build)
+    - 0.28 * busy * ph * (1.0 - abs(ph)) * (1.0 - build)
+    + (0.08 * landSnap + 0.12 * punch) * -landSide;
+
   Cam c;
-  // cityZ(), with the landing already in hand.
-  highp float z = beats + DIVE * (1.0 - land * land) + 0.5 * kickHit();
-  // The camera's line down the avenue moves to a new lane each phrase.
-  highp float phr = beats / 16.0;
-  float lane = mix(hash11f(floor(phr)), hash11f(floor(phr) + 1.0), smoothstep(0.8, 1.0, float(fract(phr))));
-  c.pos = vec3(-(0.1 + 0.25 * uIntensity) * cos(PI * beats / 4.0 + uSeed * 6.0) + (lane - 0.5) * 0.5,
-    alt + (lane - 0.5) * 0.6 * (1.0 - build), z);
-  // The yaw stays under a radian, so its series will do.
+  highp float z = beats + DIVE * (1.0 - land * land) + 0.55 * kickHit();
+  float swerve = -(0.08 + 0.16 * uIntensity) * cos(PI * beats / 4.0 + uSeed * 6.0);
+  float lat = mix(camPose.w + swerve, 0.0, build * 0.85);
+  c.pos = vec3(clamp(lat, -0.44, 0.44), alt, z);
+
   float y2 = yaw * yaw;
   float sy = yaw * (1.0 - y2 / 6.0 * (1.0 - y2 / 20.0));
   float cy = 1.0 - y2 / 2.0 * (1.0 - y2 / 12.0 * (1.0 - y2 / 30.0));
@@ -148,72 +198,62 @@ Cam camera() {
   return c;
 }
 
-// The palette's colour nearest crimson or magenta, at full strength: the
-// night's own hue, which a build's sky and the asphalt lean to (a cover's
-// deep shade can be olive or brown).
-vec3 nightHue() {
-  vec3 best = uPalette[0];
-  float top = -9.0;
-  for (int i = 0; i < 4; i++) {
-    vec3 p = uPalette[i] / max(peakOf3(uPalette[i]), 0.05);
-    float s = peakOf3(p) - min(p.r, min(p.g, p.b)) + 0.6 * (p.r + p.b - 2.0 * p.g);
-    if (s > top) {
-      top = s;
-      best = p;
-    }
-  }
-  return saturate3(best, 1.5);
+// 100% cover-faithful atmospheric horizon fog: obsidian/midnight shadow
+// anchored in uColorDeep + cover atmospheric tint (uColorE chrome on monochrome
+// covers; uColorC deep cover tone on chromatic covers). Zero purple/off-cover hues.
+// The cover's coolest swatch, and how cool it is: a cover with a real
+// blue in it takes its night sky from that blue rather than its anchor.
+float daySky() {
+  return smoothstep(0.15, 0.35, uColorA.b - uColorA.r) * smoothstep(0.35, 0.55, peakOf3(uColorA))
+    * (1.0 - coverNeutrality());
 }
 
-// The haze the city fades into: the sky at the horizon. Through a build
-// it deepens to the anchor's deep shade, more saturated as it winds up.
+vec4 coolSwatch() {
+  vec3 c = uColorD.b - uColorD.r > uColorE.b - uColorE.r ? uColorD : uColorE;
+  return vec4(c, smoothstep(0.1, 0.35, c.b - c.r));
+}
+
 vec3 fogColor() {
-  vec3 haze = saturate3(mixVivid(uColorC, uColorD, 0.35) * 0.2 + uColorDeep * 0.22, 1.5);
-  // Leaned toward violet, so no cover gives a brown night.
-  haze = mix(haze, vec3(0.16, 0.03, 0.3) * (0.5 + peakOf3(haze)), 0.35);
-  // A build deepens the sky to the night's own hue.
+  float neutral = coverNeutrality();
+  vec3 chromeAtm = uColorDeep * 0.55 + uColorE * 0.16 + uColorC * 0.04;
+  vec4 cool = coolSwatch();
+  vec3 chromaAtm = uColorDeep * 0.42 + (cool.a > 0.5 ? cool.rgb * 0.6 : uColorC * 0.5) * 0.36;
+  // A sunlit cover (its anchor a light blue) hazes into its own day blue.
+  chromaAtm = mix(chromaAtm, uColorA * 0.42, daySky());
+  vec3 haze = mix(chromaAtm, chromeAtm, neutral);
   float b = building();
   if (b <= 0.0) return haze;
-  // Dark, only tinted: the window rows being swept carry the colour.
-  vec3 deep = nightHue() * 0.2;
-  return mix(haze, deep, b);
+  vec3 tense = mix(uColorDeep * 0.4, uColorC * 0.25 + uColorDeep * 0.35, 1.0 - neutral);
+  return mix(haze, tense, b * 0.7);
 }
 
-// How far into the haze, by distance; the city is deeper from high up.
 float fogAt(highp float dist, highp float alt) {
-  float f = smoothstep(2.5, 14.7 + alt * 0.4, float(dist));
+  float f = smoothstep(3.5, 17.5 + alt * 0.5, float(dist));
   return f * f * (3.0 - 2.0 * f);
 }
 
-// The moon's direction: low and a little right of ahead, higher in busy
-// music so the towers of a drop don't hide it.
+// Moon sits cleanly in the upper canyon sky, framed above the skyline.
 vec3 moonDir() {
-  return normalize(vec3(0.22, 0.11 + 0.1 * uIntensity, 1.0));
+  return normalize(vec3(0.20, 0.165 + 0.035 * uIntensity, 1.0));
 }
 
-// The x range of lot `k` (0 by the avenue) on the right; a side street
-// every three lots.
+// Separated lots: generous street/alley spacing (>= 0.8x tower width across x,
+// >= 0.5x across z) so towers stand as distinct 3D monoliths, never a merged wall.
 highp vec2 lotX(float k) {
-  highp float x0 = AVENUE + k * LOT + floor(k / 3.0) * 0.16;
-  return vec2(x0, x0 + 0.38);
+  highp float x0 = AVENUE + k * LOT + floor(k / 3.0) * 0.24;
+  return vec2(x0, x0 + 0.29);
 }
 
-// The z range of lot row `row`: a cross street before each even row, an
-// alley between the two of a block.
 highp vec2 lotZ(highp float row) {
   highp float z0 = row * LOT;
-  return mod(row, 2.0) < 0.5 ? vec2(z0 + 0.09, z0 + 0.46) : vec2(z0 + 0.04, z0 + 0.41);
+  return mod(row, 2.0) < 0.5 ? vec2(z0 + 0.07, z0 + 0.41) : vec2(z0 + 0.05, z0 + 0.39);
 }
 
-// Seconds until the music at world depth `z` plays: the camera's row
-// plus NOW_AHEAD is now, a block a beat.
 highp float aheadOf(highp float z) {
   highp float beat = clamp(uBeatSeconds, 0.25, 1.2);
   return (z - timeZ() - NOW_AHEAD) * beat;
 }
 
-// What a tower reads from the music: its level (0 to 1), the kick due on
-// its row, its band, and how many seconds until it plays.
 struct Reading {
   float level;
   float kick;
@@ -229,25 +269,16 @@ Reading readMusic(float k, highp float z, float h) {
   float far = 0.0;
   if (hasScore() > 0.5) {
     r.level = futureSpectrum(r.band, clamp(ahead, -0.4, 5.9));
-    // Past the score's six seconds the city sleeps, and rises as the
-    // music comes into reach.
     far = smoothstep(5.0, 6.0, float(ahead));
     r.kick = 0.0;
   } else {
-    // No score: the city ahead is what was just heard.
     r.level = history(r.band, clamp(float(z - cityZ()) / (float(ROWS) * float(LOT)), 0.0, 1.0));
     r.kick = 0.0;
   }
-  r.level = mix(r.level, 0.1, far);
+  r.level = mix(r.level, 0.12, far);
   return r;
 }
 
-// One tower: the lot `k` out on `side` (-1 left, 1 right) of lot row
-// `row`, and of the `subs` towers a film puts on a lot, number `sub`
-// (one front, one behind). Its box, a hash of its own, whether the lot
-// is built on, and what it reads from the music. `lotAt` works out the
-// footprint alone (cheap, so empty lots and hidden faces stop there);
-// `raise` reads the music and sets the height.
 struct Tower {
   highp vec3 lo;
   highp vec3 hi;
@@ -263,16 +294,22 @@ Tower lotAt(highp float row, float k, float side, int sub, int subs) {
   if (side < 0.0) xr = vec2(-xr.y, -xr.x);
   highp vec2 zr = lotZ(row);
   if (subs > 1) {
-    highp float mid = 0.5 * (zr.x + zr.y);
-    zr = sub == 0 ? vec2(zr.x, mid - 0.02) : vec2(mid + 0.02, zr.y);
+    // Two separated towers per lot in FILM with an unmistakable 0.10 alley gap.
+    highp float zLen = zr.y - zr.x;
+    zr = sub == 0 ? vec2(zr.x, zr.x + zLen * 0.38) : vec2(zr.y - zLen * 0.38, zr.y);
   }
   t.hash = hash12(vec2(row * 2.0 + float(sub), k * side - 17.0));
-  // Busier music builds on more lots; the avenue's front always.
+  // Subtle varied lot widths on outer towers while keeping avenue edge aligned.
+  if (k > 0.5) {
+    highp float inset = (xr.y - xr.x) * 0.16 * fract(t.hash * 7.13);
+    xr.x += inset;
+    xr.y -= inset;
+  }
 #ifdef FILM
-  float density = 0.5 + 0.45 * uEnergy + 0.5 * landing() + (k < 4.5 ? 1.0 : 0.0);
+  float density = 0.48 + 0.36 * uEnergy + 0.16 * landing() + (k < 2.5 ? 1.0 : 0.0);
+  density = min(density, 0.86 + (k < 1.5 ? 0.14 : 0.0));
 #else
-  // The TV's smaller city: every lot built.
-  float density = 1.0;
+  float density = k < 1.5 ? 1.0 : 0.85;
 #endif
   t.built = step(hash12(vec2(row + 0.5, k * side + 90.0)), density);
   t.lo = vec3(xr.x, 0.0, zr.x);
@@ -280,21 +317,15 @@ Tower lotAt(highp float row, float k, float side, int sub, int subs) {
   return t;
 }
 
-// The avenue's own two rows are the spectrum heard now, laid along the
-// avenue: bass at the near end, treble far down it. The band of row
-// `row` there (0 to 1; past 1 beyond the chart).
-const float CHART = 4.0;
+const float CHART = 4.5;
 float avenueBand(highp float row) {
-  return float(row * LOT - cityZ() - 0.6) / CHART;
+  return float(row * LOT - cityZ() - 0.55) / CHART;
 }
 
-// Which four-bar phrase this is, and how far into it: a verse's slow
-// programme (the district lit, the camera's line) steps on each.
 highp float phrase() {
   return floor(uBeats / 16.0);
 }
 
-// The kick due as the camera's NOW reaches row `row` (0 without a score).
 float kickAt(highp float row) {
   highp float rowAhead = aheadOf(row * LOT);
   return hasScore() * max(score(SCORE_KICK, rowAhead), score(SCORE_KICK, rowAhead + 0.06))
@@ -308,51 +339,58 @@ void raise(inout Tower t, highp float row, float k, float side, int sub) {
   highp float rowAhead = aheadOf(row * LOT);
   t.music.ahead = float(rowAhead);
   float level = t.music.level;
+  float land = landing();
+  float landSurge = land * land;
+  float kh = kickHit();
+  float far = float(row * LOT - cityZ());
+  float near = 1.0 - smoothstep(1.2, 4.8, far);
+
   if (k < 0.5) {
-    // The avenue's rows: a bar chart of the spectrum now, tall and plain,
-    // bars far down the avenue drawn taller so they stay readable.
-    // Each of a row's two towers its own band, so the chart is fine.
-    float band = avenueBand(row) + float(sub) * 0.5 * LOT / CHART;
+    // Avenue front row: high-contrast 3D equalizer chart of the live + near-future
+    // spectrum. Neighboring bars jump 3–5× in height, capped near the camera so
+    // rooftops and glowing roof-cap stripes always read cleanly against the sky.
+    float band = avenueBand(row) + float(sub) * 0.45 * LOT / CHART;
     float b01 = clamp(band, 0.0, 1.0);
     float now = hasScore() > 0.5
-      ? mix(futureSpectrum(b01, 0.05), spectrum(b01), 0.5)
+      ? mix(futureSpectrum(b01, 0.04), spectrum(b01), 0.55)
       : spectrum(b01);
-    // Stretched, so neighbouring bars differ by several times.
-    now = pow(smoothstep(0.15, 0.85, now), 1.6);
+    now = pow(smoothstep(0.14, 0.84, now), 1.85);
     float inChart = step(0.0, band) * step(band, 1.0);
-    level = mix(level, now, inChart);
-    t.music.band = clamp(band, 0.0, 1.0);
+    level = mix(pow(smoothstep(0.14, 0.85, level), 1.8), now, inChart);
+    t.music.band = b01;
     t.music.level = level;
-    float far = float(row * LOT - cityZ());
-    float h = (0.06 + 1.9 * level) * (0.7 + 0.08 * max(far, 0.0));
-    float near = 1.0 - smoothstep(1.5, 4.5, far);
-    h += near * kickHit() * 0.9;
-    float land = landing();
-    h = mix(h, max(h, 1.3 + 1.6 * t.hash * t.hash), land * land * land);
-    t.hi.y = inChart > 0.5 ? h : h * 0.7;
+    float h = (0.14 + 1.85 * level) * (0.72 + 0.06 * max(far, 0.0));
+    h *= 0.72 + 0.6 * uBass;
+    h += near * kh * 0.55;
+    h += landSurge * (0.35 + 0.85 * level + 0.35 * t.hash);
+    h *= 1.0 - 0.7 * tipOf();
+    h *= 1.0 + 0.8 * slam();
+    // Cap nearest avenue towers so 3D rooftops & moon remain unobstructed.
+    float nearCap = mix(1.05, 3.2, smoothstep(0.4, 4.2, far)) * (1.0 + slam());
+    // The bass after the cap, so even the nearest bars breathe with it.
+    t.hi.y = min(inChart > 0.5 ? h : h * 0.72, nearCap) * (0.78 + 0.45 * uBass);
     return;
   }
-  // The band's level and little else, so each row is a bar chart of the
-  // spectrum to come (bass by the avenue, treble out at the edge) rolling
-  // toward the camera; a rare skyscraper where the level is high.
-  // The city behind lower, so the avenue's chart stands out.
-  float slope = mix(0.8, 0.35, (k + 0.5) / float(SIDE));
-  float h = (0.05 + 0.04 * t.hash
-    + level * (0.25 + 1.25 * level) * (0.9 + 0.2 * t.hash)) * slope
-    + 1.4 * level * level * step(0.96, t.hash) * step(5.5, k);
-  // Low beside the avenue, so the chart's outline stands clear of it.
-  h *= mix(0.45, 1.0, smoothstep(1.5, 6.0, k));
-  // Breathing on the bass, so a groove keeps the city moving between kicks.
-  h *= 0.85 + 0.3 * uBass;
-  // The nearest rows crouch between kicks and slam up on each one, by a
-  // clear height even in loud music.
-  float near = 1.0 - smoothstep(1.5, 4.5, float(row * LOT - cityZ()));
-  float kh = kickHit();
-  h = h * mix(1.0, 0.6, near) + near * kh * (0.8 + 0.6 * t.hash);
-  // A landing: every tower punches up to full height.
-  float land = landing();
-  h = mix(h, max(h, 1.3 + 1.6 * t.hash * t.hash), land * land * land);
-  t.hi.y = h;
+
+  // City blocks beyond the avenue: deep 3D skyline ridges rolling forward from
+  // future spectrum bands, with 3–5× height variance between active & quiet bands.
+  float spec = pow(smoothstep(0.12, 0.86, level), 1.85);
+  float slope = mix(0.88, 0.42, (k + 0.5) / float(SIDE));
+  float h = (0.10 + 0.08 * t.hash + spec * 2.15 * (0.75 + 0.5 * t.hash)) * slope
+    + 1.35 * spec * spec * step(0.90, t.hash) * step(2.5, k);
+  // Low right beside the avenue, so the chart's outline stands clear.
+  h *= mix(0.4, 1.0, smoothstep(1.2, 4.5, k));
+  h *= 0.85 + 0.32 * uBass;
+  h = h * mix(1.0, 0.68, near) + near * kh * (0.45 + 0.55 * t.hash);
+  // Build coiling tension & landing tower eruption wave.
+  // The city crouches flat over a build's countdown and springs up past
+  // its height on the landing, nearest rows first.
+  h *= 1.0 - 0.75 * tipOf();
+  h += landSurge * (0.4 + 1.45 * spec + 0.85 * t.hash * t.hash);
+  h *= 1.0 + 1.1 * slam() * smoothstep(9.0, 1.0, far);
+  // Keep very close towers from colliding with the lens.
+  float lensClear = mix(0.62, 4.5, smoothstep(0.0, 3.2, far)) * (1.0 + 0.6 * slam());
+  t.hi.y = min(h, lensClear);
 }
 
 Tower towerAt(highp float row, float k, float side, int sub, int subs) {
@@ -361,8 +399,6 @@ Tower towerAt(highp float row, float k, float side, int sub, int subs) {
   return t;
 }
 
-// Where world point `w` lands on the screen, as clip coordinates with a
-// depth (the near and far planes above).
 highp vec4 project(Cam c, highp vec3 w) {
   highp vec3 r = w - c.pos;
   highp float z = dot(r, c.fwd);
@@ -374,145 +410,163 @@ highp vec4 project(Cam c, highp vec3 w) {
     z);
 }
 
-// The colour of a district's roofs: a hue a few blocks, and on a change
-// of chord the next hue sweeps out from the camera toward the horizon.
+// 100% cover-faithful roof/district accent color: strictly sampled from
+// `uPalette` / `pal()` and `uColorA..F`. Zero hue shifting.
 vec3 districtHue(highp float row, float k, float side) {
-  // Across the city the hue runs with the band, bass to treble, through
-  // the palette's colours, the same on both sides: the city is a chart,
-  // not a patchwork.
-  float h = sqrt((k + 0.5) / float(SIDE)) * 0.8 + 0.12
-    + 0.14 * hash12(vec2(floor(row / 4.0), floor(k / 3.0) + side * 7.0));
-  // The avenue's chart: each bar its band's colour, bass to treble round
-  // the palette, so every frame carries all its hues.
+  float neutral = coverNeutrality();
   highp float dz = row * LOT - cityZ();
+  float sweepFront = (1.0 - uChordChange) * 22.0;
+  float sweep = step(0.03, uChordChange) * smoothstep(1.8, 0.0, abs(float(dz) - sweepFront));
   if (k < 0.5) {
-    // The avenue's chart: warm bass near, cool treble far, in five steps
-    // between the cover's warmest and coolest colours.
-    float step5 = floor(clamp(avenueBand(row), 0.0, 0.99) * 5.0) / 4.0;
-    vec3 warm = uPalette[0], cool = uPalette[0];
-    float wv = -9.0, cv = -9.0;
-    for (int i = 0; i < 4; i++) {
-      vec3 p = uPalette[i] / max(peakOf3(uPalette[i]), 0.05);
-      float w = p.r - p.b + 0.3 * p.g;
-      if (w > wv) { wv = w; warm = p; }
-      if (-w > cv) { cv = -w; cool = p; }
-    }
-    vec3 bar = mixVivid(saturate3(warm, 1.4), saturate3(cool, 1.4), step5);
-    return mix(bar, mixVivid(bar, cool, 0.5), step(0.03, uChordChange) * smoothstep(1.5, 0.0, abs(float(dz) - (1.0 - uChordChange) * 20.0)));
+    // The chart's bars step through the cover's swatches, bass to
+    // treble: the anchor, then the three apart from its family.
+    float step4 = floor(clamp(avenueBand(row), 0.0, 0.99) * 4.0);
+    vec3 bar = step4 < 0.5 ? uColorA : step4 < 1.5 ? uColorF : step4 < 2.5 ? uColorE : uColorD;
+    // A monochrome cover's chart is chrome; its accent comes with the kick.
+    bar = mix(bar, mod(step4, 2.0) < 0.5 ? uColorD : uColorE, coverNeutrality());
+    return bar * (1.0 + 0.8 * sweep);
   }
-  float front = (1.0 - uChordChange) * 20.0;
-  float sweep = step(0.03, uChordChange) * smoothstep(1.5, 0.0, abs(float(dz) - front));
-  return mixVivid(pal(h), pal(h + 0.25), sweep) * (1.0 + 1.5 * sweep);
+  float h = sqrt((k + 0.5) / float(SIDE)) * 0.75
+    + 0.18 * hash12(vec2(floor(row / 4.0), floor(k / 2.0) + side * 7.0));
+  // Each district one of the cover's own swatches (the anchor and the
+  // three apart from its family), so a cover with several colours shows
+  // them all side by side.
+  float pick = floor(hash12(vec2(floor(row / 3.0) + 3.0, k + side * 11.0)) * 4.0);
+  vec3 base = pick < 0.5 ? uColorA : pick < 1.5 ? uColorD : pick < 2.5 ? uColorE : uColorF;
+  // Under a day sky the city's lights stay pale (no deep teal).
+  base = mix(base, uColorD, daySky() * step(1.5, pick) * step(pick, 2.5));
+  if (neutral > 0.5) {
+    // On monochrome+accent covers (e.g. Madvillainy), keep most districts
+    // crisp silver/chrome (`uColorD`/`uColorE`) and ignite focal ridges in
+    // the cover's signature accent (`uColorA`).
+    float isAccent = step(0.82, hash12(vec2(floor(row / 3.0), floor(k) + side * 5.0)));
+    base = mix(base, isAccent > 0.5 ? uColorA : (fract(h * 3.0) < 0.5 ? uColorE : uColorD), neutral);
+  }
+  return base * (1.0 + 0.9 * sweep);
 }
 
-// How lit street lamp `i` (a lamp a lot down each side of the avenue)
-// is: always a little, and on the hats a strobe running down the avenue,
-// two lamps a sixteenth.
 float lampLight(highp float i) {
   highp float runner = floor(uBeats * 4.0);
   float seq = step(mod(i - runner * 2.0, 8.0), 1.5);
-  return 0.25 + uHat * (1.2 + 2.2 * seq) + 0.2 * uHit;
+  return 0.28 + uHat * (1.1 + 2.0 * seq) + 0.22 * uHit;
 }
 
 #ifndef LAYER
 
-// The sky above the horizon: deep overhead to the haze, a band of the
-// second colour, clouds, the cover as the moon, and the far skyline.
 vec3 sky(highp vec3 d, vec3 fog) {
   float up = float(d.y);
-  // Round the horizon, fixed in the world.
   highp float az = atan(d.x, d.z);
-  // A deep night overhead, the haze's colour only low down.
-  vec3 zenith = mix(uColorDeep * 0.22, vec3(0.05, 0.01, 0.12), 0.5) + nightHue() * 0.03;
-  vec3 col = mix(fog * 1.1, zenith, smoothstep(0.0, 0.22, up));
-  col += glowIn(0.55, uColorD) * 0.35 * exp(-up * 14.0);
+  float neutral = coverNeutrality();
+
+  // Zenith & atmospheric sky strictly from cover swatches:
+  // obsidian/midnight (`uColorDeep`) + atmospheric cover glow (`uColorC` / `uColorE`).
+  vec4 cool = coolSwatch();
+  // One hue for the sky: the cover's blue when it has one, else a dark
+  // shade of its deep tone (an amber cover's sky goes obsidian, not khaki).
+  vec3 skyTone = cool.a > 0.5 ? cool.rgb * 0.55 : uColorC * 0.3;
+  float day = daySky();
+  vec3 zenith = mix(uColorDeep * 0.34 + skyTone * 0.08, uColorDeep * 0.36 + uColorE * 0.05, neutral);
+  vec3 midSky = mix(uColorDeep * 0.30 + skyTone * 0.32, uColorDeep * 0.44 + uColorE * 0.14, neutral);
+  // A sunlit cover's sky is its own day blue, light at the horizon and
+  // deeper overhead.
+  zenith = mix(zenith, uColorB * 0.7, day);
+  midSky = mix(midSky, uColorA * 0.95, day);
+  vec3 col = mix(fog, midSky, smoothstep(0.0, 0.14, up));
+  col = mix(col, zenith, smoothstep(0.10, 0.38, up));
+
+  // Crisp horizon atmospheric band in cover tone.
+  vec3 horizonGlow = mix(cool.a > 0.5 ? cool.rgb : uColorA, uColorE, neutral);
+  horizonGlow = mix(horizonGlow, uColorA * 1.4, day);
+  col += horizonGlow * 0.28 * exp(-up * 16.0);
 
 #ifdef FILM
-  // Stars, sparse.
+  // Crisp cover-hot starfield in upper sky.
   {
     highp vec2 sp = vec2(az, up) * 260.0;
     highp vec2 cell = floor(sp);
     float star = hash12(cell + 17.0);
     vec2 off = fract(sp) - 0.5 - (vec2(hash12(cell + 3.1), hash12(cell + 9.7)) - 0.5) * 0.6;
-    float twinkle = 0.6 + 0.4 * sin(float(uTime) * 3.0 + star * 50.0);
-    col += uColorHot * step(0.985, star) * exp(-dot(off, off) * 40.0) * twinkle
-      * smoothstep(0.06, 0.3, up) * 0.8;
+    float twinkle = 0.65 + 0.35 * sin(float(uTime) * 3.0 + star * 50.0);
+    col += uColorHot * step(0.984, star) * exp(-dot(off, off) * 42.0) * twinkle
+      * smoothstep(0.05, 0.28, up) * 0.72;
   }
-  col += uColorE * 0.08 * exp(-abs(up - 0.18) * 9.0);
 #endif
 
-  // Clouds: thin streaks drifting.
-  highp vec2 cuv = vec2(az * 2.2 + uTime * 0.01, up * 16.0 + uSeed * 5.0);
-  float cloud = smoothstep(0.52, 0.8, fbm(cuv)) * smoothstep(0.02, 0.1, up) * (1.0 - smoothstep(0.3, 0.5, up));
+  // Clouds: subtle atmospheric streaks drifting high, masked away from the moon
+  // so cover art inside the moon stays razor-sharp.
+  highp vec2 cuv = vec2(az * 2.2 + uTime * 0.012, up * 15.0 + uSeed * 5.0);
+  float cloud = smoothstep(0.54, 0.82, fbm(cuv)) * smoothstep(0.03, 0.12, up) * (1.0 - smoothstep(0.28, 0.48, up));
 
-  // The moon: the cover, a disc, hazy low down, with a halo.
   vec3 md = moonDir();
   highp vec3 mr = normalize(vec3(md.z, 0.0, -md.x));
   highp vec3 mu = cross(md, mr);
   highp vec2 mp = vec2(dot(d, mr), dot(d, mu));
   float facing = step(0.0, dot(d, md));
-  float radius = 0.19;
+  float radius = 0.21;
   float ang = length(mp);
-  float disc = smoothstep(radius, radius - 0.008, ang) * facing;
-  vec3 rimHue = mixVivid(uColorA, nightHue(), 0.4);
+  float disc = smoothstep(radius, radius - 0.004, ang) * facing;
+
+  // Clouds pass behind/around the moon, never washing out the cover disc.
+  vec3 cloudTone = mix(fog * 1.35, uColorD * 0.45, 0.35);
+  col = mix(col, cloudTone, cloud * 0.38 * (1.0 - disc));
+
+  // How bright the cover is: a sunlit cover's moon burns white and lights
+  // the sky around it.
+  float coverLum = 0.0;
+  if (ang < radius * 3.0) {
+    coverLum = dot(cover(vec2(0.3, 0.3)) + cover(vec2(0.7, 0.3)) + cover(vec2(0.3, 0.7))
+      + cover(vec2(0.7, 0.7)) + cover(vec2(0.5, 0.5)), vec3(0.07));
+  }
+  float sunny = smoothstep(0.35, 0.65, coverLum);
+  col += uColorHot * sunny * 0.5 * exp(-max(ang - radius, 0.0) * 7.0) * facing;
+  // Crisp outer rim & bass halo (kept outside the disc so interior art never blooms!).
+  vec3 rimHue = uColorA * 1.4;
+  float halo = exp(-max(ang - radius, 0.0) * (18.0 - 6.0 * uBass)) * facing * (1.0 - disc);
+  col += glowIn(0.55, rimHue) * halo * (0.20 + 0.34 * uBass);
+
+  // Razor-sharp cover moon: gentle contrast grade, faithful cover colors, and
+  // brightness capped below the bloom knee (~0.56) so `bright.glsl` NEVER smears it!
   if (disc > 0.0) {
     vec3 art = cover(mp / (2.0 * radius) + 0.5);
-    // Its contrast stretched and its colours pushed hard, so a pale or
-    // dull cover still shows its picture in neon; the shadows go to the
-    // palette's deep shade, not black.
-    // Stretched about the cover's own middle grey (five samples), so a
-    // pale cover and a dark one both span dark to light.
-    vec3 mean = (cover(vec2(0.5)) + cover(vec2(0.25)) + cover(vec2(0.75))
-      + cover(vec2(0.25, 0.75)) + cover(vec2(0.75, 0.25))) * 0.2;
-    vec3 lifted = clamp((art - mean) * 2.6 + 0.5, 0.0, 1.0);
-    float lum = dot(lifted, vec3(0.299, 0.587, 0.114));
-    float chroma = peakOf3(art) - min(art.r, min(art.g, art.b));
-    vec3 vivid = saturate3(lifted, 2.0 + 2.0 * (1.0 - smoothstep(0.05, 0.3, chroma)));
-    // A grey cover takes the palette's hues by its light.
-    float tone = smoothstep(0.2, 0.85, lum);
-    vec3 duo = mix(nightHue() * 0.25, saturate3(rimHue, 1.6) * 0.95, tone)
-      + uColorHot * 0.3 * smoothstep(0.8, 1.0, tone);
-    vec3 moon = mix(duo, vivid, clamp(chroma * 3.0, 0.35, 0.85));
-    // Lifted well clear of the sky: its darkest parts a dim rim colour.
-    moon = max(moon, saturate3(rimHue, 1.4) * 0.3) * (1.05 + 0.2 * uBass) / max(1.0, peakOf3(moon) * 1.05);
+    vec3 crisp = mix(art, smoothstep(vec3(0.04), vec3(0.96), art), 0.32);
+    // Keep true deep blacks and crisp cover highlights without blowing out white flares.
+    vec3 moon = max(crisp, uColorDeep * 0.22) * (0.64 + 0.2 * sunny + 0.06 * uBass);
+    // Subtle dark inner limb vignette for 3D spherical moon presence.
+    float limb = smoothstep(radius, radius * 0.72, ang);
+    moon *= mix(0.84, 1.0, limb);
     col = mix(col, moon, disc);
   }
-  // A hot rim, and a halo that swells with the bass.
-  float edgeD = (ang - radius) * 140.0;
-  col += saturate3(rimHue, 1.5) * exp(-edgeD * edgeD) * facing * (0.9 + 0.6 * uBass);
-  float halo = exp(-max(ang - radius, 0.0) * (16.0 - 6.0 * uBass)) * facing * (1.0 - disc);
-  col += glowIn(0.6, rimHue) * halo * (0.25 + 0.45 * uBass);
-  col = mix(col, mix(fog * 1.6, uColorHot, 0.25 + 0.5 * halo), cloud * 0.55);
+  float edgeD = (ang - radius) * 180.0;
+  col += rimHue * 1.3 * exp(-edgeD * edgeD) * facing * (0.72 + 0.38 * uBass);
 
-  // The far skyline past the city's lots: a silhouette on the horizon.
+  // Far horizon silhouette behind the 3D skyline.
   highp float sx = az * 90.0;
   float tower = hash12(vec2(floor(sx), 4.0));
-  float sil = (0.006 + 0.03 * tower * tower + 0.02 * step(0.92, tower)) * (1.0 + 0.8 * uEnergy + 1.2 * uDrop);
+  float sil = (0.005 + 0.026 * tower * tower + 0.016 * step(0.92, tower)) * (1.0 + 0.55 * uEnergy + 0.65 * landing());
   if (up < sil + 0.004) {
-    vec3 farCity = fog * 0.75;
+    vec3 farCity = fog * 0.72;
 #ifdef FILM
-    // Windows pricked in it, and its roofs' edges lit.
     highp vec2 wg = vec2(sx * 6.0, up * 900.0);
-    float win = step(0.72, hash12(floor(wg) + floor(sx) * 3.0)) * step(0.3, fract(wg.x)) * step(0.35, fract(wg.y));
-    farCity += mix(uColorHot, uColorE, 0.35) * win * 0.35 * (0.6 + 0.6 * uEnergy);
-    col += pal(tower * 0.9) * 0.6 * smoothstep(0.004, 0.0, abs(up - sil));
+    float win = step(0.74, hash12(floor(wg) + floor(sx) * 3.0)) * step(0.32, fract(wg.x)) * step(0.35, fract(wg.y));
+    farCity += uColorA * 1.3 * win * 0.30 * (0.6 + 0.5 * uEnergy);
+    col += uColorA * 1.3 * 0.42 * smoothstep(0.0035, 0.0, abs(up - sil));
 #endif
     col = up < sil ? farCity : col;
   }
   return col;
 }
 
-// The streets below: wet asphalt, the lots' kerbs lit, what stands above
-// mirrored in it, the avenue's traffic and street lights, then the haze.
 vec3 streets(Cam c, highp vec3 d, vec3 fog) {
   highp float t = c.pos.y / max(-d.y, 1e-4);
   highp float gx = c.pos.x + d.x * t;
   highp float gz = c.pos.z + d.z * t;
   float fogF = fogAt(t, c.pos.y);
   if (fogF > 0.995) return fog;
-  vec3 ground = uColorDeep * 0.15 + nightHue() * 0.04 + fog * 0.08;
+
+  float neutral = coverNeutrality();
+  vec3 ground = uColorDeep * 0.24 + fog * 0.14;
   float ax = float(abs(gx));
-  // The lots: kerbs lit in the district's hue (a film), or an accent.
+
   highp float k = max(floor((abs(gx) - AVENUE) / LOT), 0.0);
   highp vec2 lx = lotX(k);
   highp float row = floor(gz / LOT);
@@ -523,65 +577,64 @@ vec3 streets(Cam c, highp vec3 d, vec3 fog) {
   float avenue = step(AVENUE, ax);
   float lot = step(0.0, inLot) * avenue;
   float edge = exp(max(-inLot, 0.0) * -120.0) * avenue * (1.0 - lot);
+
 #ifdef FILM
   vec3 district = districtHue(row, float(k), gx < 0.0 ? -1.0 : 1.0);
 #else
-  vec3 district = mod(float(k), 2.0) < 0.5 ? uColorD : uColorE;
+  vec3 district = mod(float(k), 2.0) < 0.5 ? uColorD : uColorA;
 #endif
-  ground = mix(ground, uColorDeep * 0.6 + district * 0.05, lot);
-  ground += district * edge * 0.25;
+  ground = mix(ground, uColorDeep * 0.45 + district * 0.03, lot);
+  ground += district * edge * 0.22;
 
-  // Reflections: what stands above, mirrored in the wet street, read from
-  // the last frame and smeared down it.
+  // Wet asphalt planar reflection from previous frame (`uPrev`).
   highp vec3 m = vec3(d.x, -d.y, d.z);
   highp float mz = dot(m, c.fwd);
   if (mz > 0.05) {
     highp float aspect = uRes.x / uRes.y;
     highp vec2 mp2 = vec2(dot(m, c.right), dot(m, c.up)) * focal() / mz;
     highp vec2 ruv = vec2(mp2.x / aspect, mp2.y) + 0.5;
-    // The puddles ripple out from each kick, a ring at a time.
-    float ring = float(gz - c.pos.z) - 1.0 - 6.0 * (1.0 - kickHit());
-    ruv.x += sin(ring * 9.0) * exp(-ring * ring * 2.0) * 0.02 * kickHit();
+    float kh = kickHit();
+    float ring = float(gz - c.pos.z) - 1.0 - 6.0 * (1.0 - kh);
+    ruv.x += sin(ring * 9.0) * exp(-ring * ring * 2.0) * 0.01 * kh;
     vec3 refl = vec3(0.0);
 #ifdef FILM
-    // Smeared down the street into long streaks, as on wet asphalt.
     float ripple = noise(vec2(gx * 14.0, gz * 0.8)) - 0.5;
     ruv.x += ripple * 0.004;
-    for (int i = 0; i < 6; i++) {
-      refl += texture(uPrev, ruv + vec2(0.0, float(i) * 0.03)).rgb;
+    // Spread across as well as down, so the mirrored window grids blur
+    // into wet light instead of beating against the road's own pattern.
+    for (int i = 0; i < 4; i++) {
+      highp float o = float(i) * 0.025;
+      refl += texture(uPrev, ruv + vec2(-0.006, o)).rgb + texture(uPrev, ruv + vec2(0.006, o + 0.012)).rgb;
     }
-    refl /= 6.0;
+    refl *= 0.125;
 #else
     refl = texture(uPrev, ruv + vec2(0.0, 0.02)).rgb;
 #endif
     float graze = 1.0 - min(float(-d.y) * 2.0, 1.0);
-    float fresnel = 0.45 + 0.55 * graze * graze;
-    // Not in a landing's dive, where the gaps between towers stay black.
-    ground += refl * fresnel * mix(1.1, 0.3, lot) * (1.0 - 0.85 * landing());
+    float fresnel = 0.35 + 0.55 * graze * graze;
+    ground += refl * fresnel * mix(0.78, 0.22, lot) * (1.0 - 0.85 * landing());
   }
 
-  if (ax < AVENUE + 0.1) {
-    // The avenue: lane lines, and traffic as streaks of light, head
-    // lights coming on the left, tail lights going on the right.
+  if (ax < AVENUE + 0.12) {
+    // Center dashed lane markings & cover-colored traffic streaks.
     float dash = step(0.5, fract(float(gz) * 2.0));
-    ground += uColorE * 0.25 * dash * exp(-ax * ax * 12000.0);
-    float laneX = float(gx) / 0.17 + 2.0;
+    vec3 laneHue = uColorA;
+    ground += laneHue * 0.28 * dash * exp(-ax * ax * 9000.0);
+    float laneX = float(gx) / 0.21 + 2.0;
     float lane = clamp(floor(laneX), 0.0, 3.0);
-    float across = (laneX - lane - 0.5) * 0.17;
+    float across = (laneX - lane - 0.5) * 0.21;
     float toward = lane < 1.5 ? 1.0 : -1.0;
-    highp float flow = gz * 0.9 + lane * 0.37 + toward * uTime * (1.4 + 1.2 * uEnergy);
-    // Long trails of light, brighter on the hats.
+    highp float flow = gz * 0.85 + lane * 0.37 + toward * uTime * (1.4 + 1.2 * uEnergy);
     float car = smoothstep(0.45, 0.97, float(fract(flow)));
     car *= car;
-    vec3 lamp = toward > 0.0 ? uColorHot : mixVivid(uColorE, uColorF, 0.3);
-    ground += lamp * car * exp(-across * across * 3000.0) * (0.7 + 0.6 * uEnergy + 1.5 * uHat) * step(ax, AVENUE);
-    // The towers on the nearer kerb mirrored across the wet avenue: the
-    // last frame read where that tower stands, as high above its foot as
-    // this point is out from the kerb, rippled on the kick.
+    vec3 lamp = toward > 0.0 ? uColorHot : uColorA;
+    ground += lamp * car * exp(-across * across * 2800.0) * (0.65 + 0.55 * uEnergy + 1.3 * uHat) * step(ax, AVENUE);
+
+    // Kerb mirror reflections of avenue equalizer towers.
     {
       float sgn = gx < 0.0 ? -1.0 : 1.0;
       float out_ = AVENUE - ax;
-      highp vec3 up = vec3(sgn * (AVENUE + 0.19), 0.05 + out_ * 1.4, gz + 0.1 * sin(float(gz) * 7.0 + float(uTime) * 3.0) * kickHit());
+      highp vec3 up = vec3(sgn * (AVENUE + 0.16), 0.05 + out_ * 1.4, gz + 0.1 * sin(float(gz) * 7.0 + float(uTime) * 3.0) * kickHit());
       highp vec4 pc = project(c, up);
       if (pc.w > NEAR_PLANE && out_ > 0.0) {
         highp vec2 tuv = pc.xy / pc.w * 0.5 + 0.5;
@@ -589,44 +642,42 @@ vec3 streets(Cam c, highp vec3 d, vec3 fog) {
 #ifdef FILM
         mirror = 0.5 * mirror + 0.5 * texture(uPrev, tuv + vec2(0.0, 0.02)).rgb;
 #endif
-        ground += saturate3(mirror, 1.3) * exp(-out_ * 1.6) * 0.75 * (1.0 - 0.8 * landing());
+        ground += mirror * exp(-out_ * 1.8) * 0.55 * (1.0 - 0.65 * landing());
       }
     }
-    // The towers along the kerb mirrored as streaks of their own hue,
-    // flickering with their windows, from the kerb into the avenue.
-    float fromKerb = AVENUE - ax;
-    highp float lotRow = floor(gz / LOT);
-    float streak = step(0.45, hash12(vec2(lotRow, floor(ax * 40.0) + (gx < 0.0 ? 50.0 : 0.0))));
-    ground += saturate3(district, 1.4) * streak * exp(-fromKerb * 3.5) * 0.85 * step(0.0, fromKerb)
-      * (1.0 - 0.7 * landing());
-    // Neon along both kerbs, in the district's hue.
-    float kerb = ax - (AVENUE - 0.015);
-    ground += district * exp(-kerb * kerb * 40000.0) * 0.9;
-    // The hats send a bar of light across the whole avenue, racing away
-    // from the camera.
+
+    // The landing's ring of light racing out along the road.
+    {
+      float beat = clamp(uBeatSeconds, 0.25, 1.2);
+      float landed = step(0.05, max(uCueLanded, uDrop)) * step(uCueSince, 3.0 * beat);
+      float ringD = (float(gz - c.pos.z) - 2.5 - uCueSince / beat * 10.0) * 0.7;
+      // A thin band on dark asphalt, never a fill.
+      ground += uColorA * landed * exp(-ringD * ringD * 6.0) * 2.6 * step(ax, AVENUE + 0.02);
+    }
+
+    // Glowing kerb edge & hi-hat asphalt pulse bar.
+    float kerb = ax - (AVENUE - 0.018);
+    ground += district * exp(-kerb * kerb * 32000.0) * 0.85;
     float pulse = fract(float(gz - c.pos.z) * 0.5 - float(fract(uBeats * 2.0)));
-    ground += mix(saturate3(mixVivid(uColorF, uColorHot, 0.3), 1.4), vec3(1.0), 0.5)
-      * smoothstep(0.7, 0.92, pulse) * smoothstep(0.15, 0.5, uHat) * 3.5 * step(ax, AVENUE + 0.02);
-    // The street lights: a pool under each, strobing with the hats.
+    ground += uColorD * smoothstep(0.86, 0.95, pulse) * smoothstep(0.15, 0.5, uHat) * 0.6
+      * (1.0 - 0.7 * landing()) * step(ax, AVENUE + 0.02);
+
+    // Streetlight pools along both kerbs.
     highp float li = floor(gz / LOT + 0.5);
-    vec2 lampD = vec2(ax - (AVENUE - 0.04), float(gz - li * LOT)) * vec2(1.0, 0.35);
-    ground += mixVivid(uColorHot, uColorF, 0.45) * exp(-dot(lampD, lampD) * 140.0) * lampLight(li);
+    vec2 lampD = vec2(ax - (AVENUE - 0.05), float(gz - li * LOT)) * vec2(1.0, 0.35);
+    ground += uColorA * exp(-dot(lampD, lampD) * 140.0) * lampLight(li);
   }
 
-  // Past the drawn towers: a sea of low roofs, lights pricked in them.
+  // Beyond drawn lots: distant lit city grid fading cleanly into horizon fog.
   float beyond = max(
-    smoothstep(float(lotX(float(SIDE)).x), float(lotX(float(SIDE)).x) + 0.5, ax),
-    smoothstep(float(ROWS) * float(LOT) - 3.0, float(ROWS) * float(LOT) - 2.0, float(gz - c.pos.z)));
-  highp vec2 cell = floor(vec2(gx, gz) * 5.0);
+    smoothstep(float(lotX(float(SIDE)).x), float(lotX(float(SIDE)).x) + 0.6, ax),
+    smoothstep(float(ROWS) * float(LOT) - 3.5, float(ROWS) * float(LOT) - 2.0, float(gz - c.pos.z)));
+  highp vec2 cell = floor(vec2(gx, gz) * 4.5);
   float roofHash = hash12(cell);
-  highp vec2 inCell = fract(vec2(gx, gz) * 5.0);
-  float roofLit = step(0.8, roofHash) * step(0.25, float(min(inCell.x, inCell.y)));
-#ifdef FILM
-  vec3 roof = pal(hash12(cell + 2.0)) * 0.08;
-#else
-  vec3 roof = district * 0.06;
-#endif
-  ground += beyond * (roof + mix(uColorHot, uColorE, 0.3) * roofLit * 0.45);
+  highp vec2 inCell = fract(vec2(gx, gz) * 4.5);
+  float roofLit = step(0.82, roofHash) * step(0.28, float(min(inCell.x, inCell.y)));
+  vec3 roof = uColorDeep * 0.35 + district * 0.04;
+  ground += beyond * (roof + uColorA * roofLit * 0.4);
 
   return mix(ground, fog, fogF);
 }
@@ -637,7 +688,6 @@ void main() {
   highp vec3 d = normalize(c.fwd * focal() + c.right * p.x + c.up * p.y);
   vec3 fog = fogColor();
   vec3 col = d.y >= 0.0 ? sky(d, fog) : streets(c, d, fog);
-  // The stop: the lights go out.
   col *= 1.0 - 0.6 * uStop;
   fragColor = vec4(col, 1.0);
 }

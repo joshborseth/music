@@ -197,21 +197,13 @@ export const screenLook = (music: MomentMusic, color: Rgb): ScreenLook => {
         0.1 * land +
         0.012 * parts.bass * parts.bass * lively) *
         big,
-    bulge:
-      ((0.08 + 0.04 * hard) * beatHit +
-        0.08 * drop * drop +
-        0.4 * land * land) *
-      big,
+    bulge: (0.02 + 0.01 * hard) * beatHit * big,
     lift:
       (1 + lifted + 0.35 * build + 0.3 * quicken) *
       held *
       big *
       (1 - strobeDim),
-    split:
-      (0.0015 * drop * drop * drop +
-        0.002 * parts.snare * lively +
-        0.002 * land * land) *
-      big,
+    split: 0,
     glow:
       (0.35 +
         0.5 * music.energy +
@@ -222,7 +214,7 @@ export const screenLook = (music: MomentMusic, color: Rgb): ScreenLook => {
       big *
       (1 + 0.1 * Math.min(parts.repeat, 3)),
     saturation:
-      1.2 + 0.12 * music.energy + 0.15 * drop + 0.1 * climax + 0.15 * build,
+      1.04 + 0.06 * music.energy + 0.08 * drop + 0.06 * climax + 0.06 * build,
     flash: [
       (color[0] + 0.3 * (1 - color[0])) * flash,
       (color[1] + 0.3 * (1 - color[1])) * flash,

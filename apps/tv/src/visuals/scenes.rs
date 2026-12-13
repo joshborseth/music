@@ -212,8 +212,8 @@ pub const SCENES: &[SceneSpec] = &[
         ..scene("Lasers", 0.9, shader!("lasers.glsl"))
     },
     SceneSpec {
-        // The lace by feedback, then sparks on the seed ring, mirrored
-        // into every petal (2 × the folds a spark: 12 to 72 copies).
+        // The carved dome, raymarched, then motes in its air seen
+        // through the same camera.
         layers: &[Layer {
             blend: Blend::Add,
             with_scene: true,
@@ -228,11 +228,12 @@ pub const SCENES: &[SceneSpec] = &[
         ..scene("Mandala", 0.7, shader!("mandala.glsl"))
     },
     SceneSpec {
-        // The sky, the orbits and the sun, then the hits to come as
-        // points: `SUBS` for each row of the score and part (the body, a
-        // snare's tail, a hat's sparks).
+        // The floor, the orbits, the fence, and the sun, then the hits to
+        // come as points in the same 3D world, blended over it so a planet
+        // hides what is behind: `SUBS` for each row of the score and part
+        // (the body, a snare's tail, a hat's sparks, the lead's ribbon).
         layers: &[Layer {
-            blend: Blend::Add,
+            blend: Blend::Alpha,
             with_scene: true,
             film_vertices: 4 * 128 * 20,
             ..layer(
@@ -283,12 +284,13 @@ pub const SCENES: &[SceneSpec] = &[
     scene("Fractal", 0.86, shader!("fractal.glsl")),
     SceneSpec {
         // The hall, its gates and walls; then the melody's ribbon (a
-        // strip of 2 × 96 vertices, 2 × 320 in a film), added; then the
-        // panes a landing breaks the walls into (a quad each: 96, 400 in
-        // a film), over it.
+        // strip of 2 × 96 vertices, 2 × 320 in a film), over it (added, a
+        // cover hue over white glass turned pastel); then the panes a
+        // landing breaks the walls into (a quad each: 96, 400 in a film),
+        // over it.
         layers: &[
             Layer {
-                blend: Blend::Add,
+                blend: Blend::Alpha,
                 with_scene: true,
                 film_vertices: 2 * 320,
                 ..layer(

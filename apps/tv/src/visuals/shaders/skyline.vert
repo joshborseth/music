@@ -1,19 +1,16 @@
-// SKYLINE (towers): the city's towers as solid boxes, depth-tested, drawn
-// after skyline.glsl (`with_scene`: the camera and the city's plan come
-// from there). `ROWS` rows of `2 * SIDE` lots, the nearest row first,
-// `BOXES` boxes a lot, all in one draw. Each box is only the three faces that can face the
-// camera (the end toward it, the side toward it, the roof if it is above),
-// six vertices a face. On the TV a lot is one box; a film draws two towers
-// a lot, each with a setback and a spire (`uVertices` / 18 boxes).
+// SKYLINE (towers): solid depth-tested 3D towers drawn after skyline.glsl.
+// Separated widths and alleys give genuine 3D skyline gaps against the sky;
+// tall towers on FILM sprout architectural setbacks and spires.
 
-flat out vec4 vBox;   // the face's width, its top (a roof: its depth), kind (0 end, 1 side, 2 roof), hash
+flat out vec4 vBox;   // width, top (roof: depth), kind (0 front/back, 1 side, 2 roof), hash
 flat out vec3 vRim;
-flat out vec4 vLight; // windows lit, hot, 1 for a billboard of the cover, its full height
-flat out vec3 vRim2;  // the second hue, which the snare flips windows to
+flat out vec3 vRim2;
+flat out vec4 vLight; // windows lit, hot, billboard flag, full height
 flat out vec3 vFogColor;
-flat out float vLand; // how hard a landing is hitting
-flat out float vDz;   // how far ahead of the camera the tower stands
-out vec2 vFace;       // across the face and up it (a roof: across and along), world units
+flat out float vLand;
+flat out float vDz;
+flat out float vSideSign;
+out vec2 vFace;
 out float vFog;
 
 void hide() {
@@ -25,6 +22,7 @@ void hide() {
   vFogColor = vec3(0.0);
   vLand = 0.0;
   vDz = 0.0;
+  vSideSign = 1.0;
   vFace = vec2(0.0);
   vFog = 0.0;
 }
@@ -50,7 +48,6 @@ void main() {
   int tier = box - sub * 3;
 
   Tower t = lotAt(row, k, side, sub, subs);
-  // An empty lot, or an end or side facing away: nothing to read.
   bool away = face == 0 ? (c.pos.z >= t.lo.z && c.pos.z <= t.hi.z)
     : (face == 1 && c.pos.x >= t.lo.x && c.pos.x <= t.hi.x);
   if (t.built < 0.5 || away) {
@@ -61,31 +58,30 @@ void main() {
   highp vec3 lo = t.lo;
   highp vec3 hi = t.hi;
   float full = float(hi.y);
-  // A film's setbacks: a narrower tier on a tall tower, a spire on some.
+
+  // Architectural setbacks & spires on tall towers (FILM).
   if (tier >= 1) {
     float tall = float(hi.y);
-    // Only the tall bars, so the setbacks don't scramble the chart.
-    if (tall < 0.7 || k < 0.5) {
+    if (tall < 0.55 || (k < 0.5 && tall < 0.9)) {
       hide();
       return;
     }
-    // Insets by share of the box, so a film's half-depth towers keep theirs.
-    highp vec2 inset = (hi.xz - lo.xz) * 0.2;
+    highp vec2 inset = (hi.xz - lo.xz) * 0.22;
     lo.xz += inset;
     hi.xz -= inset;
     lo.y = hi.y;
-    hi.y = hi.y + tall * 0.15;
+    hi.y = hi.y + tall * 0.16;
     full = float(hi.y);
     if (tier == 2) {
-      if (t.hash < 0.96) {
+      if (t.hash < 0.72) {
         hide();
         return;
       }
-      highp vec2 spire = (hi.xz - lo.xz) * 0.36;
+      highp vec2 spire = (hi.xz - lo.xz) * 0.40;
       lo.xz += spire;
       hi.xz -= spire;
       lo.y = hi.y;
-      hi.y = hi.y + tall * 0.35;
+      hi.y = hi.y + tall * 0.30;
       full = float(hi.y);
     }
   }
@@ -97,8 +93,8 @@ void main() {
   float kind = float(face);
   float width;
   float top;
+  float sideSign = side;
   if (face == 0) {
-    // The end toward the camera.
     highp float z;
     if (c.pos.z < lo.z) z = lo.z;
     else if (c.pos.z > hi.z) z = hi.z;
@@ -107,24 +103,22 @@ void main() {
       return;
     }
     w = vec3(mix(lo.x, hi.x, a), mix(lo.y, hi.y, b), z);
-    vFace = vec2(w.x - lo.x, w.y);
+    vFace = vec2(w.x - lo.x, w.y - lo.y);
     width = float(hi.x - lo.x);
-    top = float(hi.y);
+    top = float(hi.y - lo.y);
   } else if (face == 1) {
-    // The side toward the camera.
     highp float x;
-    if (c.pos.x < lo.x) x = lo.x;
-    else if (c.pos.x > hi.x) x = hi.x;
+    if (c.pos.x < lo.x) { x = lo.x; sideSign = -1.0; }
+    else if (c.pos.x > hi.x) { x = hi.x; sideSign = 1.0; }
     else {
       hide();
       return;
     }
     w = vec3(x, mix(lo.y, hi.y, b), mix(lo.z, hi.z, a));
-    vFace = vec2(w.z - lo.z, w.y);
+    vFace = vec2(w.z - lo.z, w.y - lo.y);
     width = float(hi.z - lo.z);
-    top = float(hi.y);
+    top = float(hi.y - lo.y);
   } else {
-    // The roof, seen from above.
     if (c.pos.y < hi.y) {
       hide();
       return;
@@ -137,46 +131,63 @@ void main() {
 
   gl_Position = project(c, w);
   vBox = vec4(width, top, kind, t.hash);
-  vRim = districtHue(row, k, side);
-  // The row the music is reaching now: its roofs and corners flare, a
-  // crest rolling toward the camera.
+  // The avenue's chart rows marked by the size: windows there keep the
+  // cover's accent while the city behind takes its other colours.
+  vSideSign = sideSign * (k < 0.5 ? 2.0 : 1.0);
+
+  // Bounded architectural rim hue (strictly from cover palette, never blown to 6x).
+  vec3 rim = districtHue(row, k, side);
   float beatS = clamp(uBeatSeconds, 0.25, 1.2);
   float crest = t.music.ahead / (0.5 * beatS);
-  vRim *= 1.0 + 3.0 * exp(-crest * crest);
-  // Windows lit with the spectrum heard now, all of them on a landing;
-  // the lights go out when the music stops.
+  rim *= 1.0 + 0.85 * exp(-crest * crest);
+
   float now = spectrum(t.music.band);
-  float lit = (0.18 + 0.35 * now + 0.12 * uEnergy + 0.15 * t.music.level) * (1.0 - 0.85 * uStop);
-  // A verse's slow programme: each four-bar phrase one district in four
-  // lights up and its edges burn, in turn, so bar 20 differs from bar 4.
-  float district = floor(row / 8.0) + floor(k / 3.0) * 2.0 + (side > 0.0 ? 1.0 : 0.0);
+  float lit = (0.20 + 0.34 * now + 0.14 * uEnergy + 0.16 * t.music.level) * (1.0 - 0.85 * uStop);
+
+  // 4-bar district activation shift.
+  float district = floor(row / 6.0) + floor(k / 3.0) * 2.0 + (side > 0.0 ? 1.0 : 0.0);
   float turn = step(abs(mod(district - phrase(), 4.0)), 0.5) * step(0.5, k);
-  lit += 0.35 * turn;
-  vRim *= 1.0 + 0.6 * turn;
-  // The city behind dimmer than the avenue's chart, whose roofs carry a
-  // bright cap so its outline reads as a graph.
-  if (k > 0.5) {
-    lit *= 0.75;
-    vRim *= 0.75;
+  lit += 0.25 * turn;
+  rim *= 1.0 + 0.3 * turn;
+
+  if (k < 0.5) {
+    // Toward white only on a monochrome cover; a coloured one keeps its
+    // hue (white turns crimson pink).
+    rim = mix(rim, uColorHot, 0.2 * coverNeutrality()) * 1.15;
   } else {
-    vRim *= 1.6;
+    lit *= 0.82;
+    rim *= 0.88;
   }
-  float hot = landing();
-  hot *= hot;
-  hot *= hot * 0.8;
-  // A build lights the city row by row out toward the horizon, counting
-  // down to the landing.
-  float front = building() * float(ROWS) * float(LOT);
+
+  float land = landing();
+  float hot = land * land * land * 0.65;
+  // The countdown: a wall of hot windows rolls in from the horizon over
+  // the build's last bars, a row a half beat, and reaches the camera as
+  // it lands.
+  float beatS0 = clamp(uBeatSeconds, 0.25, 1.2);
+  float front = uCueIn / beatS0 * 2.0 * float(LOT) + 1.0;
   float dz = float(row * LOT - c.pos.z);
-  hot = max(hot, 0.75 * building() * step(dz, front) * step(-1.0, dz));
-  // Some tall towers carry the cover on a billboard.
-  float board = step(0.9, t.hash2) * step(0.6, full) * float(tier == 0 && face < 2);
-  vLight = vec4(max(lit, hot), hot, board, full);
-  // The palette's hue farthest from the rim's.
-  vec3 second = uPalette[0];
+  float rolling = building() * step(uCueIn, 8.0 * beatS0);
+  hot = max(hot, 0.85 * rolling * step(front, dz) * step(dz, front + 3.0 * float(LOT)));
+  hot = max(hot, 0.3 * building() * step(dz, float(ROWS) * float(LOT) * building()));
+  // The landing lights every window, and a ring of hot rows spreads out
+  // from the camera over the beat after it.
+  float sl = slam();
+  hot = max(hot, 0.9 * sl);
+  float ringAt = uCueSince / beatS0 * 10.0;
+  hot = max(hot, step(uCueSince, 3.0 * beatS0) * step(0.05, max(uCueLanded, uDrop))
+    * exp(-pow((dz - ringAt) * 0.7, 2.0)));
+
+  // Crisp cover billboards on select tall tower shafts.
+  float board = step(0.89, t.hash2) * step(0.65, full) * float(tier == 0 && face < 2);
+  vLight = vec4(max(lit, hot * 0.85), hot, board, full);
+  vRim = rim;
+
+  // Second cover swatch for snare window alternates.
+  vec3 second = uColorD;
   float apart = 0.0;
   for (int i = 0; i < 4; i++) {
-    float d = distance(normalize(uPalette[i] + 1e-3), normalize(vRim + 1e-3));
+    float d = distance(normalize(uPalette[i] + 1e-3), normalize(rim + 1e-3));
     if (d > apart) {
       apart = d;
       second = uPalette[i];
@@ -184,7 +195,7 @@ void main() {
   }
   vRim2 = second;
   vFogColor = fogColor();
-  vLand = landing();
+  vLand = land;
   vDz = float(0.5 * (t.lo.z + t.hi.z) - c.pos.z);
   vFog = fogAt(length(w - c.pos), c.pos.y);
 }

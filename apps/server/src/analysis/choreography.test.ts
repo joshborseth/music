@@ -114,16 +114,16 @@ describe('choreography', () => {
       ]),
     ).toEqual([
       // Into the verse, much louder: rushes through.
-      [8, 'ZoomThrough', 2],
+      [8, 'ZoomThrough', 1],
       // The drop shatters on its beat.
-      [24, 'Shatter', 2],
+      [24, 'Shatter', 1],
       // Falling into the breakdown: melts.
-      [40, 'Melt', 4],
+      [40, 'Melt', 1.5],
       // A louder verse after the breakdown: rushes through.
-      [48, 'ZoomThrough', 2],
+      [48, 'ZoomThrough', 1],
       // The climax lands: shatters.
-      [64, 'Shatter', 2],
-      [80, 'Melt', 4],
+      [64, 'Shatter', 1],
+      [80, 'Melt', 1.5],
     ])
   })
 
@@ -177,11 +177,11 @@ describe('choreography', () => {
       ],
     })
     expect(calm.transitions.map(({ kind, beats }) => [kind, beats])).toEqual([
-      ['Wipe', 8],
+      ['Wipe', 2],
       // The louder chorus is the climax.
-      ['Shatter', 2],
-      ['Wipe', 4],
-      ['Datamosh', 4],
+      ['Shatter', 1],
+      ['Wipe', 1],
+      ['Datamosh', 1.5],
     ])
   })
 

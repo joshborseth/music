@@ -1,11 +1,12 @@
-// ORRERY (bodies): every hit to come as a hard-edged point sprite on its
-// part's orbit (comes after orrery.glsl, `with_scene`), `SUBS` points for
-// each row of the score and part. On its way to the now line: a kick is a
-// ringed planet, a snare a comet's head with its tail (the other points,
-// back along the orbit), a hat a spark, a lead note a gem. Crossing the
-// line it fires: a kick bursts in a ring and throws its points out as
-// debris, a snare in a wide cross flare as its tail sweeps in after it, a
-// hat sprays its points as sparks along the orbit, a gem flashes.
+// ORRERY (bodies): every hit to come as a point sprite in the orrery's 3D
+// world (comes after orrery.glsl, `with_scene`), round its part's orbit,
+// seen through the same camera: nearer is bigger. `SUBS` points for each
+// row of the score and part. On its way to the gate: a kick is a planet
+// lit from the sun, a snare a comet with its tail back along its orbit, a
+// hat a glint, the lead a ribbon of light floating as high over its orbit
+// as its pitch. Crossing the gate it fires: a kick flares and throws its
+// points out as debris in every direction, a snare flashes as its tail
+// sweeps in after it, a hat sprays sparks, the lead's note flashes.
 
 #ifdef FILM
 const int SUBS = 20;
@@ -13,11 +14,13 @@ const int SUBS = 20;
 const int SUBS = 4;
 #endif
 const int INSTRUMENTS = 4;
+// The most a sprite may grow, in heights of the picture.
+float capPx = 0.45;
 
 out vec3 vColor;
 out vec3 vColor2;
 out float vShape;
-out vec2 vDir;
+out vec3 vDir;
 out float vSize;
 
 void hide() {
@@ -26,33 +29,44 @@ void hide() {
   vColor = vec3(0.0);
   vColor2 = vec3(0.0);
   vShape = 0.0;
-  vDir = vec2(1.0, 0.0);
+  vDir = vec3(0.0, 0.0, 1.0);
   vSize = 1.0;
 }
 
-// Nearer the viewer (lower in the tilted plane) is a little larger.
-float nearness(vec2 q) {
-  return clamp(1.0 - 0.45 * q.y, 0.7, 1.4);
+// How much of a point the sun hides (1 seen, 0 behind it).
+float seen(vec3 p) {
+  vec3 v = p - gPos;
+  float len = length(v);
+  vec3 rd = v / len;
+  float b = dot(gPos, rd);
+  float h = b * b - (dot(gPos, gPos) - SUN_R * SUN_R * gScale * gScale);
+  if (h <= 0.0) return 1.0;
+  return -b - sqrt(h) < len ? 0.0 : 1.0;
 }
 
-// Hidden behind the sun's disc.
-float behindSun(vec2 q, vec2 p) {
-  float covered = smoothstep(sunRadius(), sunRadius() * 0.9, length(p - sunAt()));
-  return 1.0 - covered * step(0.0, q.y);
-}
-
-void place(vec2 p, float size, vec3 color, vec3 color2, float shape, vec2 dir) {
-  float px = max(size * uRes.y / 1080.0, 1.0);
-  gl_Position = placed(p);
-  gl_PointSize = px;
+// A sprite `size` across in the world (at least `least` pixels) at `p`;
+// `light` toward the sun, in the camera's terms.
+void place(vec3 p, float size, float least, vec3 color, vec3 color2, float shape) {
+  vec3 v = p - gPos;
+  float z = dot(v, gFw);
+  if (z < 0.1) {
+    hide();
+    return;
+  }
+  vec2 s = vec2(dot(v, gRt), dot(v, gUp)) * gF / z;
+  float px = clamp(size * gF / z * uRes.y, least * uRes.y / 1080.0, capPx * uRes.y);
+  vec3 toSun = normalize(-p);
+  gl_Position = placed(s);
+  gl_PointSize = max(px, 1.0);
   vColor = color;
   vColor2 = color2;
   vShape = shape;
-  vDir = dir;
-  vSize = px;
+  vDir = vec3(dot(toSun, gRt), dot(toSun, gUp), -dot(toSun, gFw));
+  vSize = max(px, 1.0);
 }
 
 void main() {
+  setup();
   int id = gl_VertexID;
   int sub = id % SUBS;
   int rest = id / SUBS;
@@ -67,18 +81,53 @@ void main() {
     hide();
     return;
   }
-  // Coming in over the stretch behind the now line.
-  float sweep = lookBeats() * beatSec() / SWEEP;
-  float fadeIn = smoothstep(min(AHEAD + 0.3, sweep), min(AHEAD, sweep) - 0.6 * beatSec(), b.ahead);
-  vec3 hue = partColor(instrument == 3 ? 4 : instrument);
-  if (instrument == 3) hue = vivid(max(hueTurn(pal(b.pitch * 0.8 + 0.2), 0.5 * narrowPalette()), 0.0));
-  // Where the now line crosses this part's orbit.
-  vec2 qNow = bodyPlane(instrument, b.pitch, 0.0);
-  vec2 pNow = toScreen(qNow);
-  vec2 outNow = normalize(pNow - sunAt() + 1e-5);
+  int part = instrument == 3 ? 4 : instrument;
+  vec3 hue = partHue(part);
+  // The lead's gems in the cover's strong colour on a chrome ribbon.
+  vec3 gem = swatch(uColorA);
+  // Coming in over the last beat of the reach.
+  float fadeIn = smoothstep(reach(), reach() - beatSec(), b.ahead);
+  vec3 gate = orbitPoint(part, NOW, 0.0);
+
+  if (instrument == 3) {
+    // The lead: a ribbon over its orbit, as high as the pitch, `SUBS`
+    // points from this row to the next.
+        float f = float(sub) / float(SUBS);
+    float nextPitch = scoreTexel(SCORE_MELODY, row + 1);
+    bool joined = nextPitch > 0.0 && scoreTexel(SCORE_LEAD, row + 1) > 0.2;
+    if (sub > 0 && !joined) {
+      hide();
+      return;
+    }
+    float pitch = mix(b.pitch, joined ? nextPitch : b.pitch, f);
+    float ahead = b.ahead + f / max(uScoreRate, 1.0);
+    float liftAt = (0.04 + 0.32 * pitch) * gScale;
+    capPx = 0.009;
+    if (ahead < 0.0) {
+      // Through the gate: the note flashes and rises away.
+      float age = -ahead;
+      float level = smoothstep(0.45, 0.0, age) * (0.6 + 0.4 * b.accent);
+      vec3 p = orbitPoint(part, NOW, liftAt + age * 0.8);
+      if (sub > 0) {
+        hide();
+        return;
+      }
+      place(p, 0.09 * (1.0 + 2.0 * age) * (0.5 + 0.5 * b.accent), 4.0, gem * level, gem, 3.0);
+      return;
+    }
+    vec3 p = orbitPoint(part, angleAt(ahead), liftAt);
+    float level = fadeIn * seen(p) * min(0.55 + 0.6 * b.strength, 1.0);
+    if (sub == 0 && b.accent > 0.5) {
+      capPx = 0.04;
+      place(p, 0.07, 6.0, gem * level, gem, 3.0);
+    } else {
+      place(p, 0.016, 2.5, hue * level, hue, 6.0);
+    }
+    return;
+  }
 
   if (instrument == 1 && sub > 0) {
-    // The snare's tail: back along the orbit, tapering, and once the head
+    // The snare's tail: back along its orbit, tapering, and once the head
     // has fired, sweeping in after it.
     float f = float(sub) / float(SUBS - 1);
     float at = b.ahead + f * 1.1 * beatSec();
@@ -86,11 +135,9 @@ void main() {
       hide();
       return;
     }
-    vec2 q = bodyPlane(1, 0.0, at);
-    vec2 p = toScreen(q);
-    float level = (1.0 - f) * (0.35 + 0.65 * (1.0 - f)) * fadeIn * behindSun(q, p);
-    vec3 tint = mix(vec3(1.0), hue, 0.35 + 0.65 * f);
-    place(p, mix(30.0, 7.0, f) * nearness(q), tint * level, hue, 6.0, vec2(1.0, 0.0));
+    vec3 p = orbitPoint(1, angleAt(at), 0.0);
+    float level = (1.0 - f) * fadeIn * seen(p);
+    place(p, mix(0.05, 0.012, f), 2.0, hue * level, hue, 6.0);
     return;
   }
 
@@ -99,77 +146,60 @@ void main() {
       hide();
       return;
     }
-    vec2 q = bodyPlane(instrument, b.pitch, b.ahead);
-    vec2 p = toScreen(q);
-    float near = nearness(q);
-    float level = fadeIn * behindSun(q, p);
+    vec3 p = orbitPoint(part, angleAt(b.ahead), 0.0);
+    float level = fadeIn * seen(p);
     if (instrument == 0) {
-      // A planet lit from the sun.
-      vec2 toSun = normalize(sunAt() - p + 1e-5);
-      place(p, (100.0 + 35.0 * b.strength) * near, hue * level, partColor(2) * level, 0.0, toSun);
+      place(p, (0.17 + 0.07 * b.strength) * gScale, 12.0, hue * level, hue * 0.55 * level, 0.0);
     } else if (instrument == 1) {
-      vec2 next = toScreen(bodyPlane(1, 0.0, max(b.ahead - 0.05, 0.0)));
-      place(p, 40.0 * near, hue * level, hue, 1.0, normalize(next - p + 1e-5));
-    } else if (instrument == 2) {
-      place(p, 30.0 * near, hue * level, hue, 2.0, vec2(1.0, 0.0));
+      place(p, 0.07 * gScale, 6.0, hue * level, hue, 1.0);
     } else {
-      place(p, (24.0 + 30.0 * b.accent) * near, hue * level * (0.6 + 0.4 * b.strength), partColor(4), 3.0, vec2(1.0, 0.0));
+      place(p, 0.05 * gScale, 5.0, hue * level, hue, 2.0);
     }
     return;
   }
 
-  // It has crossed the now line: it fires there.
+  // It has crossed the gate: it fires there.
   float age = -b.ahead;
   if (instrument == 2) {
-    // A spray of sparks off the hat's orbit.
+    // A spray of sparks off the hat's orbit, out into the air.
     float h1 = hash12(vec2(float(sub) * 7.3, b.seed * 91.0));
     float h2 = hash12(vec2(float(sub) * 3.1 + 5.0, b.seed * 53.0));
-    // Fanned along the orbit both ways and out, flying fast.
-    vec2 along = vec2(-outNow.y, outNow.x) * (h1 < 0.5 ? 1.0 : -1.0);
-    vec2 dir = normalize(mix(along, outNow, 0.25 + 0.6 * fract(h1 * 7.0)));
-    vec2 p = pNow + dir * age * (0.8 + 1.4 * h2) * orbitScale();
-    float level = smoothstep(0.45, 0.15, age) * 1.4;
-    place(p, 26.0 * (1.0 - 1.2 * age), mix(vec3(1.0), hue, 0.6) * level, hue, 2.0, dir);
+    float h3 = hash12(vec2(float(sub) * 1.7 + 2.0, b.seed * 17.0));
+    vec3 dir = normalize(vec3(h1 - 0.5, 0.35 + h3, h2 - 0.5 - 0.6));
+    vec3 p = gate + dir * age * (0.9 + 1.2 * h2) * gScale;
+    float level = smoothstep(0.45, 0.1, age);
+    place(p, 0.03 * (1.0 - age), 3.0, hue * level, hue, 2.0);
     return;
   }
   if (instrument == 0 && sub > 1) {
-    // The kick's debris: a ring of the kick's color thrown out round the
-    // now line, across the front of the plane.
+    // The kick's debris, thrown out in every direction.
     float h1 = hash12(vec2(float(sub) * 5.7, b.seed * 71.0));
     float h2 = hash12(vec2(float(sub) * 2.3 + 9.0, b.seed * 37.0));
-    float angle = (float(sub - 2) + h1 * 0.6) / float(SUBS - 2) * TAU;
-    vec2 qd = qNow + vec2(cos(angle), sin(angle)) * age * (1.1 + 0.6 * h2) * orbitScale();
-    vec2 p = toScreen(qd);
-    float level = smoothstep(0.5, 0.1, age) * 1.5;
-    place(p, 46.0 * (1.0 - age), mix(hue, vec3(1.0), 0.25) * level, hue, 2.0, normalize(p - pNow + 1e-5));
+    float h3 = hash12(vec2(float(sub) * 4.1 + 1.0, b.seed * 13.0));
+    float a = h1 * TAU;
+    float y = h3 * 2.0 - 1.0;
+    vec3 dir = vec3(cos(a) * sqrt(1.0 - y * y), y, sin(a) * sqrt(1.0 - y * y));
+    vec3 p = gate + dir * age * (1.2 + 1.0 * h2) * gScale;
+    float level = smoothstep(0.5, 0.05, age);
+    place(p, 0.045 * (1.0 - age), 3.0, hue * level, hue * 0.55, 0.0);
     return;
   }
-  if (sub > 1) {
+  if (sub > 1 || (sub == 1 && instrument != 0)) {
     hide();
     return;
   }
   if (instrument == 0) {
     if (sub == 0) {
-      float level = smoothstep(0.45, 0.0, age);
-      place(pNow, 120.0 + age * 1600.0, hue * level, hue, 4.0, outNow);
+      // A ring of light thrown out from the gate, flat in the orbit.
+      float level = smoothstep(0.4, 0.0, age);
+      place(gate, (0.2 + age * 2.4) * gScale, 20.0, hue * level, hue, 4.0);
     } else {
-      // The planet itself, flaring as it goes into the line.
-      float level = smoothstep(0.12, 0.0, age);
-      place(pNow, (100.0 + 35.0 * b.strength) * (1.0 - age * 3.0) * nearness(qNow), mix(hue, vec3(1.0), 0.4) * level, partColor(2) * level, 0.0, normalize(sunAt() - pNow));
+      // The planet itself, swelling as it goes into the gate.
+      float level = smoothstep(0.15, 0.0, age);
+      place(gate, (0.13 + 0.06 * b.strength) * gScale * (1.0 + age * 3.0), 10.0, hue * level, hue * 0.55 * level, 0.0);
     }
   } else if (instrument == 1) {
-    if (sub == 1) {
-      hide();
-      return;
-    }
-    float level = smoothstep(0.35, 0.0, age) * 1.3;
-    place(pNow, 340.0 + age * 900.0, mix(hue, vec3(1.0, 0.95, 0.7), 0.6) * level, hue, 5.0, outNow);
-  } else {
-    if (sub == 1) {
-      hide();
-      return;
-    }
-    float level = smoothstep(0.3, 0.0, age) * b.accent;
-    place(pNow, (24.0 + 30.0 * b.accent) * (1.0 + age * 4.0) * nearness(qNow), hue * level, partColor(4), 3.0, outNow);
+    float level = smoothstep(0.35, 0.0, age);
+    place(gate, (0.45 + age * 1.6) * gScale, 40.0, hue * level, hue, 5.0);
   }
 }
