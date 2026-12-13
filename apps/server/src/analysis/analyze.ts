@@ -22,6 +22,7 @@ import {
 import { findChords, findKeys, listenForTune } from './harmony.ts'
 import { findFills, findRisers, findStops } from './moments.ts'
 import { buildScore } from './score.ts'
+import { findHits, onTheHits } from './shots.ts'
 import {
   MEL_BANDS,
   type Spectrogram,
@@ -36,7 +37,7 @@ import { type Bar, analyzeStructure } from './structure.ts'
  */
 
 /** Bump when the analysis changes, so cached results are worked out again. */
-export const ANALYZER_VERSION = 4
+export const ANALYZER_VERSION = 5
 
 /** The sample rate the analysis expects (ffmpeg resamples to it). */
 export const SAMPLE_RATE = 22050
@@ -316,5 +317,10 @@ export const analyzeSamples = (
       brightness,
     }),
   }
-  return { ...found, choreography: planChoreography(found) }
+  // Planned on the beat grid, then every moment moved onto the music's
+  // own hits.
+  return onTheHits(
+    { ...found, choreography: planChoreography(found) },
+    findHits(samples, SAMPLE_RATE),
+  )
 }
