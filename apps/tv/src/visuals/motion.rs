@@ -135,9 +135,10 @@ impl Screen {
         let quicken = (-(music.beats * rate).rem_euclid(1.0) * 5.0).exp() * build;
         // The beat before the landing: an inhale, the dark closing in on
         // the picture to a point, then the hit. A small landing or a calm
-        // song's closes only part of the way.
+        // song's closes only part of the way, but always far enough to see:
+        // a groove's landings deserve it as much as a drop.
         let inhale = if coming && cue.until < beat {
-            (1.0 - cue.until / beat) * (0.4 + 0.6 * cue.strength) * (0.3 + 0.7 * wild)
+            (1.0 - cue.until / beat) * (0.6 + 0.4 * cue.strength) * (0.6 + 0.4 * wild)
         } else {
             0.0
         };

@@ -162,7 +162,7 @@ export const screenLook = (music: MomentMusic, color: Rgb): ScreenLook => {
   const quicken = Math.exp(-fract(music.beats * rate) * 5) * build
   const inhale =
     coming && cue.until < beat
-      ? (1 - cue.until / beat) * (0.4 + 0.6 * cue.strength) * (0.3 + 0.7 * wild)
+      ? (1 - cue.until / beat) * (0.6 + 0.4 * cue.strength) * (0.6 + 0.4 * wild)
       : 0
   const climax = cue.climax * wild
 

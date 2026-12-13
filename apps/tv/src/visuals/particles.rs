@@ -35,9 +35,10 @@ pub const PARTICLES: &str = include_str!("shaders/particles.glsl");
 pub const STATE_UNIT: u32 = 11;
 pub const STATE2_UNIT: u32 = 12;
 
-/// The particle texture's size: one particle a texel, 32 768 in all. The
-/// lab's bench chose it: as many as cost no more than Tunnel on its own.
-pub const SIDE: (i32, i32) = (256, 128);
+/// The particle texture's size: one particle a texel, 16 384 in all, each
+/// brighter (`Swarm::after` keeps the light the same): on the TV, 32 768
+/// held 60 fps only with the scene shrunk to 42%.
+pub const SIDE: (i32, i32) = (128, 128);
 /// In a film, drawn ahead on a desktop GPU: 262 144, eight times as many,
 /// each dimmer, so a flock reads as a fine cloud rather than dots.
 pub const FILM_SIDE: (i32, i32) = (512, 512);

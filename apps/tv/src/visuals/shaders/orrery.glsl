@@ -25,8 +25,6 @@
 // twists the orbits and runs a shock round its own, the hats glint on the
 // tubes, the bass raises the fence.
 
-// Seconds of the score's future the system holds at most.
-const float AHEAD = 6.0;
 // How much of a turn the beats to come take.
 const float SWEEP = 0.86;
 // The gate's angle round the sun: the front, toward the camera.
@@ -35,7 +33,23 @@ const float NOW = -1.5708;
 const float FLOOR_Y = -0.42;
 const float SUN_R = 0.3;
 
-// This frame's world, worked out once (`setup`) for every pixel or vertex.
+// This frame's world, worked out once a frame on the CPU (`orrery.rs`,
+// the lab's `orrery.ts`): the camera, its axes, and its lens; the system's
+// scale, the beats round an orbit, the way the orbits turn; each orbit's
+// radius and tilt (the sine, the cosine, the angle); the lit orbit, the
+// last bar's tightening, the landing's punch, the shell after it; the
+// shell's and the sun's radii, the seconds of score held, the build's
+// wind-up; the cover's average colour and the chrome.
+uniform highp vec4 uOrreryEye;
+uniform highp vec4 uOrreryRight;
+uniform highp vec4 uOrreryUp;
+uniform highp vec4 uOrreryForward;
+uniform highp vec4 uOrreryOrbits[5];
+uniform highp vec4 uOrreryMoment;
+uniform highp vec4 uOrreryMore;
+uniform highp vec4 uOrreryBuild;
+uniform highp vec4 uOrreryCover;
+
 highp vec3 gPos;
 highp vec3 gFw;
 highp vec3 gRt;
@@ -45,10 +59,6 @@ float gScale;
 float gLook;
 float gSign;
 float gLitOrbit;
-float gRadius[5];
-float gTilt[5];
-// The cover's average colour, a chrome near-white, and the last bar's
-// tightening before a landing.
 vec3 gAvg;
 vec3 gChrome;
 float gTight;
@@ -57,58 +67,24 @@ float beatSec() {
   return max(uBeatSeconds, 0.2);
 }
 
-float windUp() {
-  return step(uCueIn, 98.0) * clamp(uCueBuild, 0.0, 1.0);
-}
-
-float landedBy() {
-  return max(uDrop, smoothstep(0.0, 0.15, uCueLanded));
-}
-
-// How far through the two bars after the latest landing, 0 to 1.
-float sinceLanding() {
-  return clamp(uCueSince / (8.0 * beatSec()), 0.0, 1.0);
-}
-
-// The landing's blow: full on its frame, mostly gone in a beat.
 float punch() {
-  float t = max(uCueSince, 0.0) / beatSec();
-  return landedBy() * exp(-t * 1.4) * step(uCueSince, 30.0);
+  return uOrreryMoment.z;
 }
 
-// The last bar before a landing, 0 to 1: everything pulls in.
-float tighten() {
-  return step(uCueIn, 98.0) * smoothstep(4.0 * beatSec(), 0.0, uCueIn);
-}
-
-// The supernova shell's life over two bars.
 float supernova() {
-  return landedBy() * (1.0 - sinceLanding()) * step(0.0, uCueSince);
+  return uOrreryMoment.w;
 }
 
-// The four bars after a landing: the drop holds a wider, open system.
-float afterLanding() {
-  return landedBy() * smoothstep(16.0, 10.0, uCueSince / beatSec());
+float reach() {
+  return uOrreryMore.z;
 }
 
-// The programme for a block of eight bars in a part of the song: the
-// camera's side (x), height (y, an elevation), distance (z), and which
-// orbit is lit (w, 0 to 4).
-vec4 programmeOf(highp float block) {
-  float h = hash12(vec2(uSection * 7.31 + 1.7, block * 3.17 + 0.5 + uSeed));
-  float k = hash12(vec2(block * 5.9 + 2.3, uSection * 1.3 + uSeed * 11.0));
-  return vec4(1.5 * (h - 0.5), 0.3 + 0.42 * k, 2.35 + 0.75 * fract(h * 7.7), floor(fract(k * 5.3) * 5.0));
+float windUp() {
+  return uOrreryMore.w;
 }
 
-// This moment's programme: a new block snaps in over its first half beat.
-vec4 programme() {
-  highp float bars = floor(uBeats / 4.0);
-  highp float block = floor(bars / 8.0);
-  vec4 now = programmeOf(block);
-  vec4 before = programmeOf(block - 1.0);
-  float into = float((bars - block * 8.0) * 4.0 + mod(uBeats, 4.0));
-  float ease = 1.0 - pow(1.0 - smoothstep(0.0, 0.5, into), 3.0);
-  return vec4(mix(before.xyz, now.xyz, ease), now.w);
+float orbitRadius(int i) {
+  return uOrreryOrbits[i].x;
 }
 
 // A swatch at full strength (its brightest channel at one): light makes
@@ -124,76 +100,44 @@ vec3 partHue(int part) {
   return part == 0 ? swatch(uColorA) : part == 1 ? swatch(uColorD) : gChrome;
 }
 
-// A colour picked off the cover, kept at its own lightness but lifted
-// enough to glow: black stays dark, a white or a red stays itself.
-vec3 coverSwatch(vec3 c) {
+// The palette colour nearest a colour picked off the cover, at the
+// pick's lightness: whatever a sample blends at an edge (red beside blue
+// reading purple), what lights the scene is one of the cover's own.
+vec3 nearestSwatch(vec3 c) {
   float peak = peakOf3(c);
-  float chroma = (peak - min(c.r, min(c.g, c.b))) / max(peak, 1e-3);
-  // A drab pick (a concrete, a khaki) reads as the grey it nearly is.
-  c = mix(vec3(dot(c, vec3(0.3, 0.55, 0.15))), c, smoothstep(0.25, 0.5, chroma));
-  return c / max(peak, 0.3);
-}
-
-vec3 coverAverage() {
-  vec3 sum = vec3(0.0);
-#ifdef FILM
-  for (int i = 0; i < 3; i++) {
-    for (int j = 0; j < 3; j++) {
-      sum += cover(vec2(0.17 + 0.33 * float(i), 0.17 + 0.33 * float(j)));
+  vec3 dir = c / max(peak, 1e-3);
+  vec3 best = gChrome;
+  float bestD = dot(dir - gChrome, dir - gChrome);
+  vec3 options[5];
+  options[0] = swatch(uColorA);
+  options[1] = swatch(uColorB);
+  options[2] = swatch(uColorD);
+  options[3] = swatch(uColorE);
+  options[4] = swatch(uColorF);
+  for (int i = 0; i < 5; i++) {
+    vec3 d = dir - options[i];
+    float dd = dot(d, d);
+    if (dd < bestD) {
+      bestD = dd;
+      best = options[i];
     }
   }
-  return sum / 9.0;
-#else
-  sum = cover(vec2(0.25, 0.25)) + cover(vec2(0.75, 0.25)) + cover(vec2(0.25, 0.75)) + cover(vec2(0.75, 0.75));
-  return sum / 4.0;
-#endif
+  return best * max(peak, 0.3);
 }
 
 void setup() {
-  vec4 prog = programme();
-  float w = windUp();
-  float hit = punch();
-  float after = afterLanding();
-  float tight = tighten();
-  float last = step(uCueIn, 98.0) * smoothstep(beatSec(), 0.0, uCueIn);
-  gTight = tight;
-  w = max(w, tight);
-  gAvg = coverAverage();
-  vec3 hot = swatch(uColorHot);
-  gChrome = vec3(dot(hot, vec3(0.3, 0.55, 0.15)));
-  gLitOrbit = prog.w;
-  gSign = hash12(vec2(uSeed * 13.1, 4.2)) < 0.5 ? 1.0 : -1.0;
-  gLook = 8.0 - 4.0 * w - 1.5 * tight - 1.0 * last;
-  gScale = (1.0 - 0.15 * w - 0.2 * tight - 0.2 * last) * (1.0 + 0.7 * hit + 0.15 * after) * (1.0 + 0.07 * uHit);
-
-  // The camera: a slow sway, the block's place, and the build and landing.
-  highp float sway = 0.22 * sin(uSceneTime * 0.13 + uSeed * 6.0) + 0.6 * last * sign(prog.x + 1e-3);
-  highp float side = prog.x + sway;
-  highp float az = NOW + side + 0.45 * w * sign(side + 1e-3);
-  float el = mix(prog.y, 0.08, w) + 0.55 * hit + 0.2 * after;
-  float dist = prog.z * (1.0 - 0.22 * w - 0.1 * tight - 0.12 * last) * (1.0 - 0.18 * hit) * (1.0 - 0.1 * uHit);
-  gPos = vec3(cos(az) * cos(el), sin(el), sin(az) * cos(el)) * dist;
-  highp vec3 fw = normalize(-gPos);
-  highp vec3 rt = normalize(cross(fw, vec3(0.0, 1.0, 0.0)));
-  // The sun sits a little right of the middle, the system below the eye.
-  highp vec3 target = -rt * 0.3 * dist / 2.6 + vec3(0.0, -0.08, 0.0);
-  gFw = normalize(target - gPos);
-  gRt = normalize(cross(gFw, vec3(0.0, 1.0, 0.0)));
-  gUp = cross(gRt, gFw);
-  gF = 1.2 * (1.0 + 0.15 * w) * (1.0 - 0.22 * hit);
-
-  // The orbits: tilted about the gate's line, fanned a little in a
-  // groove, laid flat by a build, flung open by the landing, twisted by
-  // the snare.
-  float fan = (0.06 + 0.1 * fract(prog.x * 3.7 + 0.5)) * (1.0 - w);
-  float open = 0.6 * hit + 0.2 * after;
-  for (int i = 0; i < 5; i++) {
-    float k = float(i + 1);
-    float alt = (i & 1) == 0 ? 1.0 : -1.0;
-    float r = i == 0 ? 0.62 : i == 1 ? 0.85 : i == 2 ? 1.08 : i == 3 ? 1.32 : 1.58;
-    gRadius[i] = r * gScale;
-    gTilt[i] = i == 3 ? 0.0 : alt * (fan * 0.6 * k + open * (0.35 + 0.22 * k) + uSnare * (i == 1 ? 0.3 : 0.12));
-  }
+  gPos = uOrreryEye.xyz;
+  gF = uOrreryEye.w;
+  gRt = uOrreryRight.xyz;
+  gScale = uOrreryRight.w;
+  gUp = uOrreryUp.xyz;
+  gLook = uOrreryUp.w;
+  gFw = uOrreryForward.xyz;
+  gSign = uOrreryForward.w;
+  gLitOrbit = uOrreryMoment.x;
+  gTight = uOrreryMoment.y;
+  gAvg = uOrreryCover.rgb;
+  gChrome = vec3(uOrreryCover.w);
 }
 
 // Where a hit `ahead` seconds out is round its orbit, and back.
@@ -207,21 +151,16 @@ highp float aheadAt(highp float angle) {
   return a / (TAU * SWEEP) * gLook * beatSec();
 }
 
-// The seconds of future the orbits hold.
-float reach() {
-  return min(AHEAD, gLook * beatSec());
-}
-
-highp vec3 tilted(highp vec3 p, float t) {
-  float c = cos(t);
-  float s = sin(t);
+// `p` tilted by the orbit whose tilt has sine `s` and cosine `c`.
+highp vec3 tilted(highp vec3 p, float s, float c) {
   return vec3(p.x * c - p.y * s, p.x * s + p.y * c, p.z);
 }
 
 // A point round orbit `part`, `lift` above its plane.
 highp vec3 orbitPoint(int part, highp float angle, float lift) {
-  float r = gRadius[part] * (1.0 + 0.12 * uSnare);
-  return tilted(vec3(cos(angle) * r, lift, sin(angle) * r), gTilt[part]);
+  highp vec4 orbit = uOrreryOrbits[part];
+  float r = orbit.x * (1.0 + 0.12 * uSnare);
+  return tilted(vec3(cos(angle) * r, lift, sin(angle) * r), orbit.y, orbit.z);
 }
 
 // The bass to come at the fence's column `ahead` seconds out.
@@ -231,41 +170,57 @@ float bassAt(highp float ahead, float column) {
 }
 
 #ifndef LAYER
-vec3 own3(vec3 c) {
-  return coverSwatch(c) * 0.8;
-}
-
 // The orbits' light along a ray, up to `tMax`; past `tNear` (the fence's
 // near face) dimmed by `veil`.
 vec3 orbits(highp vec3 ro, highp vec3 rd, highp float tMax, highp float tNear, float veil, bool detail) {
   vec3 sum = vec3(0.0);
   highp float pixel = 1.0 / (gF * uRes.y);
+  // Every orbit's test is scalar: with b the ray's run along the eye's
+  // line to the sun and rr the eye's distance squared (the same for the
+  // frame), where the ray meets an orbit's plane, the nearest point of
+  // the circle to it, and how far the ray passes from that point.
+  highp float b = dot(ro, rd);
+  highp float rr = dot(ro, ro);
+  // A ray that passes wide of the outermost orbit meets none of them.
+  highp float wide = orbitRadius(4) * 1.25 + 0.1;
+  if (rr - b * b > wide * wide) return sum;
   for (int i = 0; i < 5; i++) {
-    float t = gTilt[i];
-    float s = sin(t);
-    float c = cos(t);
-    highp vec3 n = vec3(-s, c, 0.0);
-    highp float den = dot(rd, n);
+#ifndef FILM
+    // On the TV the bass's tube is left to the tops of its columns.
+    if (i == 3) continue;
+#endif
+    highp vec4 orbit = uOrreryOrbits[i];
+    float s = orbit.y;
+    float c = orbit.z;
+    highp float den = c * rd.y - s * rd.x;
     if (abs(den) < 1e-4) continue;
-    highp float tp = -dot(ro, n) / den;
+    highp float tp = (s * ro.x - c * ro.y) / den;
     if (tp <= 0.0) continue;
-    highp vec3 q = ro + rd * tp;
-    highp float r = gRadius[i];
-    highp vec3 on = q * (r / max(length(q), 1e-4));
-    highp vec3 v = on - ro;
-    highp float tc = dot(v, rd);
+    highp float r = orbit.x;
+    highp float qq = max(rr + tp * (2.0 * b + tp), 1e-8);
+    highp float k = r * inversesqrt(qq);
+    highp float tc = k * (b + tp) - b;
     if (tc > tMax || tc < 0.05) continue;
-    highp float d = length(v - rd * tc);
+    highp float d = sqrt(max(r * r + rr - 2.0 * k * (rr + tp * b) - tc * tc, 0.0));
     float tube = (i == 0 ? 0.017 : 0.012) * gScale;
     float px = float(tc * pixel);
     float width = max(tube, 1.3 * px);
     float across = float(d) / width;
+#ifdef FILM
     if (across > 8.0) continue;
+#else
+    if (across > 3.5) continue;
+#endif
     float core = clamp(1.0 - across, 0.0, 1.0);
     // The tube lit as a round thing: its middle toward the eye brightest.
     float shade = sqrt(core);
-    float halo = exp(-across * 0.9) * 0.12 * min(tube / width, 1.0);
+#ifdef FILM
+    float halo = exp(-across * 0.9) * 0.06 * min(tube / width, 1.0);
+#else
+    float halo = 0.06 / (1.0 + across * across) * min(tube / width, 1.0);
+#endif
 
+    highp vec3 on = (ro + rd * tp) * k;
     highp float angle = atan(on.z, on.x * c + on.y * s);
     highp float ahead = aheadAt(angle);
     float inReach = step(-0.9 * beatSec(), float(ahead)) * step(float(ahead), reach());
@@ -273,7 +228,7 @@ vec3 orbits(highp vec3 ro, highp vec3 rd, highp float tMax, highp float tNear, f
     float tick = smoothstep(0.07, 0.0, abs(float(fract(beatsAt + 0.5)) - 0.5));
     tick *= mix(0.5, 1.0, step(float(fract(beatsAt / 4.0 + 0.03)), 0.06));
     float gate = exp(-abs(float(ahead)) / beatSec() * 4.0);
-    float level = (i == int(gLitOrbit) ? 0.75 : 0.45) + 0.5 * tick * inReach + 0.45 * gate;
+    float level = (i == int(gLitOrbit) ? 0.75 : 0.45) + 0.5 * tick * inReach + 0.45 * gate + (i == 2 ? 1.2 * uHat : 0.0) + 0.9 * uOrreryBuild.x;
     float shock = 0.0;
     if (i == 1) {
       // The snare's shock, round its orbit both ways from the gate, in
@@ -310,6 +265,9 @@ vec3 orbits(highp vec3 ro, highp vec3 rd, highp float tMax, highp float tNear, f
 vec4 fence(highp vec3 ro, highp vec3 rd, highp float t, bool inner) {
   if (t <= 0.0) return vec4(0.0);
   highp vec3 p = ro + rd * t;
+  // Above the tallest a column can be, or under the floor: nothing here.
+  float highest = (0.03 + 1.05 * 1.7) * gScale + 0.5 * punch();
+  if (p.y < FLOOR_Y || p.y > FLOOR_Y + highest) return vec4(0.0);
   highp float ahead = aheadAt(atan(p.z, p.x));
   if (ahead > reach() || ahead < -0.9 * beatSec()) return vec4(0.0);
   highp float quarters = (uBeats + ahead / beatSec()) * 4.0;
@@ -319,24 +277,31 @@ vec4 fence(highp vec3 ro, highp vec3 rd, highp float t, bool inner) {
   if (gap <= 0.0) return vec4(0.0);
   highp float columnAhead = ((column + 0.5) / 4.0 - uBeats) * beatSec();
   float bass = bassAt(columnAhead, float(column));
-  float tall = (0.04 + 0.6 * bass * bass * (1.0 + 0.3 * uBass)) * gScale * (1.0 - 0.75 * gTight) + 0.5 * punch();
+  float tall = (0.03 + 1.05 * bass * sqrt(bass) * (1.0 + 0.7 * uBass)) * gScale * (1.0 - 0.75 * gTight) + 0.5 * punch();
   // Rising in at the far end of the reach.
   tall *= smoothstep(reach(), reach() - beatSec(), float(ahead));
   float y = float(p.y - FLOOR_Y);
   if (y < 0.0 || y > tall) return vec4(0.0);
   float up = y / max(tall, 1e-3);
-  float rim = smoothstep(0.9, 1.0, up + 0.012 / max(tall, 1e-3));
-  float edge = max(1.0 - smoothstep(0.0, 0.12, within) * smoothstep(1.0, 0.88, within), rim);
+  float rim = smoothstep(0.9, 0.97, up + 0.012 / max(tall, 1e-3));
+  // The hats light a band round the tops, three times the rim, in chrome.
+  float cap = smoothstep(1.0 - 0.3 * uHat, 1.0 - 0.25 * uHat, up) * step(0.05, uHat);
+  float edge = 1.0 - smoothstep(0.0, 0.1, within) * smoothstep(1.0, 0.9, within);
   float gate = exp(-abs(float(ahead)) / beatSec() * 3.0);
-  // Each column's glass takes the cover's colour beneath it.
-  highp float mid = angleAt(columnAhead);
-  vec3 hue = coverSwatch(cover(vec2(cos(mid), sin(mid)) * gRadius[3] / (3.4 * gScale) + 0.5));
-  float level = (0.12 + 0.4 * up * up) * (0.5 + 0.8 * bass) + 0.6 * edge + 0.4 * gate + 0.9 * uHat * rim;
+  // Brushed silver, its edges and top lit in one of the cover's colours
+  // (one a column, in turn): one hue a surface, never a tint over grey.
+  vec3 hue = swatch(uPalette[int(mod(float(column), 4.0))]);
+  float metal = (0.18 + 0.32 * up) * (0.55 + 0.7 * bass) + 0.3 * gate;
   if (inner) {
     // The inside faces the sun.
-    level += 0.3 / max(float(dot(p, p)), 0.4);
+    metal += 0.25 / max(float(dot(p, p)), 0.4);
   }
-  return vec4(hue * min(level, 1.0) * gap, gap * mix(0.25, 0.9, edge));
+  float lit = max(edge, rim);
+  // The build's riser lights every rim at once, faster as it nears.
+  lit = max(lit, smoothstep(0.75, 0.97, up) * uOrreryBuild.x);
+  vec3 color = gChrome * min(metal, 0.9) * (1.0 - lit) + hue * min(0.75 + 0.4 * gate, 1.0) * lit;
+  color = mix(color, gChrome, cap * 0.95);
+  return vec4(color * gap, gap * mix(0.82, 1.0, max(lit, cap)));
 }
 
 void main() {
@@ -345,10 +310,10 @@ void main() {
   highp vec3 ro = gPos;
   highp vec3 rd = normalize(gFw * gF + uv.x * gRt + uv.y * gUp);
   float nova = supernova();
-  highp float shellR = SUN_R + sinceLanding() * 3.6 * gScale;
+  highp float shellR = uOrreryMore.x;
 
   // The sun.
-  float sunR = SUN_R * gScale / (1.0 + 0.5 * punch()) * (1.0 + 0.16 * uHit + 0.03 * uBass);
+  float sunR = uOrreryMore.y;
   highp float b = dot(ro, rd);
   highp float cc = dot(ro, ro) - sunR * sunR;
   highp float hs = b * b - cc;
@@ -359,7 +324,7 @@ void main() {
   highp float tFloor = rd.y < -1e-4 ? (FLOOR_Y - ro.y) / rd.y : 1e4;
 
   // The fence's cylinder.
-  highp float rb = gRadius[3];
+  highp float rb = orbitRadius(3);
   highp float fa = dot(rd.xz, rd.xz);
   highp float fb = dot(ro.xz, rd.xz);
   highp float fc = dot(ro.xz, ro.xz) - rb * rb;
@@ -380,7 +345,7 @@ void main() {
     highp vec3 n = normalize(ro + rd * tSun);
     float face = clamp(float(-dot(n, rd)), 0.0, 1.0);
     highp vec2 cuv = 0.5 + 0.5 * vec2(dot(n, gRt), dot(n, gUp)) / 0.92;
-    color = cover(cuv) * (0.62 + 0.3 * face) * (1.0 + 0.12 * uHit);
+    color = cover(cuv) * (0.56 + 0.26 * face) * (1.0 + 0.1 * uHit + 0.3 * uOrreryBuild.x);
     color += light * pow(1.0 - face, 3.0) * 0.8;
   } else if (tFloor < 1e3) {
     highp vec3 p = ro + rd * tFloor;
@@ -389,23 +354,28 @@ void main() {
     float d2 = float(dot(p, p));
     // The sun's light on the floor: a wide pool in the anchor's colour.
     float lit = 0.5 * (-FLOOR_Y) / (d2 * sqrt(d2)) * (1.0 + 0.4 * uBass) * gScale;
-    float pool = min(lit, 0.42);
-    // The cover inlaid in the polished floor under the system, mirrored
-    // beyond it, lit by the sun: the floor keeps the cover's own colours
-    // in the cover's own proportions.
-    highp vec2 iuv = rot(0.015 * uSceneTime) * fp / (3.4 * gScale) + 0.5;
-    vec3 own = coverSwatch(gAvg) * 0.6;
-    vec3 inlay = cover(iuv);
-#ifdef FILM
-    inlay = (inlay + cover(iuv + vec2(0.012, 0.0)) + cover(iuv + vec2(-0.006, 0.01)) + cover(iuv + vec2(-0.006, -0.01))) * 0.25;
-#endif
-    inlay = mix(inlay, gAvg, 0.35);
+    // Saturating smoothly: a clamp would leave a flat disc with an edge.
+    float pool = 0.42 * lit / (lit + 0.42);
+    // Polished steel lit by the sun in a smooth pool: the floor stays
+    // neutral, and the colours are the light's.
+    vec3 own = gChrome * 0.55;
     float held = min(1.0, 0.42 / max(dot(gAvg, vec3(0.3, 0.55, 0.15)), 0.1));
-    color = inlay * (0.12 + 0.85 * pool) * (1.0 - 0.4 * gTight) * held + gAvg * 0.08;
+    float px = float(tFloor) / (gF * uRes.y);
+    // Steel where the sun doesn't reach, and the sun's own hue where it
+    // does: one light on the floor, never its colour over a grey.
+    float pooled = pool / 0.42;
+    pooled *= pooled * pooled;
+    color = (own * 0.24 * (1.0 - pooled) + light * 0.5 * pooled) * (1.0 - 0.3 * windUp() - 0.3 * gTight) * (1.0 - 0.45 * punch()) * held;
+    if (uSnare > 0.05) {
+      // The snare flashes spokes across the floor, turning with each hit.
+      highp float spoke = atan(fp.y, fp.x) * 8.0 / TAU + floor(uBeats) * 0.37;
+      float line = abs(fract(float(spoke)) - 0.5) * rad * 6.28 / 8.0;
+      color += swatch(uColorD) * uSnare * smoothstep(0.03 + px, 0.0, line) * smoothstep(orbitRadius(4) * 1.5, orbitRadius(0), rad) * 0.8;
+    }
     // The spectrum to come as tiles on the floor beyond the orbits, a
     // ring of rings from the low (inside) to the high, each its own
     // swatch, turning in time with the orbits.
-    float r0 = gRadius[4] + 0.22 * gScale;
+    float r0 = orbitRadius(4) + 0.22 * gScale;
     float tileH = 0.16 * gScale;
     float ring = (rad - r0) / tileH;
     if (ring > 0.0 && ring < 14.0) {
@@ -424,7 +394,12 @@ void main() {
       // Each tile the cover's colour where it lies.
       highp float tileAngle = angleAt(cellAhead);
       highp vec2 tileAt = vec2(cos(tileAngle), sin(tileAngle)) * (r0 + (band + 0.5) * tileH);
-      vec3 tile = coverSwatch(cover(rot(0.015 * uSceneTime) * tileAt / (3.4 * gScale) + 0.5));
+#ifdef FILM
+      vec3 tile = nearestSwatch(cover(rot(0.015 * uSceneTime) * tileAt / (3.4 * gScale) + 0.5));
+#else
+      // The TV paints each band one of the cover's swatches in turn.
+      vec3 tile = swatch(uPalette[int(mod(band + cell, 4.0))]);
+#endif
       float gate = exp(-abs(float(ahead)) / beatSec() * 3.0);
       float level = 0.07 + 0.9 * v * v * (1.0 + 0.6 * gate) + 0.2 * gate * v;
       color = mix(color, tile * min(level, 1.0) + gAvg * 0.05, inside);
@@ -439,16 +414,13 @@ void main() {
     // A polished floor: the orbits and the sun mirrored in it.
     highp vec3 rr = vec3(rd.x, -rd.y, rd.z);
     float fres = 0.3 + 0.5 * pow(1.0 - float(-rd.y), 4.0);
-#ifdef FILM
-    color += orbits(p, rr, 1e4, 1e4, 1.0, false) * fres * 0.7;
-#endif
     highp float rb2 = dot(p, rr);
     highp float rc2 = dot(p, p) - sunR * sunR;
     if (rb2 < 0.0 && rb2 * rb2 - rc2 > 0.0) {
       color = mix(color, own * 0.7, fres * 0.4);
     } else {
       highp float rClose = sqrt(max(dot(p, p) - rb2 * rb2, 0.0));
-      color += own * fres * 0.35 * exp(-max(float(rClose) - sunR, 0.0) * 9.0) * step(float(rb2), 0.0);
+      color += light * fres * 0.3 * exp(-max(float(rClose) - sunR, 0.0) * 9.0) * step(float(rb2), 0.0);
     }
     // Into the distance, the sun's light hangs in the air.
     float fog = 1.0 - exp(-max(float(tFloor) - 3.2, 0.0) * 0.3);
@@ -457,8 +429,12 @@ void main() {
     // The sky: the horizon lit in the anchor, darkening up into the deep,
     // and far stars that glint on the hats.
     float up = max(float(rd.y), 0.0);
-    color = own3(gAvg) * 0.3 * exp(-up * 5.0) + uColorDeep * 0.5;
+    color = uColorDeep * (0.5 + 0.5 * exp(-up * 5.0));
+#ifdef FILM
     highp vec2 sky = vec2(atan(rd.z, rd.x) * 30.0, rd.y * 60.0);
+#else
+    highp vec2 sky = rd.xz / (rd.y + 0.35) * 22.0;
+#endif
     highp vec2 cellS = floor(sky);
     float star = hash12(cellS);
     float dot2 = length(vec2(fract(sky) - 0.5));
@@ -473,7 +449,7 @@ void main() {
   // The corona round the sun, when nothing is in front of it.
   if (-b > 0.0 && -b < tOpaque + 0.5 && tSun > 1e3) {
     float edge = max(float(closest) - sunR, 0.0);
-    float corona = exp(-edge * 12.0 / gScale) * (0.16 + 0.14 * uBass + 0.16 * uHit);
+    float corona = exp(-edge * 18.0 / gScale) * (0.07 + 0.06 * uBass + 0.08 * uHit);
     color += light * corona * (1.0 - near.a);
   }
 
@@ -483,7 +459,7 @@ void main() {
   {
     highp vec3 a0 = vec3(0.0, 0.0, -sunR);
     highp vec3 dir = vec3(0.0, 0.0, -1.0);
-    highp float len = gRadius[4] + 0.25 * gScale;
+    highp float len = orbitRadius(4) + 0.25 * gScale;
     highp vec3 w0 = ro - a0;
     highp float bb = dot(rd, dir);
     highp float dd = dot(rd, w0);
@@ -508,7 +484,7 @@ void main() {
   // The landing's shell of the sun's light, thrown out through it all.
   if (nova > 0.003) {
     float shell = exp(-abs(float(closest) - float(shellR)) * 22.0 / gScale) * step(0.0, float(-b));
-    color += light * shell * nova * 0.6;
+    color += light * shell * nova * 0.45;
   }
 
   // A stop freezes the picture.
@@ -517,7 +493,7 @@ void main() {
     color = mix(color, prev, 0.97 * uStop);
   }
   // A breath of dither, so the floor's long falloffs never band.
-  color += (hash12(gl_FragCoord.xy + fract(uTime * 7.0) * 91.0) - 0.5) / 160.0;
+  color += (hash12(gl_FragCoord.xy + fract(uTime * 7.0) * 91.0) - 0.5) / 110.0;
   fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
 }
 #endif

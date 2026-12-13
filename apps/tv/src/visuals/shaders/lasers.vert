@@ -68,8 +68,15 @@ void main() {
   float w1 = fx.width * 2.4;
   float ha = 0.5 * mix(w0, w1, ta) * cam.focal / max(pa.z, NEAR_Z);
   float hb = 0.5 * mix(w0, w1, tb) * cam.focal / max(pb.z, NEAR_Z);
+#ifdef FILM
   ha = min(ha, 0.45);
   hb = min(hb, 0.45);
+#else
+  // The TV's cones stay narrow: a cone at the camera would fill the screen
+  // with additive light at every pixel.
+  ha = min(ha, 0.22);
+  hb = min(hb, 0.22);
+#endif
 
   vec2 c = quadCorner(corner);
   highp vec2 sa = pa.xy;
@@ -82,7 +89,7 @@ void main() {
 #ifdef FILM
   float margin = 1.8;
 #else
-  float margin = 1.2;
+  float margin = 1.0;
 #endif
   float halfEnd = mix(ha, hb, c.x);
   float halfAt = halfEnd * margin + pixels(3.0);

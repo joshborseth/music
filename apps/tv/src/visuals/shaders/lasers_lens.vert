@@ -58,7 +58,19 @@ void main() {
     return;
   }
   // Seen from 4.5 away a light is its own size; nearer, bigger.
+#ifdef FILM
   float persp = clamp(4.5 * cam.focal / s.z, 0.35, 3.0);
+#else
+  float persp = clamp(4.5 * cam.focal / s.z, 0.35, 1.4);
+  // The TV draws no dark lens and no unlit chase light (each is a quad of
+  // additive pixels for nearly nothing), and smaller glows.
+  if (peakOf3(vColor) < 0.06) {
+    gl_Position = NOWHERE;
+    vQuad = vec2(0.0);
+    return;
+  }
+  size *= 0.7;
+#endif
   vQuad = q * size;
   gl_Position = placed(s.xy + q * size * persp);
 }

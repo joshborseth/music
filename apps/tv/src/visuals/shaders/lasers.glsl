@@ -56,6 +56,12 @@ float landed() {
   return fresh * (1.0 - smoothstep(1.0, 6.0, beats));
 }
 
+// Steps a beat at a time, landing on the beat's own frame (the shared
+// beatSteps eases over a fifth of a beat, which reads as late).
+highp float hitSteps() {
+  return floor(uBeats) + smoothstep(0.0, 0.05, fract(uBeats));
+}
+
 float kickSnap() {
   return smoothstep(0.35, 0.9, uHit);
 }
@@ -95,6 +101,22 @@ float monoCache = -1.0;
 float chromaCache = 0.0;
 float coverMono() {
   if (monoCache >= 0.0) return monoCache;
+#ifndef FILM
+  // The TV reads it from the palette, which comes from the cover, not from
+  // nine cover reads a pixel: the second most colourful swatch's chroma
+  // (a black-and-white cover with one accent has only one colourful one).
+  vec3 sw[6] = vec3[6](uColorA, uColorB, uColorC, uColorD, uColorE, uColorF);
+  float best = 0.0;
+  float second = 0.0;
+  for (int j = 0; j < 6; j++) {
+    float ch = peakOf3(sw[j]) - min(sw[j].r, min(sw[j].g, sw[j].b));
+    second = max(second, min(best, ch));
+    best = max(best, ch);
+  }
+  chromaCache = second * 0.5;
+  monoCache = 1.0 - smoothstep(0.04, 0.1, chromaCache);
+  return monoCache;
+#else
   float chroma = 0.0;
   for (int j = 0; j < 9; j++) {
     vec2 at = vec2(float(j % 3), float(j / 3)) * 0.32 + 0.18;
@@ -104,6 +126,7 @@ float coverMono() {
   chromaCache = chroma / 9.0;
   monoCache = 1.0 - smoothstep(0.04, 0.1, chromaCache);
   return monoCache;
+#endif
 }
 
 // Chrome: plain silver-white (a warm hot would read yellow on a
@@ -128,8 +151,8 @@ vec3 rigHue(vec3 c, bool accent) {
   float p = max(peakOf3(c), 0.05);
   // Only a saturated swatch: a cream deepened would turn yellow.
   float sat = (p - min(c.r, min(c.g, c.b))) / p;
-  vec3 deep = mix(c, c * c / p, 0.65 * smoothstep(0.3, 0.6, sat) * (1.0 - mono));
-  return accent ? deep : mix(deep, chrome() * peakOf3(c) * 0.62, mono);
+  vec3 deep = mix(c, c * c / p, 0.65 * smoothstep(0.55, 0.85, sat) * (1.0 - mono));
+  return accent ? deep : mix(deep, chrome() * peakOf3(c) * 0.48, mono);
 }
 
 // Strict cover-only room haze tint: deep cover shadow mixed with anchor
@@ -140,7 +163,7 @@ vec3 hazeTint() {
   vec3 t = mix(deepBase, calmBase, slowSong());
   // Dark haze in a hue reads muddy (dark gold is khaki, dark crimson
   // brown): mostly smoke grey, the beams carry the colour.
-  return mix(t, vec3(dot(t, vec3(0.3, 0.5, 0.2))), mix(0.75, 0.85, coverMono()));
+  return mix(t, vec3(dot(t, vec3(0.3, 0.5, 0.2))), mix(0.95, 0.85, coverMono()));
 }
 
 // Strict cover-only hue selection across the cover's extracted swatches.
@@ -246,8 +269,16 @@ Cam3D camera3D() {
   highp float t = uBeats * 0.08;
   highp vec3 p0, t0, p1, t1;
   float f0, r0, f1, r1;
-  rigPose(idx0, side0, t, p0, t0, f0, r0);
   rigPose(idx1, side1, t, p1, t1, f1, r1);
+  // The shot before is only needed while the camera still whips from it.
+  if (whip < 1.0) {
+    rigPose(idx0, side0, t, p0, t0, f0, r0);
+  } else {
+    p0 = p1;
+    t0 = t1;
+    f0 = f1;
+    r0 = r1;
+  }
 
   highp vec3 pos = mix(p0, p1, whip);
   highp vec3 tgt = mix(t0, t1, whip);
@@ -286,8 +317,8 @@ Cam3D camera3D() {
   focal *= 1.0 + 0.16 * b;
   // The last eight beats: a hard push in on every beat, and a tighter lens.
   float steps = building() * clamp(8.0 - beatsLeft(), 0.0, 7.0);
-  float stepEase = smoothstep(0.0, 0.18, fract(uBeats));
-  float pushed = max(steps - 1.0 + stepEase, 0.0) * step(0.5, steps);
+  // Each push lands whole on its beat's own frame, never eased in after it.
+  float pushed = steps;
   pos += normalize(tgt - pos) * 0.14 * min(pushed, 4.0);
   focal *= 1.0 + 0.06 * min(pushed, 4.0);
   roll += 0.045 * sin(uBeats * PI * 0.5) * b;
@@ -412,7 +443,9 @@ Fixture3D fixture3D(int i) {
   int pair = i < 12 ? min(i, 11 - i) : (i < 18 ? i - 12 : i - 18);
   int every = rigE > 0.65 || drop > 0.05 || build > 0.05 ? 1 : (rigE > 0.38 || calm > 0.5 ? 2 : 3);
 #ifndef FILM
-  every = max(every, 2);
+  // The TV lights a third of the heads: eight cones, not twenty-four
+  // overlapping additive quads.
+  every = max(every, 3);
 #endif
   float shown = (i % every) == 0 ? 1.0 : 0.0;
   int k = i / every;
@@ -463,7 +496,7 @@ Fixture3D fixture3D(int i) {
 
   // Eighth-note pan & strong bass sweep across the whole 3D rig.
   highp float eighth = floor(uBeats * 2.0);
-  float stepT = smoothstep(0.0, 0.25, fract(uBeats * 2.0));
+  float stepT = smoothstep(0.0, 0.08, fract(uBeats * 2.0));
   float pan = mix(sin(eighth * 2.3 + uSeed), sin((eighth + 1.0) * 2.3 + uSeed), stepT);
   tgt.x += 0.75 * pan * (1.0 - calm) * (1.0 - build);
   tgt.x += side * 0.95 * uBass * sin(uBeats * PI + float(pair) * 0.5) * (1.0 - build);
@@ -478,7 +511,7 @@ Fixture3D fixture3D(int i) {
     specLevel = 0.45 + 1.4 * sp;
   } else if (prog == 2) {
     // 3D volumetric vortex tunnel rotating around stage depth.
-    highp float turn = (float(i) / float(FIXTURES)) * TAU + beatSteps() * 0.42;
+    highp float turn = (float(i) / float(FIXTURES)) * TAU + hitSteps() * 0.42;
     vec3 ring = vec3(cos(turn) * (1.7 + 0.6 * uBass), 0.15 + sin(turn) * 1.05, 0.65 + 0.9 * sin(turn * 2.0));
     tgt = ring;
   } else if (prog == 3) {
@@ -596,6 +629,10 @@ highp vec2 toUv(highp vec2 p) {
 // Evaluate graded cover color at panel local UV.
 vec3 sampleWallCover(highp vec2 cuv, float meanL) {
   vec3 c = cover(cuv);
+#ifndef FILM
+  // The TV: the cover lifted when dark, held down when pale, no grading.
+  return clamp(c * mix(1.25, 0.9, smoothstep(0.14, 0.62, meanL)), 0.0, 0.95);
+#endif
   const vec3 LUM = vec3(0.299, 0.587, 0.114);
   float lum = dot(c, LUM);
   // Gentle shadow lift for dark covers (Levels, Triceratops) without tinting greys.
@@ -640,9 +677,13 @@ void evalBackWall(highp vec3 camPos, highp vec3 rd, vec4 cfg, vec3 tint, vec3 sp
   // Compute cover mean luminance once when near the wall.
   if (max(abs(wq.x), abs(wq.y)) < 1.18) {
     const vec3 LUM = vec3(0.299, 0.587, 0.114);
+#ifdef FILM
     float meanL = 0.2 * dot(
       cover(vec2(0.5)) + cover(vec2(0.25)) + cover(vec2(0.75)) +
       cover(vec2(0.25, 0.75)) + cover(vec2(0.75, 0.25)), LUM);
+#else
+    float meanL = 0.5 * dot(cover(vec2(0.3)) + cover(vec2(0.7)), LUM);
+#endif
 
     const float PANELS = 3.0;
     vec2 g = (wq * 0.5 + 0.5) * PANELS;
@@ -677,13 +718,17 @@ void evalBackWall(highp vec3 camPos, highp vec3 rd, vec4 cfg, vec3 tint, vec3 sp
       level *= 1.0 - 0.15 * build;
 
       // Crisp panel bevel highlight + snare edge accent.
-      float border = smoothstep(0.42, 0.475, max(abs(local.x), abs(local.y)));
-      vec3 rimCol = mix(uColorD, uColorA, flips) * (0.25 * push + 0.55 * snareFlip) * border;
-      float seamFade = smoothstep(0.475, 0.455, max(abs(local.x), abs(local.y)));
-
+      float edgeD = max(abs(local.x), abs(local.y));
+      float border = smoothstep(0.42, 0.475, edgeD);
+      vec3 rimCol = (flips > 0.5 ? uColorA : uColorD) * (0.25 * push + 0.55 * snareFlip) * border;
+      float seamFade = smoothstep(0.475, 0.455, edgeD);
+#ifdef FILM
       // Subtle micro-LED grid pitch attenuated with distance to prevent shimmer.
       float pxFade = exp(-tPanel * 0.12);
       float ledDot = 1.0 - 0.12 * pxFade * (0.5 - 0.5 * cos(gp.x * 48.0 * PI) * cos(gp.y * 48.0 * PI));
+#else
+      float ledDot = 1.0;
+#endif
 
       wallCol = (c * level + rimCol + min(spread * 0.1, vec3(0.06))) * seamFade * ledDot;
       wallMask = 1.0;
@@ -706,14 +751,22 @@ void evalBackWall(highp vec3 camPos, highp vec3 rd, vec4 cfg, vec3 tint, vec3 sp
     float barIdx = floor(py * 24.0);
     float cell = smoothstep(0.46, 0.34, abs(fract(py * 24.0) - 0.5)) * smoothstep(0.46, 0.34, abs(px - 0.5));
     float spec = spectrum(0.05 + py * 0.78) * (0.75 + 0.55 * uHit);
+#ifdef FILM
     float fut = futureSpectrum(0.05 + py * 0.78, 1.5 * uBeatSeconds);
+#else
+    float fut = 0.0;
+#endif
     float litBar = step(abs(px - 0.5) * 2.0, 0.3 + 0.7 * max(spec, 0.7 * fut));
     // During builds, both pillars fill upward with uCueBuild!
     float buildFill = step(py, uCueBuild);
     litBar = mix(litBar, buildFill, build);
     // One cover swatch a pillar, swapped by the snare, burning hot at the top.
     float leftSide = step(hitBase.x, wallCenter.x);
+#ifdef FILM
     vec3 barHue = rigHue(coverSwatch(int(lookNumber()) + int(leftSide) * 2 + int(step(0.35, uSnare))), leftSide > 0.5);
+#else
+    vec3 barHue = rigHue(leftSide > 0.5 ? uColorA : uColorD, leftSide > 0.5);
+#endif
     barHue *= 1.0 + 0.8 * smoothstep(0.6, 1.0, py);
     wallCol = uColorDeep * 0.15 + barHue * (0.18 + 1.15 * litBar) * cell;
     wallCol += rigHot() * 0.9 * build * step(abs(py - uCueBuild), 0.04) * cell;
@@ -747,14 +800,25 @@ void evalTrusses(highp vec3 camPos, highp vec3 rd, vec3 tint, vec3 spread,
       highp vec3 hc = camPos + rd * tc;
       if (abs(hc.x) < SIDE_X + 0.18 && hc.z > -2.55 && hc.z < 2.2) {
         float px = clamp(tc * 0.004, 0.012, 0.06);
+#ifdef FILM
         float zFront = smoothstep(0.11 + px, 0.04, abs(hc.z - FRONT_ARCH_Z));
         float zMid = smoothstep(0.11 + px, 0.04, abs(hc.z - MID_ARCH_Z));
         float zBack = smoothstep(0.11 + px, 0.04, abs(hc.z - BACK_ARCH_Z));
         float bridge = max(zFront, max(zMid, zBack));
         float rail = smoothstep(0.12 + px, 0.04, abs(abs(hc.x) - SIDE_X));
+#else
+        float dz = min(abs(hc.z - FRONT_ARCH_Z), min(abs(hc.z - MID_ARCH_Z), abs(hc.z - BACK_ARCH_Z)));
+        float bridge = clamp((0.11 + px - dz) / (0.07 + px), 0.0, 1.0);
+        float rail = clamp((0.12 + px - abs(abs(hc.x) - SIDE_X)) / (0.08 + px), 0.0, 1.0);
+#endif
         // Cross lattice struts along the bridges and side rails.
+#ifdef FILM
         float zigB = smoothstep(0.04 + px, 0.015, abs(abs(fract(hc.x * 2.2) - 0.5) * 0.16 - 0.08));
         float zigR = smoothstep(0.04 + px, 0.015, abs(abs(fract(hc.z * 2.2) - 0.5) * 0.16 - 0.08));
+#else
+        float zigB = step(0.5, fract(hc.x * 4.4));
+        float zigR = step(0.5, fract(hc.z * 4.4));
+#endif
         float metal = max(bridge * (0.55 + 0.45 * zigB), rail * (0.55 + 0.45 * zigR));
         if (metal > 0.05) {
           float fog = exp(-tc * 0.07);
@@ -775,12 +839,18 @@ void evalTrusses(highp vec3 camPos, highp vec3 rd, vec3 tint, vec3 spread,
       highp vec3 hs = camPos + rd * ts;
       if (hs.y > STAGE_Y && hs.y < TRUSS_Y + 0.08 && hs.z > -2.4 && hs.z < 1.6) {
         float px = clamp(ts * 0.004, 0.012, 0.06);
+#ifdef FILM
         float c0 = smoothstep(0.10 + px, 0.04, abs(hs.z - FRONT_ARCH_Z));
         float c1 = smoothstep(0.10 + px, 0.04, abs(hs.z - MID_ARCH_Z));
         float c2 = smoothstep(0.10 + px, 0.04, abs(hs.z - BACK_ARCH_Z));
         float topBar = smoothstep(0.10 + px, 0.04, abs(hs.y - (TRUSS_Y - 0.25)));
         float post = max(max(c0, c1), max(c2, topBar));
         float brace = smoothstep(0.05 + px, 0.015, abs(fract(hs.y * 2.4) - 0.5));
+#else
+        float dp = min(min(abs(hs.z - FRONT_ARCH_Z), abs(hs.z - MID_ARCH_Z)), min(abs(hs.z - BACK_ARCH_Z), abs(hs.y - (TRUSS_Y - 0.25))));
+        float post = clamp((0.10 + px - dp) / (0.06 + px), 0.0, 1.0);
+        float brace = step(0.5, fract(hs.y * 4.8));
+#endif
         float metal = post * (0.55 + 0.45 * brace);
         if (metal > 0.05) {
           float fog = exp(-ts * 0.07);
@@ -849,9 +919,13 @@ void main() {
   vec3 glowing = max(spread - room, 0.0);
   float lum = dot(glowing, vec3(0.3, 0.5, 0.2));
   float scatter = (0.16 - 0.04 * rigE) * (0.55 + haze) * density * (1.0 - 0.55 * land);
+#ifdef FILM
   vec3 lit = glowing * scatter + glowing * (lum / (1.0 + 2.2 * lum)) * (0.06 + 0.16 * uHit) * haze * (1.0 - 0.7 * land);
   // The haze never piles up into fog: what it scatters stays under the beams.
   lit /= 1.0 + 2.0 * dot(lit, vec3(0.3, 0.5, 0.2));
+#else
+  vec3 lit = glowing * scatter / (1.0 + 2.0 * lum * scatter);
+#endif
   vec3 color = room + lit + max(prev - room, 0.0) * keep;
 
   // Rear 3D video wall & flanking spectrum pillars.
@@ -881,30 +955,41 @@ void main() {
       // Perspective stage floor ripple.
 #ifdef FILM
       float ripple = fbm(vec2(fh.x * 1.15, fh.z * 1.45 - uTime * 0.45)) - 0.5;
-#else
-      float ripple = 0.28 * sin(fh.x * 6.5 + fh.z * 9.0 - uTime * 2.5) * sin(fh.x * 2.8 - fh.z * 5.0);
-#endif
       // Reprojected reflection from uPrev + direct analytic reflection of the 3D wall!
       highp vec3 refRd = normalize(vec3(rd.x + ripple * 0.035 * (1.0 + 1.5 * snap), -rd.y, rd.z));
+#else
+      // The TV's floor is still water: a plain mirror.
+      highp vec3 refRd = vec3(rd.x, -rd.y, rd.z);
+#endif
       highp vec3 refPt = fh + refRd * 3.5;
       highp vec3 refProj = project3D(cam, refPt);
       vec3 prevRef = refProj.z > NEAR_Z ? texture(uPrev, toUv(refProj.xy)).rgb : vec3(0.0);
 
+#ifdef FILM
       vec3 wallRefCol;
       float wallRefMask;
       float wallRefDist;
       evalBackWall(fh + vec3(0.0, 0.01, 0.0), refRd, cfg, tint, spread, rigE, land, build, wallRefCol, wallRefMask, wallRefDist);
-
       vec3 refCombined = max(prevRef * 0.72, wallRefCol * wallRefMask * 0.75);
-      float fresnel = 0.35 + 0.65 * pow(1.0 - clamp(-rd.y, 0.0, 1.0), 2.2);
+#else
+      // The TV reflects only last frame's picture (the wall included).
+      vec3 refCombined = prevRef * 0.85;
+#endif
+      float graze = 1.0 - clamp(-rd.y, 0.0, 1.0);
+      float fresnel = 0.35 + 0.65 * graze * graze;
       // A black wet floor: its reflections keep the colours they reflect.
       vec3 floorTint = vec3(1.0);
 
       // Subtle architectural stage deck grid lines for strong 3D horizon cues.
+#ifdef FILM
       float grid = max(
         smoothstep(0.035, 0.01, abs(fract(fh.x * 0.8) - 0.5)),
         smoothstep(0.035, 0.01, abs(fract(fh.z * 0.8) - 0.5))
       ) * exp(-tf * 0.14);
+#else
+      vec2 gl2 = abs(fract(fh.xz * 0.8) - 0.5);
+      float grid = step(max(gl2.x, gl2.y), 0.02) / (1.0 + 0.14 * tf);
+#endif
 
       vec3 floorCol = tint * (0.1 + 0.05 * calm + 0.08 * haze + 0.1 * fanOutOf(land))
                     + refCombined * floorTint * (0.48 + 0.35 * land + 0.25 * snap) * fresnel
@@ -931,22 +1016,34 @@ void main() {
           on = mix(on, step(1.0 - fill, sx), building());
           ledColor = rigHue(mix(uColorA, uColorD, step(0.5, fract(floor(fh.x * 9.0) * 0.25 + floor(uBeats / 4.0) * 0.5))), true) * (0.20 + (1.35 + 1.1 * fill) * on);
           ledColor += rigHot() * 2.2 * building() * step(0.02, fill) * step(abs(sx - (1.0 - fill)), 0.035);
+#ifdef FILM
           highp float n16 = floor(uBeats * 4.0);
           float at = mod(floor(fh.x * 9.0) - n16 * 3.0, 24.0);
           ledColor += rigHot() * step(at, 2.5) * (0.25 + 1.5 * uHat) * rigE;
+#endif
         } else {
+#ifdef FILM
           highp float ahead = sx * 2.0;
           float kScore = score(SCORE_KICK, ahead);
           float sScore = score(SCORE_SNARE, ahead);
           float nowPulse = exp(-sx * 24.0);
           ledColor = uColorE * kScore * 2.4 + uColorF * sScore * 2.4;
           ledColor += rigHot() * nowPulse * (0.35 + 1.5 * uHit);
+#else
+          // The TV's lip: its front row only shows now's kick.
+          ledColor = uColorE * (0.2 + 2.0 * uHit);
+#endif
         }
         floorCol = mix(floorCol, ledColor * bulb + tint * 0.04, 0.92);
       }
 
       // 3D Receding Runway Score Rails at X = +-2.45 (perspective speed lines into stage!).
+#ifdef FILM
       float railDist = abs(abs(fh.x) - 2.45);
+#else
+      // The TV leaves the score rails out.
+      float railDist = 9.0;
+#endif
       if (railDist < 0.095 && fh.z > -2.35 && fh.z < 3.6) {
         float tz = (fh.z + 2.35) / 5.95;
         highp float ahead = tz * 2.2;
