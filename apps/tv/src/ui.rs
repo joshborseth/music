@@ -241,6 +241,9 @@ pub struct Hooks {
     /// The file that keeps the recent searches. Without one they last only
     /// until the app closes.
     pub recent_searches: Option<PathBuf>,
+    /// The file that keeps the size each scene of the visuals settled on
+    /// (`visuals/sizing.rs`). Without one each scene starts over.
+    pub visual_sizes: Option<PathBuf>,
     pub open_update_settings: Box<dyn Fn()>,
     /// Look for an update now, from the settings menu.
     pub check_for_updates: Box<dyn Fn()>,
@@ -364,7 +367,7 @@ impl Ui {
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default();
-        let visuals = Visuals::install(app, clock.clone(), {
+        let visuals = Visuals::install(app, clock.clone(), hooks.visual_sizes.clone(), {
             let (http, server, runtime) = (http.clone(), server.clone(), runtime.clone());
             move |level: log::Level, line: String| {
                 let request = http.post(crate::server_log::url(&server, level)).body(line);

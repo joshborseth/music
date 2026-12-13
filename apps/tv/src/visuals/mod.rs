@@ -116,6 +116,10 @@ struct State {
     director: Director,
     gl: Option<glow::Context>,
     renderer: Option<Renderer>,
+    /// Each scene's size, kept through a new GL context and, in `sizes_file`,
+    /// to the next time the app starts (`sizing::remember`).
+    sizes: String,
+    sizes_file: Option<std::path::PathBuf>,
     /// Set when the GPU path could not start: the screen keeps its backdrop.
     failed: bool,
     report: Box<dyn Fn(log::Level, String)>,
@@ -369,6 +373,7 @@ impl Visuals {
     pub fn install(
         app: &App,
         clock: PlayClock,
+        sizes_file: Option<std::path::PathBuf>,
         report: impl Fn(log::Level, String) + 'static,
     ) -> Self {
         let seed = std::time::SystemTime::now()
@@ -383,6 +388,11 @@ impl Visuals {
             director: Director::new(seed),
             gl: None,
             renderer: None,
+            sizes: sizes_file
+                .as_ref()
+                .and_then(|file| std::fs::read_to_string(file).ok())
+                .unwrap_or_default(),
+            sizes_file,
             failed: false,
             report: Box::new(report),
             last_frame: None,
@@ -513,6 +523,20 @@ impl Visuals {
     }
 }
 
+/// Keep each scene's size for the next time the app starts, off the UI
+/// thread: a write to the TV's flash can take a frame or more.
+fn save_sizes(file: Option<&std::path::PathBuf>, sizes: &str) {
+    let Some(file) = file.cloned() else {
+        return;
+    };
+    let sizes = sizes.to_owned();
+    std::thread::spawn(move || {
+        if let Err(error) = std::fs::write(&file, sizes) {
+            log::warn!("visuals: could not keep the scenes' sizes: {error}");
+        }
+    });
+}
+
 impl State {
     fn set_up(&mut self, api: &GraphicsAPI<'_>) {
         // A new context (the app came back): nothing from the old one is
@@ -520,7 +544,9 @@ impl State {
         // to Skia's objects in the new context.
         self.film.stop(None);
         self.timing.tear_down();
-        self.renderer = None;
+        if let Some(renderer) = self.renderer.take() {
+            self.sizes = renderer.remembered_sizes();
+        }
         self.gl = None;
         self.failed = false;
         let GraphicsAPI::NativeOpenGL { get_proc_address } = api else {
@@ -543,6 +569,8 @@ impl State {
                 };
                 log::log!(level, "{line}");
                 (self.report)(level, line);
+                let mut renderer = renderer;
+                renderer.resume_sizes(&self.sizes);
                 self.renderer = Some(renderer);
                 let line = self.timing.set_up();
                 log::info!("{line}");
@@ -567,6 +595,7 @@ impl State {
         self.timing.tear_down();
         self.film.stop(self.gl.as_ref());
         if let (Some(renderer), Some(gl)) = (self.renderer.take(), self.gl.as_ref()) {
+            self.sizes = renderer.remembered_sizes();
             renderer.delete(gl);
         }
         self.gl = None;
@@ -593,7 +622,10 @@ impl State {
         self.fade = (self.fade + dt / FADE_IN).min(1.0);
         // Only frames of the scenes alone size them, not the film's.
         if took.is_some() && self.film.mix() == 0.0 {
-            renderer.pace(dt, refresh.seconds());
+            if renderer.pace(dt, refresh.seconds()) {
+                self.sizes = renderer.remembered_sizes();
+                save_sizes(self.sizes_file.as_ref(), &self.sizes);
+            }
         }
 
         if self.song.as_deref() != Some(stage.entry_id.as_str()) {

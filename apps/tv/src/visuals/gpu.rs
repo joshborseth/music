@@ -56,7 +56,7 @@ use super::music::{
 };
 use super::scenes::{Blend, Layer, SceneSpec};
 use super::sims::Sims;
-use super::sizing::{Change, Seen, Sizing};
+use super::sizing::{self, Change, Seen, Sizing};
 use super::transition::{SceneChange, TRANSITIONS};
 
 pub(super) const COMMON: &str = include_str!("shaders/common.glsl");
@@ -844,21 +844,22 @@ impl Renderer {
     /// The last frame took `dt` seconds, on a screen refreshing every
     /// `period`: keep the size of the scene it drew in step. Only frames
     /// that drew one scene alone, a few in a row, count, so a change of
-    /// scene never sizes either one.
-    pub fn pace(&mut self, dt: f32, period: f32) {
+    /// scene never sizes either one. True when a scene's size changed.
+    pub fn pace(&mut self, dt: f32, period: f32) -> bool {
         let Some(scene) = self.alone else {
-            return;
+            return false;
         };
         // A film takes as long as it takes: always the full size.
         if self.quality == Quality::Film {
-            return;
+            return false;
         }
         if self.steady < STEADY_AFTER {
-            return;
+            return false;
         }
         let sizing = &mut self.sizing[scene];
         let name = SCENES[scene].name;
-        match sizing.frame(dt, period) {
+        let change = sizing.frame(dt, period);
+        match change {
             Some(Change::Shrank) if sizing.half_rate() => {
                 log::info!("visuals: {name} frames are slow, drawing it at 30 fps");
             }
@@ -881,6 +882,21 @@ impl Renderer {
                 );
             }
             None => {}
+        }
+        change.is_some()
+    }
+
+    /// Each scene's size, to start from next time (`sizing::remember`).
+    pub fn remembered_sizes(&self) -> String {
+        sizing::remember(SCENES.iter().map(|spec| spec.name).zip(self.sizing.iter()))
+    }
+
+    /// Start each scene at the size `remembered_sizes` kept for it.
+    pub fn resume_sizes(&mut self, text: &str) {
+        for (sizing, spec) in self.sizing.iter_mut().zip(SCENES.iter()) {
+            if let Some(step) = sizing::remembered(text, spec.name) {
+                sizing.resume(step);
+            }
         }
     }
 

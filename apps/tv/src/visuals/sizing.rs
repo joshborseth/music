@@ -20,6 +20,10 @@
 //! the time going on the CPU), the scene goes back up and slowness no longer
 //! shrinks it.
 //!
+//! The size each scene settles on is kept on the TV (`remembered`), so the
+//! app starts each scene there next time instead of stuttering down to it
+//! again; the size above it waits as one that failed does.
+//!
 //! Frames are only counted while a scene shows alone; see `Renderer::pace`.
 //! They are judged against the screen's own refresh (`display.rs`): 60 Hz
 //! unless the TV says otherwise.
@@ -139,6 +143,19 @@ impl Sizing {
         self.shown
     }
 
+    /// Start at a step this TV settled on before. The step above it waits
+    /// as one that failed, so a scene doesn't climb straight back into the
+    /// stutter that took it there; one that has since become cheaper still
+    /// grows, after minutes.
+    pub fn resume(&mut self, step: usize) {
+        let step = step.min(HALF_RATE);
+        *self = Self::default();
+        self.step = step;
+        if step > 0 {
+            self.wait[step - 1] = RETRY_AFTER;
+        }
+    }
+
     /// This scene's frames since the last call, for the report.
     pub fn take_seen(&mut self) -> Seen {
         std::mem::take(&mut self.seen)
@@ -238,6 +255,22 @@ impl Sizing {
         self.frames = 0;
         self.late = 0;
     }
+}
+
+/// Each scene's step as a line, `name step`, for `remembered`.
+pub fn remember<'a>(sizes: impl IntoIterator<Item = (&'a str, &'a Sizing)>) -> String {
+    sizes
+        .into_iter()
+        .map(|(name, sizing)| format!("{name} {}\n", sizing.step))
+        .collect()
+}
+
+/// The step `remember` kept for the scene called `name`, if any.
+pub fn remembered(text: &str, name: &str) -> Option<usize> {
+    text.lines().find_map(|line| {
+        let (scene, step) = line.trim().rsplit_once(' ')?;
+        (scene == name).then(|| step.parse().ok()).flatten()
+    })
 }
 
 #[cfg(test)]
@@ -421,6 +454,31 @@ mod tests {
         assert!((120..=122).contains(&seen.frames), "{seen:?}");
         assert_eq!(seen.late, 1);
         assert_eq!(sizing.take_seen(), Seen::default());
+    }
+
+    #[test]
+    fn a_remembered_size_starts_there_and_waits_to_grow() {
+        let mut sizing = Sizing::default();
+        run(&mut sizing, 3.0, 1);
+        let shrunk = sizing.step;
+        assert!(shrunk > START);
+        let text = remember([("Marble", &sizing), ("Swarm", &Sizing::default())]);
+        assert_eq!(remembered(&text, "Marble"), Some(shrunk));
+        assert_eq!(remembered(&text, "Swarm"), Some(START));
+        assert_eq!(remembered(&text, "Nave"), None);
+        assert_eq!(remembered("Marble x\n", "Marble"), None);
+        let mut next = Sizing::default();
+        next.resume(shrunk);
+        assert_eq!(next.step, shrunk);
+        // Clean frames don't take it straight back up...
+        run(&mut next, 60.0, 0);
+        assert_eq!(next.step, shrunk);
+        // ...only after minutes.
+        run(&mut next, 125.0, 0);
+        assert_eq!(next.step, shrunk - 1);
+        // A step past the ladder is its end.
+        next.resume(99);
+        assert!(next.half_rate());
     }
 
     #[test]
