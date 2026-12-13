@@ -46,12 +46,18 @@ float naveHash(float x) {
 // of them leading each section and the set turning every four bars;
 // neighbours, a pane apart in index, never match. The cover only lights
 // and shades it, never colours it.
+vec3 naveVivid(vec3 c);
+
 vec3 navePaneHue(highp float idx) {
   float i = float(mod(floor(idx) + floor(uBeats / 16.0) * 5.0, 12.0));
   float k = mod(i, 4.0);
   float lead = floor(naveHash(uSection * 1.37 + 0.5) * 4.0);
   k = naveHash(idx * 0.618 + 0.2) < 0.15 ? lead : k;
-  vec3 c = hueTurn(uPalette[int(k)], (floor(i / 4.0) - 1.0) * 0.07);
+  return naveVivid(hueTurn(uPalette[int(k)], (floor(i / 4.0) - 1.0) * 0.07));
+}
+
+// Saturation pushed to 0.88 or more, at full value.
+vec3 naveVivid(vec3 c) {
   c = max(c, 0.0);
   float hi = peakOf3(c);
   float lo = min(c.r, min(c.g, c.b));
@@ -724,11 +730,11 @@ void main() {
     color *= 1.0 - 0.25 * smoothstep(0.2, 0.4, d) * (1.0 - gateKick) * (1.0 - hit.landing);
     // A kick's gate burns in the colour opposite the hall's, white-hot
     // at its inner edge.
-    vec3 kickHue = navePaneHue(0.0);
-    kickHue = mix(kickHue, hueTurn(kickHue, 0.5), 0.8);
-    color = mix(color, navePane(kickHue, 0.85, 1.0), smoothstep(0.3, 0.8, gateKick) * (1.0 - hit.landing));
+    vec3 kickHue = naveVivid(hueTurn(uPalette[0], 0.5));
+    // (chosen, never mixed: opposite hues mixed are grey)
+    if (gateKick > 0.4 && hit.landing < 0.5) color = navePane(kickHue, 0.62, 1.0);
     color += mix(pal(hueAt + 0.75), uColorHot, 0.4 + 0.4 * gateKick) * rim * min(gateLight, 2.5) * 0.8;
-    color = mix(color, vec3(1.0), exp(-onScreen * 160.0) * smoothstep(0.3, 0.8, gateKick));
+    color = mix(color, vec3(1.0), exp(-onScreen * 450.0) * smoothstep(0.3, 0.8, gateKick));
   }
 
   // Haze in the hall's own colour, and a light at the far end.
