@@ -1552,13 +1552,10 @@ const makeEngine = (
       v3('uVignette', look.vignette)
       // Fully faded in; the words' shade is only where they are.
       f('uKeep', 1)
-      // The lyrics band on the right, or the song alone in the middle.
-      f('uSide', bare ? 0 : side)
-      f('uCentre', bare ? 0 : 1 - side)
-      const reach = 0.3 * Math.hypot(picture.width, picture.height)
-      const poolAt = finalPass.uniforms.get('uPool')
-      if (poolAt !== undefined)
-        gl.uniform2f(poolAt, picture.width / reach, picture.height / reach)
+      // Top bar strip, and bottom cinema subtitles when `side` is on.
+      f('uTop', bare ? 0 : 1)
+      f('uSubtitles', bare ? 0 : side)
+      f('uFullLyrics', 0)
       fullscreen()
       if (moshing) sceneA.targets = [sceneA.targets[1], sceneA.targets[0]]
     }

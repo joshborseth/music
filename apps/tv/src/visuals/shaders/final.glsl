@@ -5,15 +5,15 @@
 // filmic curve whose highlights burn white-hot), the vignette, and what
 // the app's words need, which the UI would otherwise paint as full-screen
 // layers on top (`ui/app.slint`, NOW PLAYING, draws them only without
-// visuals). The picture is never dimmed as a whole: with lyrics on the
-// right (`uSide`), only where words are is the light held down, and only
-// what is brighter than they stand out from, so a bright line never
-// crosses the words: a thin line is pulled toward how bright its
-// neighborhood is (it softens to a haze), light past a dim knee of
-// lightness is compressed (a full color keeps most of itself, a white
-// glare falls to grey), and the drop's flash is kept low there. The song's
-// words on the left get half of that and a little shade; the song alone in
-// the middle (`uCentre`) a light pool.
+// visuals). The picture is never dimmed as a whole: only where words are
+// is the light held down (the song along the top, `uTop`; the subtitles
+// along the bottom, `uSubtitles`; the full lyrics in the middle,
+// `uFullLyrics`), and only what is brighter than they stand out from, so
+// a bright line never crosses the words: a thin line is pulled toward how
+// bright its neighborhood is (it softens to a haze), light past a dim knee
+// of lightness is compressed (a full color keeps most of itself, a white
+// glare falls to grey), and the drop's flash is kept low there. The rest
+// of the screen, the middle of every scene, is left alone.
 //
 // THE MOMENTS. While one scene takes over from another, the old one has
 // stopped drawing and its last frame waits, frozen, in `uSceneB`; the new
@@ -66,19 +66,19 @@ uniform float uCueInhale;
 uniform vec2 uShake;
 // How much light shows at all: the fade in when the visuals start.
 uniform float uKeep;
-// How much of the lyrics band and of the pool behind the song in the
-// middle show, 0 to 1; and the picture in units of the pool's reach.
-uniform float uSide;
-uniform float uCentre;
-uniform vec2 uPool;
+// How much of each readability zone shows, 0 to 1: the compact top bar,
+// bottom-center cinema subtitles, and centered full lyrics.
+uniform float uTop;
+uniform float uSubtitles;
+uniform float uFullLyrics;
 
 // How much more saturated the grade makes the picture (motion.rs,
 // `Screen`): 1 leaves it, above 1 pushes every color away from grey.
 uniform float uSat;
 
-// The words' shade (`sideShade`, `songZone`, `wordsZone`, `holdForWords`,
-// `wordsKeep`) is in helpers.glsl: the song's film (film.glsl) is shaded
-// the same way.
+// The words' shade (`topZone`, `subtitlesZone`, `fullLyricsZone`,
+// `wordsCalm`, `holdForWords`, `wordsKeep`) is in helpers.glsl: the song's
+// film (film.glsl) is shaded the same way.
 
 float luma(vec3 color) {
   return dot(color, vec3(0.3, 0.55, 0.15));
@@ -353,11 +353,10 @@ void main() {
   float grey = luma(color);
   color = max(grey + (color - grey) * uSat, 0.0);
 
-  // Where the words are (the lyrics, and the song's own words on the
-  // left, half as much), 0 elsewhere. (Every pixel takes the same side of
-  // a branch on a uniform, so without lyrics on screen it costs nothing.)
-  float calm = 0.0;
-  if (uSide > 0.0) calm = uSide * max(wordsZone(vUv), 0.5 * songZone(vUv));
+  // Where the words are (top bar, bottom subtitles, or full lyrics), 0
+  // elsewhere. (Every pixel takes the same side of a branch on a uniform,
+  // so bare offline renders pay nothing.)
+  float calm = wordsCalm(vUv, uTop, uSubtitles, uFullLyrics);
 
   // The inhale, the beat before a landing: the dark closes in on the
   // picture as an iris, slowly and then all at once, down to a point of
@@ -425,6 +424,6 @@ void main() {
   // did.
   float vignette = smoothstep(uVignette.x, uVignette.y, length(vec2(c) * vec2(1.0, 0.8)));
   float keep = mix(uVignette.z, 1.0, vignette) * uKeep;
-  keep *= wordsKeep(vUv, uSide, uCentre, uPool, calm);
+  keep *= wordsKeep(vUv, uTop, uSubtitles, uFullLyrics, calm);
   fragColor = vec4(color * keep, 1.0);
 }

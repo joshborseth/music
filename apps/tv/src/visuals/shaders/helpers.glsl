@@ -223,30 +223,33 @@ vec4 shard(highp vec2 n, ivec2 shift) {
 
 // THE WORDS' SHADE, which final.glsl puts over the scenes and film.glsl
 // over the song's film, alike.
-// The shade beside the lyrics, left to right: a little under the song's
-// own words on the left, fading out before the middle. The lyrics get
-// their own, local calm (`wordsZone`), not a band of dark.
-float sideShade(float x) {
-  return 0.22 * (1.0 - smoothstep(0.0, 0.38, x));
+// Top bar (cover, title, artist, clock): a shallow strip along the top edge.
+float topZone(vec2 uv) {
+  return smoothstep(0.78, 0.94, uv.y);
 }
 
-// Where the song's words are on the left (its title, artists, and times
-// under the cover, what it plays from above it), 1 to 0.
-float songZone(vec2 uv) {
-  return 1.0 - smoothstep(0.3, 0.4, uv.x);
+// Bottom-center cinema subtitles: a shallow band along the bottom edge,
+// leaving the entire focal center of every visualizer untouched.
+float subtitlesZone(vec2 uv) {
+  return 1.0 - smoothstep(0.10, 0.28, uv.y);
 }
 
-// Where the lyrics run, 1 to 0: the column `lyrics-box` holds in
-// `ui/app.slint` (from 37 of its 54ths of the height across to 5 short of
-// the right edge, from 4 down to 14 above the bottom), where the lines
-// gather around the one being sung, two fifths of the way down. Its edge
-// fades over a fifth of the screen's width, round at the corners, so the
-// calm has no edge to see.
-float wordsZone(vec2 uv) {
-  vec2 d = max(abs(uv - vec2(0.68, 0.57)) - vec2(0.21, 0.2), 0.0);
+// Centered full-lyrics column (`lyrics-box` in `ui/app.slint`, 14% to 86%
+// across and below the top bar): soft rounded box so the calm has no edge.
+float fullLyricsZone(vec2 uv) {
+  vec2 d = max(abs(uv - vec2(0.5, 0.48)) - vec2(0.28, 0.26), 0.0);
   // In widths of the screen, so the fade is as wide up as across.
   d.y *= uRes.y / uRes.x;
   return 1.0 - smoothstep(0.0, 0.2, length(d));
+}
+
+// Combined readability calm for the active word zones, 0 to 1.
+float wordsCalm(vec2 uv, float top, float subtitles, float fullLyrics) {
+  float calm = 0.0;
+  if (top > 0.0) calm = max(calm, 0.65 * top * topZone(uv));
+  if (subtitles > 0.0) calm = max(calm, subtitles * subtitlesZone(uv));
+  if (fullLyrics > 0.0) calm = max(calm, fullLyrics * fullLyricsZone(uv));
+  return calm;
 }
 
 // Behind the words (`calm`, 0 to 1), whatever is brighter than white
@@ -265,13 +268,14 @@ vec3 holdForWords(vec3 color, float calm) {
   return max(left + (color - left) * (1.0 + 1.5 * (1.0 - held)), 0.0);
 }
 
-// How much light the words' shade keeps at `uv`: a little beside the
-// lyrics (`side`) and under the words (`calm`), and a pool behind the song
-// in the middle (`centre`; `pool` is the picture in units of its reach), as
-// Slint's radial gradient was (it reaches half the diagonal), lighter.
-float wordsKeep(vec2 uv, float side, float centre, vec2 pool, float calm) {
+// How much light the words' shade keeps at `uv`: a light top edge for the
+// compact header, a light bottom band when subtitles show, and a gentle
+// calm when full lyrics are open.
+float wordsKeep(vec2 uv, float top, float subtitles, float fullLyrics, float calm) {
   float keep = 1.0;
-  if (side > 0.0) keep *= (1.0 - side * sideShade(uv.x)) * (1.0 - 0.1 * calm);
-  if (centre > 0.0) keep *= 1.0 - centre * 0.38 * max(0.0, 1.0 - length((uv - 0.5) * pool));
+  if (top > 0.0) keep *= 1.0 - 0.34 * top * topZone(uv);
+  if (subtitles > 0.0) keep *= 1.0 - 0.28 * subtitles * subtitlesZone(uv);
+  if (fullLyrics > 0.0) keep *= 1.0 - 0.22 * fullLyrics * fullLyricsZone(uv);
+  if (calm > 0.0) keep *= 1.0 - 0.1 * calm;
   return keep;
 }

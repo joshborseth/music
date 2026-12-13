@@ -18,9 +18,9 @@ uniform highp mat4 uFilmTransform;
 uniform float uMix;
 // How much light shows at all: the visuals' fade in.
 uniform float uKeep;
-uniform float uSide;
-uniform float uCentre;
-uniform vec2 uPool;
+uniform float uTop;
+uniform float uSubtitles;
+uniform float uFullLyrics;
 
 void main() {
   highp vec2 uv = (uFilmTransform * vec4(vUv, 0.0, 1.0)).xy;
@@ -29,12 +29,11 @@ void main() {
   // Where the words are, the light they can't stand over is held down, as
   // `final.glsl` holds it (without its glow to tell a thin line from
   // broad light, which the film doesn't carry).
-  float calm = 0.0;
-  if (uSide > 0.0) {
-    calm = uSide * max(wordsZone(vUv), 0.5 * songZone(vUv));
+  float calm = wordsCalm(vUv, uTop, uSubtitles, uFullLyrics);
+  if (calm > 0.0) {
     color = holdForWords(color, calm);
   }
-  color *= uKeep * wordsKeep(vUv, uSide, uCentre, uPool, calm);
+  color *= uKeep * wordsKeep(vUv, uTop, uSubtitles, uFullLyrics, calm);
 
   // The grain `present.glsl` adds, so the shaded darks never band.
   highp float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));

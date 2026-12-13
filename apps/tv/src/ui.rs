@@ -32,12 +32,12 @@ use crate::local_time::LocalTime;
 use crate::lyrics::{self, RowKind};
 use crate::nav::{
     self, CONTROLS, CollectionButton, Control, Effect, Focus, IDLE_BUTTONS, IdleButton,
-    KEY_COLUMNS, KEYBOARD, Key, Listening, Load, Nav, Panel, PlayMode, RowRef, ShelfTip, Tab,
-    WIDE_KEYS,
+    KEY_COLUMNS, KEYBOARD, Key, Listening, Load, LyricsDisplay, Nav, Panel, PlayMode, RowRef,
+    ShelfTip, Tab, WIDE_KEYS,
 };
 use crate::protocol::{Placement, RepeatMode};
 use crate::update::{self, UpdateStatus};
-use crate::view::{PlayClock, View, clock, playing_from_line};
+use crate::view::{PlayClock, View, clock, top_bar_subtitle};
 use crate::visuals::{
     Cover, Depth, Fetch, FilmIndex, FilmSource, Merged, MontageAtlas, Screenshot, Stage, Visuals,
 };
@@ -344,6 +344,7 @@ pub struct Ui {
     /// Where playback is, to the millisecond, for timed lyrics.
     clock: PlayClock,
     shown_lyric_rows: Vec<lyrics::Row>,
+    shown_subtitle: lyrics::Subtitle,
 }
 
 impl Ui {
@@ -411,6 +412,7 @@ impl Ui {
             shown_scan_code: false,
             clock,
             shown_lyric_rows: Vec::new(),
+            shown_subtitle: lyrics::Subtitle::default(),
         };
         ui.tick_timer.start(TimerMode::Repeated, TICK, || {
             with(Ui::tick);
@@ -853,7 +855,7 @@ impl Ui {
 
     /// The timed lyrics' rows right now, while the now-playing screen shows them.
     fn timed_lyric_rows(&self) -> Option<Vec<lyrics::Row>> {
-        if !self.on_stage() || !self.nav.show_lyrics {
+        if !self.on_stage() || !self.nav.lyrics_display.shown() {
             return None;
         }
         let entry = self.nav.session.current_entry()?;
@@ -871,15 +873,35 @@ impl Ui {
         Some(lyrics::rows(&song.lines, seconds))
     }
 
-    /// Redraw the timed lyrics only when a row changed.
+    /// Redraw the timed lyrics (subtitles or full column) only when a row changed.
     fn draw_lyric_rows(&mut self) {
         let rows = self.timed_lyric_rows().unwrap_or_default();
-        if rows == self.shown_lyric_rows {
+        let subtitle = if self.nav.lyrics_display == LyricsDisplay::Subtitles {
+            lyrics::subtitle(&rows)
+        } else {
+            lyrics::Subtitle::default()
+        };
+        if subtitle != self.shown_subtitle {
+            if let Some(app) = self.app.upgrade() {
+                app.set_subtitle_active(subtitle.active.as_str().into());
+                app.set_subtitle_next(subtitle.next.as_str().into());
+                app.set_subtitle_break(subtitle.is_break);
+                app.set_subtitle_break_lit(subtitle.break_lit as i32);
+            }
+            self.shown_subtitle = subtitle;
+        }
+        let full_rows = if self.nav.lyrics_display == LyricsDisplay::Full {
+            rows
+        } else {
+            Vec::new()
+        };
+        if full_rows == self.shown_lyric_rows {
             return;
         }
         sync(
             &self.models.lyric_rows,
-            rows.iter()
+            full_rows
+                .iter()
                 .map(|row| LyricRowData {
                     text: row.text.as_str().into(),
                     kind: match row.kind {
@@ -893,7 +915,7 @@ impl Ui {
                 })
                 .collect(),
         );
-        self.shown_lyric_rows = rows;
+        self.shown_lyric_rows = full_rows;
     }
 
     /// The visuals run while the now-playing screen shows.
@@ -902,7 +924,10 @@ impl Ui {
             return;
         };
         let stage = if self.on_stage() {
-            self.stage(app.get_lyrics_mode() != 0)
+            let mode = app.get_lyrics_mode();
+            let subtitles = mode == 1 && self.shown_subtitle.is_shown();
+            let full_lyrics = (mode == 2 || mode == 3) && self.nav.panel == Panel::None;
+            self.stage(subtitles, full_lyrics)
         } else {
             None
         };
@@ -911,7 +936,7 @@ impl Ui {
     }
 
     /// What the visuals need about the song playing now.
-    fn stage(&mut self, side: bool) -> Option<Stage> {
+    fn stage(&mut self, subtitles: bool, full_lyrics: bool) -> Option<Stage> {
         let entry = self.nav.session.current_entry()?.clone();
         let analysis = self.analysis_for(&entry.track.video_id);
         let depth = entry
@@ -956,7 +981,8 @@ impl Ui {
             montage,
             film,
             playing: self.nav.session.playing,
-            side,
+            subtitles,
+            full_lyrics,
         })
     }
 
@@ -1504,20 +1530,6 @@ impl Ui {
             .map(|track| track.title.clone())
             .unwrap_or_default();
         app.set_track_title(title.into());
-        app.set_artists(
-            track
-                .as_ref()
-                .map(|t| t.artists.clone())
-                .unwrap_or_default()
-                .into(),
-        );
-        app.set_album(
-            track
-                .as_ref()
-                .and_then(|track| track.album.clone())
-                .unwrap_or_default()
-                .into(),
-        );
         app.set_playing(session.playing);
         app.set_loading(session.loading);
         // While a seek is picked, the bar and the time show where it goes.
@@ -1533,24 +1545,22 @@ impl Ui {
         let scrub = self.nav.scrub.map(|scrub| scrub.offset);
         app.set_scrubbing(scrub.is_some());
         app.set_seek_delta(scrub.map(seek_delta).unwrap_or_default().into());
-        let place = match (&session.player_name, session.here) {
-            (_, true) => "THIS TV".to_owned(),
-            (Some(name), false) => name.to_uppercase(),
-            (None, false) => "NO DEVICE".to_owned(),
+        let badge = match (&session.player_name, session.here, session.playing) {
+            (_, true, true) => String::new(),
+            (_, true, false) => "Paused".to_owned(),
+            (Some(name), false, true) => format!("Playing on {name}"),
+            (Some(name), false, false) => format!("Paused · {name}"),
+            (None, false, _) => "Paused".to_owned(),
         };
-        let place = if session.playing {
-            format!("PLAYING ON {place}")
-        } else {
-            format!("PAUSED · {place}")
-        };
-        app.set_where(place.into());
-        let (from_kind, from_title) = session
-            .playing_from
-            .as_ref()
-            .map(playing_from_line)
-            .unwrap_or_default();
-        app.set_from_kind(from_kind.into());
-        app.set_from_title(from_title.into());
+        app.set_playback_badge(badge.into());
+        let subtitle = track.as_ref().map(|track| {
+            top_bar_subtitle(
+                &track.artists,
+                track.album.as_deref(),
+                session.playing_from.as_ref(),
+            )
+        });
+        app.set_track_subtitle(subtitle.unwrap_or_default().into());
 
         let liked =
             self.nav.liked.as_ref().is_some_and(|(id, liked)| {
@@ -1580,7 +1590,11 @@ impl Ui {
                         RepeatMode::Off => ("repeat", "", false),
                     },
                     Control::Queue => ("queue", "Queue", self.nav.panel == Panel::Queue),
-                    Control::Lyrics => ("lyrics", "Lyrics", self.nav.show_lyrics),
+                    Control::Lyrics => match self.nav.lyrics_display {
+                        LyricsDisplay::Subtitles => ("lyrics", "Lyrics", true),
+                        LyricsDisplay::Full => ("lyrics", "Full lyrics", true),
+                        LyricsDisplay::Off => ("lyrics", "Lyrics", false),
+                    },
                 };
                 ButtonData {
                     icon: icon.into(),
@@ -1697,11 +1711,11 @@ impl Ui {
                 RepeatMode::One => 2,
             });
         }
-        // The lyrics beside the song: none (the song takes the middle), timed,
-        // or plain text that scrolls with the song.
+        // Lyrics on now playing: 0 off/none, 1 cinema subtitles (timed),
+        // 2 centered full timed column, 3 centered full plain column.
         let song = match &self.nav.lyrics {
             Some((id, Load::Loaded(Some(song))))
-                if self.nav.show_lyrics
+                if self.nav.lyrics_display.shown()
                     && Some(id) == track.as_ref().map(|t| &t.video_id)
                     && !song.text.trim().is_empty() =>
             {
@@ -1709,17 +1723,15 @@ impl Ui {
             }
             _ => None,
         };
-        app.set_lyrics_mode(match song {
-            None => 0,
-            Some(song) if !song.lines.is_empty() => 1,
-            Some(_) => 2,
-        });
+        let mode = match (self.nav.lyrics_display, song) {
+            (LyricsDisplay::Subtitles, Some(song)) if !song.lines.is_empty() => 1,
+            (LyricsDisplay::Full, Some(song)) if !song.lines.is_empty() => 2,
+            (LyricsDisplay::Full, Some(_)) => 3,
+            _ => 0,
+        };
+        app.set_lyrics_mode(mode);
         let text = song.map(|song| song.text.clone()).unwrap_or_default();
-        let lines = plain_lyric_lines(if song.is_some_and(|song| song.lines.is_empty()) {
-            &text
-        } else {
-            ""
-        });
+        let lines = plain_lyric_lines(if mode == 3 { &text } else { "" });
         sync(&self.models.lyric_lines, lines);
         app.set_lyrics(text.into());
         self.draw_lyric_rows();

@@ -188,11 +188,15 @@ fn main() {
             Step::Shot("07d-queue-clear-confirm"),
             Step::Key(back),
             Step::Key(back),
+            // Lyrics cycles: Subtitles -> Full -> Off -> Subtitles.
             Step::Key(right),
             Step::Key(ok),
             wait(1500),
+            Step::Shot("08-full-lyrics"),
+            Step::Key(ok),
+            wait(1500),
             Step::Shot("08-lyrics-off"),
-            // The queue over the song alone in the middle.
+            // The queue over the song without lyrics.
             Step::Key(left),
             Step::Key(ok),
             wait(1500),

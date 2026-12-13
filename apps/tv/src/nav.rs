@@ -348,6 +348,29 @@ pub enum Panel {
     Queue,
 }
 
+/// How the now-playing screen shows the song's lyrics: as cinema subtitles
+/// along the bottom (the default), as a centered full column, or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricsDisplay {
+    Subtitles,
+    Full,
+    Off,
+}
+
+impl LyricsDisplay {
+    pub fn next(self) -> Self {
+        match self {
+            LyricsDisplay::Subtitles => LyricsDisplay::Full,
+            LyricsDisplay::Full => LyricsDisplay::Off,
+            LyricsDisplay::Off => LyricsDisplay::Subtitles,
+        }
+    }
+
+    pub fn shown(self) -> bool {
+        self != LyricsDisplay::Off
+    }
+}
+
 /// The buttons under the progress bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
@@ -929,8 +952,9 @@ pub struct Nav {
     /// are hidden and the screen shows only the song, its lyrics, and the
     /// visuals.
     pub controls: Option<Instant>,
-    /// The lyrics show beside the song; the Lyrics button turns them off.
-    pub show_lyrics: bool,
+    /// How the lyrics show on the now-playing screen: subtitles along the
+    /// bottom, a full centered column, or off. The Lyrics button cycles them.
+    pub lyrics_display: LyricsDisplay,
     pub queue_row: usize,
     pub queue_top: usize,
     /// The queue's Clear button has the selection instead of a song.
@@ -977,7 +1001,7 @@ impl Nav {
             idle_button: 0,
             panel: Panel::None,
             controls: None,
-            show_lyrics: true,
+            lyrics_display: LyricsDisplay::Subtitles,
             queue_row: 0,
             queue_top: 0,
             queue_on_clear: false,
@@ -1946,8 +1970,8 @@ impl Nav {
                 self.follow_queue();
             }
             Control::Lyrics => {
-                self.show_lyrics = !self.show_lyrics;
-                if self.show_lyrics {
+                self.lyrics_display = self.lyrics_display.next();
+                if self.lyrics_display.shown() {
                     effects.extend(self.request_lyrics());
                 }
             }
@@ -3995,11 +4019,11 @@ mod tests {
     }
 
     #[test]
-    fn the_lyrics_button_turns_the_lyrics_off_and_on() {
+    fn the_lyrics_button_cycles_subtitles_full_and_off() {
         let mut nav = Nav::new();
         nav.on_session(playing_view());
         nav.on_lyrics("q0", Err("offline".into()));
-        assert!(nav.show_lyrics);
+        assert_eq!(nav.lyrics_display, LyricsDisplay::Subtitles);
         let keys = [
             Key::Down,
             Key::Right,
@@ -4011,14 +4035,22 @@ mod tests {
         ];
         press(&mut nav, &keys);
         assert_eq!(CONTROLS[nav.control], Control::Lyrics);
-        assert_eq!(press(&mut nav, &[Key::Ok]), vec![]);
-        assert!(!nav.show_lyrics);
-        // Back on: a failed lookup is tried again.
+        // Subtitles -> Full: a failed lookup is tried again.
         assert_eq!(
             press(&mut nav, &[Key::Ok]),
             vec![Effect::LoadLyrics("q0".into())]
         );
-        assert!(nav.show_lyrics);
+        assert_eq!(nav.lyrics_display, LyricsDisplay::Full);
+        nav.on_lyrics("q0", Err("offline".into()));
+        // Full -> Off: does not fetch.
+        assert_eq!(press(&mut nav, &[Key::Ok]), vec![]);
+        assert_eq!(nav.lyrics_display, LyricsDisplay::Off);
+        // Off -> Subtitles: retries a failed lookup.
+        assert_eq!(
+            press(&mut nav, &[Key::Ok]),
+            vec![Effect::LoadLyrics("q0".into())]
+        );
+        assert_eq!(nav.lyrics_display, LyricsDisplay::Subtitles);
     }
 
     #[test]
