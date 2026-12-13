@@ -226,6 +226,13 @@ void main() {
   float z = 0.5 * (pa.z + pb.z);
   vec2 uv;
   vec2 at;
+#ifndef FILM
+  // The TV leaves the melody's curtain out: a sheet of additive pixels.
+  if (curtain) {
+    nowhere();
+    return;
+  }
+#endif
   if (curtain) {
     // The curtain: from the ribbon straight down to the floor, fading out
     // toward it.

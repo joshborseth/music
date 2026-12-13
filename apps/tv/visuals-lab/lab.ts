@@ -28,6 +28,7 @@ import {
   transitionCode,
 } from './moments.ts'
 import { type MontageMeta, makeMontage, montagePage } from './montage.ts'
+import { makeOrrery } from './orrery.ts'
 import {
   type Mood,
   type Palette,
@@ -894,6 +895,7 @@ const makeEngine = (
 ) => {
   const vao = gl.createVertexArray()
   const diorama = makeDiorama(gl)
+  const orrery = makeOrrery(gl)
   // A scene draws all of its programs or none, as on the TV.
   const sceneLayers = (def: SceneDef): Array<Program> | null => {
     const built = (def.layers ?? []).map(layer =>
@@ -1040,6 +1042,7 @@ const makeEngine = (
     )
     palette = paletteOf(data.data)
     diorama.setCover(data.data)
+    orrery.setCover(data.data)
     hasCover = 1
   }
 
@@ -1139,6 +1142,26 @@ const makeEngine = (
     const shakeAt = at('uShake')
     if (shakeAt !== undefined) gl.uniform2f(shakeAt, ...moved.shake)
     diorama.setUniforms(p, music, scene?.seed ?? 0, res, hit(music))
+    // Orrery's camera and orbits, once a frame (orrery.ts).
+    orrery.setUniforms(
+      p,
+      {
+        beats: music.beats,
+        beat_seconds: music.beatSeconds,
+        section: Math.max(0, SECTION_KINDS.indexOf(music.section ?? '')),
+        seed: scene?.seed ?? 0,
+        scene_time: scene === null ? 0 : music.time - scene.started,
+        cue_in: music.cue?.until ?? 99,
+        cue_build: music.cue?.build ?? 0,
+        cue_since: music.cue?.since ?? 99,
+        cue_landed: music.cue?.landed ?? 0,
+        drop: music.drop,
+        hit: hit(music),
+        snare: parts.snare,
+        bass: parts.bass,
+      },
+      painted.named.find(([name]) => name === 'uColorHot')?.[1] ?? [1, 1, 1],
+    )
   }
 
   const fullscreen = () => gl.drawArrays(gl.TRIANGLES, 0, 3)

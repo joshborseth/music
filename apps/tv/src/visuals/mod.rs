@@ -31,6 +31,7 @@ mod look;
 mod montage;
 mod motion;
 mod music;
+mod orrery;
 mod particles;
 mod scenes;
 mod sims;

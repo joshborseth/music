@@ -13,7 +13,7 @@
 // rippled surface (a few steps on its height), which is lit by a low sun
 // ahead (a glint path toward the camera), reflects the sky at a grazing
 // angle, and fades into the cover's deep tint far off. The camera circles
-// the bath and whips round to a new side every eight bars and on each new
+// the bath and cuts to a new side, on the downbeat, every eight bars and on each new
 // part of the song; a build pulls it in low over a whirlpool opening in
 // the middle, the sheet winding into it, faster as the landing nears; the
 // landing throws the camera back and up as a great disc of ink bursts out
@@ -33,9 +33,13 @@
 #ifdef FILM
 const int MOVES = 40;
 const int HEIGHT_STEPS = 4;
+const int RIPPLES = 3;
+const int COMING = 4;
 #else
-const int MOVES = 10;
-const int HEIGHT_STEPS = 2;
+const int MOVES = 3;
+const int HEIGHT_STEPS = 1;
+const int RIPPLES = 1;
+const int COMING = 1;
 #endif
 
 // A random number, 0 to 1, for `n` (one texel of the noise, the same for
@@ -86,10 +90,11 @@ vec3 ink(float i) {
     c = mix(c, gNeutral * level, gMono);
   } else if (gMono > 0.0) {
     // (A ballad's accent stays muted, a bronze, not a gold.)
-    c = mix(c, vec3(dot(c, vec3(0.299, 0.587, 0.114))), 0.5 * gMono * gBallad) * (1.0 - 0.3 * gMono * gBallad);
+    // (A ballad's is mostly frost, the accent only a tint in it.)
+    c = mix(c, gNeutral * 1.15, 0.7 * gMono * gBallad);
   }
   // A ballad: everything but the anchor sinks toward its own deep shade.
-  if (gBallad > 0.0 && n > 0.5) c *= mix(1.0, 0.6, gBallad);
+  if (gBallad > 0.0 && n > 0.5) c *= mix(1.0, 0.6, gBallad * (1.0 - gMono));
   // Through a build the light inks burn brighter, more as it nears.
   if (n < 0.5 || n > 2.5 && n < 4.5) c *= 1.0 + gHeat;
   return c;
@@ -103,8 +108,12 @@ vec3 bands(highp float x, float offset) {
   float f = fract(x);
   vec3 a = ink(i + offset);
   vec3 b = ink(i + 1.0 + offset);
-  vec3 c = mix(a, b, smoothstep(1.0 - w, 1.0, f));
-  c = mix(ink(i - 1.0 + offset), c, smoothstep(0.0, w, f) * 0.5 + 0.5);
+  // (A grey ballad's bands are frost, melting into each other.)
+  highp float sw = max(w, 0.45 * gMono * gBallad);
+  vec3 c = mix(a, b, smoothstep(1.0 - sw, 1.0, f));
+#ifdef FILM
+  c = mix(ink(i - 1.0 + offset), c, smoothstep(0.0, sw, f) * 0.5 + 0.5);
+#endif
   // (Finer than a pixel: the anchor's deep shade, one hue, not the grey
   // the inks' mean would be.)
   return mix(c, gWash, smoothstep(0.2, 0.6, w));
@@ -125,33 +134,57 @@ highp vec2 gCentre;
 // The marbler's clock: the beats, held still over the last beat and a
 // half before a landing.
 highp float gBeats;
-highp float water(highp vec2 q) {
-  highp float t = uTime;
-  float h = (0.008 + 0.016 * uBass) * (1.0 - 0.85 * gQuiet) * (sin(dot(q, vec2(7.0, 3.0)) - float(mod(t * 1.3, TAU))) + 0.6 * sin(dot(q, vec2(-4.0, 9.0)) + float(mod(t * 1.7, TAU))));
+// The last kicks' drops, worked out once a pixel (not once a height):
+// where (xy), the ring's radius now (z), how strong (w).
+highp vec4 gRipple[3];
+vec2 gLift[3];
+float gWaveAmp;
+highp float gPhase1;
+highp float gPhase2;
+void prepareWater() {
+  gWaveAmp = (0.008 + 0.03 * uBass) * (1.0 - gQuiet);
+  gPhase1 = mod(uTime * 1.3, TAU);
+  gPhase2 = mod(uTime * 1.7, TAU);
   float kickEvery = gBallad > 0.5 ? 2.0 : 1.0;
   highp float last = floor(gBeats / kickEvery) * kickEvery;
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < RIPPLES; i++) {
     highp float b = last - float(i) * kickEvery;
     float age = float(gBeats - b);
     vec2 hh = chance(b * 3.236 + uSection * 37.0, 1);
     vec2 hh2 = chance(b * 4.828 + uSection * 53.0, 2);
-    highp vec2 c = vec2(hh.x * 1.4 - 0.62, hh.y * 0.76 - 0.38);
     float r = (0.1 + 0.09 * hh2.x) * gSize * mix(1.0, 1.5, gBallad);
-    float d = length(q - c);
-    float x = (d - r - age * 0.3) / 0.035;
-    h += 0.03 * exp(-x * x) * cos(x * 2.5) * exp(-age * 1.3) * (1.0 - gQuiet);
+        gRipple[i] = vec4(hh.x * 1.4 - 0.62, hh.y * 0.76 - 0.38, r + age * 0.3, 0.0);
+    gRipple[i].w = exp(-age * 1.3) * (1.0 - gQuiet);
+    gLift[i] = vec2(r, 0.08 * exp(-age * 4.0) * (1.0 - gQuiet));
+  }
+}
+highp float water(highp vec2 q) {
+  float h = gWaveAmp * (sin(dot(q, vec2(7.0, 3.0)) - gPhase1) + 0.6 * sin(dot(q, vec2(-4.0, 9.0)) + gPhase2));
+  for (int i = 0; i < RIPPLES; i++) {
+    float d = length(q - gRipple[i].xy);
+    float x = (d - gRipple[i].z) / 0.035;
+#ifdef FILM
+    h += 0.03 * exp(-x * x) * cos(x * 2.5) * gRipple[i].w;
+#else
+    // (Live: the same ring, a crest between two troughs, in polynomials.)
+    float k = max(1.0 - x * x * 0.25, 0.0);
+    h += 0.03 * k * k * (1.0 - 1.5 * x * x) * gRipple[i].w;
+#endif
     // (The drop lifts the water inside the disc as it lands.)
-    h += 0.08 * max(1.0 - d * d / (r * r), 0.0) * exp(-age * 4.0) * (1.0 - gQuiet);
+    float r = gLift[i].x;
+    h += gLift[i].y * max(1.0 - d * d / (r * r), 0.0);
   }
   // The newest comb's tines leave furrows that settle.
+#ifdef FILM
   if (gCombAge < 1.5) {
     vec2 n = vec2(-sin(gCombA), cos(gCombA));
     float across = dot(q - gCentre, n) / 0.07 - gCombOff;
     float window = 1.0 - smoothstep(3.5, 4.5, abs(across));
     h -= 0.012 * window * (1.0 - gCombAge / 1.5) * (0.5 + 0.5 * cos(TAU * across)) * (1.0 - gQuiet) * gFine;
   }
+#endif
   float dc = length(q - gCentre);
-  h -= 0.16 * gWind * exp(-dc * dc * 9.0);
+  if (gWind > 0.0) h -= 0.16 * gWind * exp(-dc * dc * 9.0);
   if (gSince < 3.0) {
     float s = gSince;
     float rr = max(gBurstR * 1.3, 0.05);
@@ -162,7 +195,8 @@ highp float water(highp vec2 q) {
     h += 0.07 * exp(-x * x) * exp(-s * 0.6);
   }
   float crest = (dot(q - gCentre, vec2(cos(gCombA), sin(gCombA))) - (uMelody - 0.5) * 0.8) / 0.06;
-  h += 0.05 * uLead * exp(-crest * crest);
+  float ck = max(1.0 - crest * crest * 0.25, 0.0);
+  h += 0.05 * uLead * ck * ck * (1.0 - gQuiet);
   return h;
 }
 
@@ -170,14 +204,23 @@ highp float water(highp vec2 q) {
 // lit toward the low sun.
 vec2 gFwdH;
 vec2 gRtH;
-vec3 skyAt(vec3 d, vec3 sun) {
+vec3 skyAt(vec3 d, vec3 sun, float disc) {
   float az = atan(dot(d.xz, gRtH), dot(d.xz, gFwdH));
   float el = max(d.y, 0.0);
   highp vec2 uv = vec2(0.5 + az * 0.7, 0.08 + el * 1.6);
+#ifdef FILM
   vec3 c = mix(uColorDeep, cover(uv), uHasCover);
-  float toSun = max(dot(d, sun), 0.0);
+#else
+  // (Live: the sky is the cover's deep tint and its anchor's glow low
+  // down, not the cover itself.)
+  vec3 c = uColorDeep * 1.4 + uColorB * 0.5 * (1.0 - clamp(el * 4.0, 0.0, 1.0));
+#endif
   vec3 sky = c * mix(0.5, 0.2, clamp(el * 3.0, 0.0, 1.0)) + uColorDeep * 0.3;
-  return sky + uColorHot * (0.12 * pow(toSun, 8.0) + 0.5 * pow(toSun, 400.0));
+  // (A grey ballad's sky is frost: the cover's own grey, pale, no picture.)
+  sky = mix(sky, gNeutral * mix(1.3, 0.75, clamp(el * 3.0, 0.0, 1.0)), gMono * gBallad);
+  float toSun = max(dot(d, sun), 0.0);
+  float s2 = toSun * toSun, s4 = s2 * s2, s8 = s4 * s4, s16 = s8 * s8, s64 = s16 * s16 * s16 * s16;
+  return sky + uColorHot * (0.1 * s8 + 0.25 * s64 + 0.9 * disc * smoothstep(0.99935, 0.9996, toSun));
 }
 
 void main() {
@@ -189,10 +232,9 @@ void main() {
   float ballad = gBallad;
   {
     float chroma = 0.0;
-    for (int i = 0; i < 3; i++) {
-      for (int j = 0; j < 3; j++) chroma += chromaOf(texture(uCover, vec2(0.2 + 0.3 * float(i), 0.2 + 0.3 * float(j))).rgb);
-    }
-    gMono = (1.0 - smoothstep(0.08, 0.2, chroma / 9.0)) * uHasCover;
+    // (Two looks at the cover, across its middle.)
+    chroma = chromaOf(texture(uCover, vec2(0.3, 0.35)).rgb) + chromaOf(texture(uCover, vec2(0.7, 0.65)).rgb);
+    gMono = (1.0 - smoothstep(0.08, 0.2, chroma / 2.0)) * uHasCover;
     float cd = chromaOf(uColorD), ce = chromaOf(uColorE), cf = chromaOf(uColorF);
     gNeutral = cd < ce && cd < cf ? uColorD : (ce < cf ? uColorE : uColorF);
     gWash = gNeutral * 0.6;
@@ -209,21 +251,21 @@ void main() {
   // fewer, larger and slower.
   float stepB = ballad > 0.5 ? 1.0 : 0.5;
   int moves = ballad > 0.5 ? MOVES / 3 : MOVES;
-  float fadeFrom = float(moves) - (ballad > 0.5 ? 3.0 : 6.0);
+  float fadeFrom = max(float(moves) - (ballad > 0.5 ? 3.0 : 6.0), 1.0);
 
   // The landing: when the last one was (or the next will be), in beats.
   bool building = uCueIn < 50.0 && uCueBuild > 0.0;
   highp float landing = uCueIn < 50.0 ? uBeats + uCueIn / beat : uBeats - uCueSince / beat;
   bool landed = uCueIn >= 50.0 && uCueSince < 90.0;
   float buildT = building ? 1.0 - clamp(uCueIn / 8.0, 0.0, 1.0) : 0.0;
-  gBeats = building ? min(uBeats, landing - 1.5) : uBeats;
+  gBeats = building ? min(uBeats, landing - 2.5) : uBeats;
   gFine = 1.0;
   // (The sheet's winding holds still with it.)
   float windT = building ? 1.0 - clamp(max(uCueIn, beat * 1.5) / 8.0, 0.0, 1.0) : 0.0;
   gHeat = building ? 0.6 * (1.0 - smoothstep(0.0, 12.0, uCueIn)) : 0.0;
-  // The last beat and a half before a landing the water stills to a
+  // The last two beats before a landing the water stills to a
   // mirror, holding its breath.
-  gQuiet = building ? 1.0 - smoothstep(beat * 0.5, beat * 1.6, uCueIn) : 0.0;
+  gQuiet = building ? 1.0 - smoothstep(beat * 1.5, beat * 3.0, uCueIn) : 0.0;
   // The build's last eight seconds drop rings in the middle.
   float buildBeats = 8.0 / beat;
   highp vec2 centre = vec2(0.1, 0.0);
@@ -237,7 +279,9 @@ void main() {
   wind *= mix(1.0, 0.5, ballad);
   gWind = wind / 4.5;
   gSince = landed ? uCueSince / beat : 99.0;
-  gBurstR = mix(0.85, 0.6, ballad) * easeOut(uCueSince / (beat * mix(0.3, 1.2, ballad)));
+  // (Most of it is there on the landing's own frame; it opens a little
+  // more after.)
+  gBurstR = mix(0.85, 0.6, ballad) * (0.7 + 0.3 * easeOut(uCueSince / (beat * mix(0.3, 1.2, ballad))));
 
   // The newest comb, for its furrows.
   {
@@ -249,20 +293,29 @@ void main() {
     gCombOff = back * 0.5 - 0.25;
   }
 
-  // THE CAMERA circles the bath, and whips round to a new side every
-  // eight bars and with each part of the song (over half a beat).
+  // THE CAMERA circles the bath, and cuts to a new side on the downbeat
+  // of every eight bars and of each part of the song: the cut is on the
+  // hit's own frame, overshooting a little and settling back after.
   highp float eight = floor(uBeats / 32.0);
-  float whip = easeOut(float(uBeats - eight * 32.0) / 0.5);
-  float side0 = hash12(vec2(eight - 1.0, uSection + 0.37)) * TAU;
-  float side1 = hash12(vec2(eight, uSection + 0.37)) * TAU;
-  float head = mix(side0, side1 + (abs(side1 - side0) > PI ? (side1 > side0 ? -TAU : TAU) : 0.0), whip);
+  float sinceCut = float(uBeats - eight * 32.0);
+  float head = hash12(vec2(eight, uSection + 0.37)) * TAU;
+  head += 0.3 * (1.0 - easeOut(sinceCut / 0.75)) * (hash12(vec2(eight, 5.1)) < 0.5 ? 1.0 : -1.0);
   head += float(mod(uSceneTime * 0.03, TAU));
+  // (Every bar's downbeat swings it to the other side, on the hit,
+  // overshooting and settling.)
+  {
+    highp float bar = floor(uBeats / 4.0);
+    float sinceBar = float(uBeats - bar * 4.0);
+    float side = mod(bar, 2.0) < 1.0 ? 1.0 : -1.0;
+    head += side * mix(0.09, 0.03, ballad) * (1.0 + 0.6 * (1.0 - easeOut(sinceBar / 0.6)));
+  }
   // A build pulls it in and down, circling faster as the landing nears;
   // the landing throws it back and up.
   head += 1.6 * buildT * buildT * buildT * mix(1.0, 0.4, ballad);
-  float punch = landed ? exp(-uCueSince / (beat * mix(1.2, 3.0, ballad))) * smoothstep(0.0, 0.05, uCueSince) : 0.0;
+  // (At its height on the landing's own frame.)
+  float punch = landed ? exp(-uCueSince / (beat * mix(1.2, 3.0, ballad))) : 0.0;
   // (The kick dollies it in a little; the snare rolls it.)
-  float dist = 1.2 - 0.45 * buildT + 0.6 * punch - 0.09 * uKick;
+  float dist = 1.2 - 0.45 * buildT + 0.6 * punch - 0.16 * smoothstep(0.1, 0.6, uKick);
   float height = 0.38 - 0.16 * buildT + 0.55 * punch + 0.02 * uKick;
   vec3 back3 = vec3(cos(head), 0.0, sin(head));
   gFwdH = -back3.xz;
@@ -281,12 +334,15 @@ void main() {
 
   // Where the ray meets the water: the flat bath, then a few steps on the
   // waves' height.
+  prepareWater();
   vec3 rdh = vec3(rd.x, min(rd.y, -0.003), rd.z);
   const highp float FAR = 14.0;
   highp float t = min(ro.y / -rdh.y, FAR);
+  float h0 = 0.0;
   for (int i = 0; i < HEIGHT_STEPS; i++) {
     highp vec3 q = ro + rdh * t;
-    t = min((ro.y - water(q.xz)) / -rdh.y, FAR);
+    h0 = water(q.xz);
+    t = min((ro.y - h0) / -rdh.y, FAR);
   }
   highp vec3 hit = ro + rdh * t;
   highp vec2 p = hit.xz;
@@ -296,7 +352,15 @@ void main() {
   float lod = smoothstep(0.002, 0.009, float(pw));
   gFine = 1.0 - smoothstep(0.0015, 0.005, float(pw));
   float e = 0.004;
+#ifdef FILM
   vec3 nrm = normalize(vec3(water(p - vec2(e, 0.0)) - water(p + vec2(e, 0.0)), 2.0 * e, water(p - vec2(0.0, e)) - water(p + vec2(0.0, e))));
+#else
+  // (Live: from how the surface the march found slopes between
+  // neighbouring pixels, at no extra look at the water.)
+  highp vec3 sw = vec3(p.x, h0, p.y);
+  vec3 nrm = normalize(cross(dFdy(sw), dFdx(sw)));
+  nrm *= sign(nrm.y + 1e-6);
+#endif
   nrm = normalize(mix(nrm, vec3(0.0, 1.0, 0.0), lod));
 
   highp vec2 x = p;
@@ -376,7 +440,8 @@ void main() {
       // through a build, a ring in the middle on every beat.
       highp vec2 c = inBuild ? centre : vec2(h.x * 1.4 - 0.62, h.y * 0.76 - 0.38);
       float rMax = inBuild ? 0.13 : (0.1 + 0.09 * h2.x) * size * mix(1.0, 1.5, ballad);
-      float r = rMax * easeOut(age / mix(0.25, 1.0, ballad)) * fade;
+      // (Near full on the kick's own frame.)
+      float r = rMax * easeOut(age / mix(0.08, 0.5, ballad)) * fade;
       highp vec2 q = x - c;
       float d = length(q);
       if (age < 0.5 && !inBuild) hot += (1.0 - smoothstep(0.0, 0.012, abs(d - r))) * (1.0 - age * 2.0) * max(0.4, smoothstep(0.3, 0.7, uKick)) * (1.0 - gQuiet);
@@ -468,12 +533,13 @@ void main() {
     color = mix(color, veinIn, lit * 0.8);
   }
   highp vec2 coverUv = (base - cc) / (coverR * 2.0) + 0.5;
-  vec3 shot = cover(coverUv);
-  vec3 discShot = cover(disc * 0.5 + 0.5);
+  // (One look at the cover: the floating one, or the one dropped as a
+  // disc.)
+  vec3 shot = cover(inCover ? disc * 0.5 + 0.5 : coverUv);
   float coverEdge = fwidth(dc);
   if (inCover) {
     // The cover, dropped as a disc and marbled since.
-    color = discShot;
+    color = shot;
   } else if (inDisc) {
     // A brighter core, a deeper rim (by light, not by another colour).
     color *= 1.25 - 0.45 * r;
@@ -486,7 +552,7 @@ void main() {
   }
   // Where the moves have torn the sheet finer than the pixels can hold, a
   // deep smooth wash instead of a speckle.
-  float torn = smoothstep(3.0, 8.0, length(fwidth(x)) / pw);
+  float torn = smoothstep(2.0, 5.0, length(fwidth(x)) / pw);
   color = mix(color, gWash, torn);
 
   // VEINS along every edge between moves, smoothed over a pixel: deep, or
@@ -505,18 +571,30 @@ void main() {
   float diffuse = max(dot(nrm, sun), 0.0);
   vec3 lit = color * (0.75 + 0.5 * diffuse + 0.25 * uBass);
   vec3 refl = reflect(rd, nrm);
-  float fres = 0.03 + 0.97 * pow(1.0 - max(dot(-rd, nrm), 0.0), 5.0);
-  vec3 skyRefl = skyAt(normalize(vec3(refl.x, max(refl.y, 0.0), refl.z)), sun);
-  float glint = pow(max(dot(refl, sun), 0.0), mix(140.0, 30.0, lod)) * mix(1.0, 0.4, lod);
-  float halo = pow(max(dot(refl, sun), 0.0), 12.0);
-  lit = mix(lit, skyRefl, fres * 0.45);
-  lit += uColorHot * (glint * 2.5 + halo * fres * 0.25);
+  float fr = 1.0 - max(dot(-rd, nrm), 0.0);
+  float fr2 = fr * fr;
+  float fres = 0.03 + 0.97 * fr2 * fr2 * fr;
+#ifdef FILM
+  vec3 skyRefl = skyAt(normalize(vec3(refl.x, max(refl.y, 0.0), refl.z)), sun, 0.0);
+#else
+  // (Live: one look at the sky serves the water's reflection, the haze
+  // far off, and the sky itself.)
+  vec3 skyRefl = skyAt(rd.y > 0.0 ? rd : normalize(vec3(refl.x, max(refl.y, 0.0), refl.z)), sun, rd.y > 0.0 ? 1.0 : 0.0);
+#endif
+  float rs = max(dot(refl, sun), 0.0);
+  float r2 = rs * rs, r4 = r2 * r2, r8 = r4 * r4, r32 = r8 * r8 * r8 * r8, r128 = r32 * r32 * r32 * r32;
+  // (Far off the glint narrows, so the path stays a path, not a pillar.)
+  float glint = r128 * mix(1.0, r128 * r128 * 0.12, lod);
+  float halo = r32 * (1.0 - 0.7 * lod);
+  // (In the hush before a landing the water is a still mirror of the sky.)
+  lit = mix(lit, skyRefl, max(fres * 0.45, 0.7 * gQuiet));
+  lit += uColorHot * (glint * 2.5 * (1.0 - gQuiet) + halo * fres * 0.25);
 
   // What glows on the water: the new discs' rims, the next discs' rings,
   // the hats' glints.
   vec3 glowAdd = uColorHot * 2.4 * clamp(hot, 0.0, 1.0);
   if (!building) {
-    for (int i = 1; i <= 4; i++) {
+    for (int i = 1; i <= COMING; i++) {
       highp float b = newest + float(i) * stepB;
       if (ballad > 0.5 ? mod(b, 2.0) < 0.5 : fract(b) < 0.25) {
         vec2 h = chance(b * 3.236 + uSection * 37.0, 1);
@@ -529,6 +607,7 @@ void main() {
       }
     }
   }
+#ifdef FILM
   // HATS glint off the water in a patch, another each sixteenth.
   float spray = smoothstep(0.12, 0.4, uHat) * (1.0 - clamp(uStop, 0.0, 1.0)) * (1.0 - gQuiet);
   if (spray > 0.0) {
@@ -537,16 +616,20 @@ void main() {
     highp vec2 d = p - vec2(g.x * 1.4 - 0.58, g.y * 0.7 - 0.35);
     float region = 1.0 - smoothstep(0.1, 0.32, length(d * vec2(0.75, 1.25)));
     if (region > 0.0) {
-      highp vec2 cell = p * 55.0 + sixteenth * 3.7;
+      highp vec2 cell = p * 11.0 + sixteenth * 3.7;
       float hh = hash12(floor(cell));
       vec2 o = vec2(hh, fract(hh * 37.3)) * 0.5 + 0.25;
       float rr = length(fract(cell) - o);
-      float cellPx = 55.0 * float(pw);
+      float cellPx = 11.0 * float(pw) + 0.06;
       float dotR = 0.1 + 0.12 * fract(hh * 91.7);
-      float speck = (1.0 - smoothstep(dotR - cellPx, dotR + cellPx, rr)) * step(0.45, fract(hh * 13.1));
+      float speck = (1.0 - smoothstep(dotR - cellPx, dotR + cellPx, rr)) * step(0.8, fract(hh * 13.1));
       glowAdd += uColorHot * 1.8 * speck * region * spray;
     }
   }
+#else
+  // (Live: the hats glint on the waves' crests instead, at no cost.)
+  glowAdd += uColorHot * smoothstep(0.12, 0.4, uHat) * (1.0 - gQuiet) * glint * 1.5;
+#endif
   // The landing's core burns as it opens; a ballad's swells.
   if (landed && uCueSince < beat * 2.0) {
     highp vec2 c = p - centre;
@@ -563,7 +646,11 @@ void main() {
 
   // Far off, the water fades into the sky at the horizon.
   float fogK = 1.0 - exp(-max(float(t) - 1.4, 0.0) * 0.5);
-  vec3 sky = skyAt(normalize(vec3(rd.x, max(rd.y, 0.0), rd.z)), sun);
+#ifdef FILM
+  vec3 sky = skyAt(normalize(vec3(rd.x, max(rd.y, 0.0), rd.z)), sun, 1.0);
+#else
+  vec3 sky = skyRefl;
+#endif
   lit = mix(lit, sky, fogK);
   color = mix(lit, sky, smoothstep(-0.004, 0.004, rd.y));
 

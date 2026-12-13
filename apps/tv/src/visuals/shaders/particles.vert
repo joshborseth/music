@@ -45,11 +45,17 @@ void main() {
   // Each hi-hat makes a few particles flare for a moment, different ones
   // each time: a glint across the shape.
   uint flicker = id ^ hashU(uint(uTime * 24.0));
-  float sparkle = step(unitU(flicker), uHat * 0.045);
+  float sparkle = step(unitU(flicker), uHat * 0.025);
 
   // Nearer is larger, a little larger for the bright ones.
   float pixels = uSwarmSize * (0.8 + 0.6 * color.a) * (4.5 / depth) * (1.0 + 3.0 * sparkle);
+#ifdef FILM
   float drawn = clamp(pixels, 1.0, 0.06 * uRes.y);
+#else
+  // On the TV every pixel of a point is paid for: the near ones stay
+  // smaller (their light is kept, spread over less).
+  float drawn = clamp(pixels, 1.0, 0.025 * uRes.y);
+#endif
   gl_PointSize = drawn;
   // A point smaller than a pixel still covers one: dim it to match. A
   // large one spreads the same light over its disc.
@@ -63,5 +69,5 @@ void main() {
   // over the picture.
   float close = smoothstep(0.35, 1.6, depth);
   vLight = hot * color.a * uSwarmGain * 2.4 * spread * close * (0.25 + 0.75 * fog)
-    * (1.0 + 5.0 * sparkle);
+    * (1.0 + 8.0 * sparkle);
 }

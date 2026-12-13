@@ -191,13 +191,18 @@ Spot coverRelief(uint id, uint count) {
   float ly = dot(cover(uv + vec2(0.0, E)), vec3(0.3, 0.55, 0.15)) - light;
   // Height from the light, the broad shapes most (a coarse look round the
   // point), so the picture stands out in forms rather than grain.
+#ifdef FILM
   const float F = 0.06;
   float broad = 0.25 * (
     dot(cover(uv + vec2(F, 0.0)), vec3(0.3, 0.55, 0.15)) +
     dot(cover(uv - vec2(F, 0.0)), vec3(0.3, 0.55, 0.15)) +
     dot(cover(uv + vec2(0.0, F)), vec3(0.3, 0.55, 0.15)) +
     dot(cover(uv - vec2(0.0, F)), vec3(0.3, 0.55, 0.15)));
-  float lift = 1.15 * (1.0 + 0.8 * uBass);
+#else
+  // On the TV the point's own light stands in: four fewer looks a particle.
+  float broad = light;
+#endif
+  float lift = 1.15 * (1.0 + 1.4 * uBass);
   vec3 normal = normalize(vec3(-lx / E * lift * 0.14, -ly / E * lift * 0.14, 1.0));
   float d = length(uv - 0.5);
   highp vec3 p = vec3((uv - 0.5) * 3.7, (0.4 * light + 0.6 * broad - 0.4) * lift);
@@ -262,7 +267,7 @@ Spot terrain(uint id, uint count, float colorful) {
   float h = terrainHeight(x, z) * smoothstep(0.6, 3.5, away);
   float hx = terrainHeight(x + 0.2, z) - h;
   float hz = terrainHeight(x, z - 0.3) - h;
-  float tall = 1.15 * (1.0 + 0.35 * uBass) * (1.0 - 0.5 * uSwarmMove.z);
+  float tall = 1.15 * (1.0 + 0.8 * uBass) * (1.0 - 0.5 * uSwarmMove.z);
   float near = exp(-abs(z - TERRAIN_NOW) * 0.35);
   highp vec3 p = vec3(x, FLOOR + h * tall + 0.3 * uHit * near, z);
   // Each snare banks the land the other way.
@@ -294,7 +299,7 @@ Spot shape(float which, uint id, uint count, float colorful) {
 // tighter as the landing comes.
 Spot gyroscope(uint id, float squeeze, float colorful) {
   float k = floor(unitU(id * 31u + 2u) * 5.0);
-  float radius = (0.5 + 0.3 * k) * (1.3 - 0.75 * squeeze) * (1.0 + 0.12 * uHit);
+  float radius = (0.5 + 0.3 * k) * (1.3 - 1.0 * squeeze) * (1.0 + 0.12 * uHit);
   float way = mod(k, 2.0) < 1.0 ? 1.0 : -1.0;
   // Eight beads a ring, so its spin shows.
   float bead = floor(unitU(id * 31u + 3u) * 8.0) + 0.35 * (unitU(id * 31u + 4u) - 0.5);
@@ -333,9 +338,11 @@ void main() {
   Spot spot = shape(which, id, count, colorful);
   float pull = 1.0;
 
-  // While a shape forms the flock is packed, near where it came from (a
-  // burst's point, after a drop): dimmer then, so it never burns white.
-  spot.bright *= 0.4 + 0.6 * smoothstep(0.0, 1.0, uSwarmForm.z);
+  // A change of shape on the beat flashes on its own frame (`uSwarmForm.w`
+  // is then 0, and counts down the seconds after); one without a beat
+  // sweeps through, dim while the flock is packed so it never burns.
+  float flash = uSwarmForm.w > 0.5 ? 0.0 : exp(min(uSwarmForm.w, 0.0) * 9.0);
+  spot.bright *= (0.4 + 0.6 * smoothstep(0.0, 1.0, uSwarmForm.z)) * (1.0 + 0.3 * flash);
 
   // A build draws the shape in a little and, more and more of it, into
   // the gyroscope at its middle.
@@ -392,7 +399,10 @@ void main() {
       float thick = (r2 - 0.5) * 0.14 * radius;
       spot.at = centre + (right * around.x + up * around.y) * (radius + thick)
         + ahead * (around.y * tilt * radius + (r2 - 0.5) * 0.05);
-      spot.color = uColorA;
+      // Each wave in one of the cover's colors: the strong one, then its
+      // second, then the strong one, then its highlight.
+      float w = mod(wave, 4.0);
+      spot.color = w == 1.0 ? uColorD : w == 3.0 ? uColorHot * 0.8 : uColorA;
       // Bright as it leaves, gone as it passes the edges.
       spot.bright = 0.42 * (1.0 - smoothstep(0.6, 1.0, phase)) * smoothstep(0.0, 0.08, phase) * live;
     } else {
@@ -402,15 +412,17 @@ void main() {
       float phase = fract(since * (0.9 + 0.8 * r3) + r4);
       float reach = 0.5 + 3.5 * phase;
       spot.at = centre + way * reach;
-      bool spark = unitU(id * 23u + 9u) < 0.03;
-      spot.color = spark ? uColorHot : uColorA;
+      float pick = unitU(id * 23u + 9u);
+      bool spark = pick < 0.06;
+      spot.color = spark ? uColorHot : pick < 0.6 ? uColorA : uColorD;
       spot.bright = (spark ? 0.8 : 0.6) * (0.4 + 0.6 * phase);
     }
-    // In the last half beat before the shape re-forms (`swarm.rs` holds it
-    // apart three and a half beats, then waits for a beat), it all falls
-    // back into the point it burst from, so the next shape blooms out of
-    // it rather than gathering out of a haze.
-    float collapse = smoothstep(3.0, 3.5, since / max(uBeatSeconds, 0.1));
+    // In the last beat before the shape re-forms (`swarm.rs` holds it
+    // apart three and a half beats, then waits for the next beat, the
+    // fourth), it all falls back into the point it burst from, faster and
+    // faster, tightest on the beat itself, when the next shape slams out
+    // of it most of the way at once.
+    float collapse = smoothstep(3.0, 4.0, since / max(uBeatSeconds, 0.1));
     // Not quite to a point, and dimming, so the packed ball never burns.
     spot.at = mix(spot.at, centre, 0.8 * collapse * collapse);
     spot.bright *= 1.0 - 0.6 * collapse;

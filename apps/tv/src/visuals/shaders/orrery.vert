@@ -15,7 +15,12 @@ const int SUBS = 4;
 #endif
 const int INSTRUMENTS = 4;
 // The most a sprite may grow, in heights of the picture.
+#ifdef FILM
 float capPx = 0.45;
+#else
+// On the TV a big sprite's every pixel costs, even where it is clear.
+float capPx = 0.22;
+#endif
 
 out vec3 vColor;
 out vec3 vColor2;
@@ -39,7 +44,7 @@ float seen(vec3 p) {
   float len = length(v);
   vec3 rd = v / len;
   float b = dot(gPos, rd);
-  float h = b * b - (dot(gPos, gPos) - SUN_R * SUN_R * gScale * gScale);
+  float h = b * b - (dot(gPos, gPos) - uOrreryMore.y * uOrreryMore.y);
   if (h <= 0.0) return 1.0;
   return -b - sqrt(h) < len ? 0.0 : 1.0;
 }
@@ -102,7 +107,7 @@ void main() {
     float pitch = mix(b.pitch, joined ? nextPitch : b.pitch, f);
     float ahead = b.ahead + f / max(uScoreRate, 1.0);
     float liftAt = (0.04 + 0.32 * pitch) * gScale;
-    capPx = 0.009;
+    capPx = 0.035;
     if (ahead < 0.0) {
       // Through the gate: the note flashes and rises away.
       float age = -ahead;
@@ -121,7 +126,7 @@ void main() {
       capPx = 0.04;
       place(p, 0.07, 6.0, gem * level, gem, 3.0);
     } else {
-      place(p, 0.016, 2.5, hue * level, hue, 6.0);
+      place(p, 0.05, 6.0, gem * level, gem, 6.0);
     }
     return;
   }

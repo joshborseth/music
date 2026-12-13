@@ -33,10 +33,19 @@ const SHAPES: u32 = 4;
 
 /// Bars a shape holds before the next phrase brings another.
 const PHRASE_BARS: i64 = 8;
-/// Seconds a change of shape takes to sweep through the swarm, and the
-/// snap back after a drop.
+/// Seconds a change of shape takes to sweep through the swarm when there
+/// is no beat to land it on. On a downbeat, or the snap back after a drop,
+/// it takes none: the change hits on the beat's own frame.
 const MORPH_SECONDS: f32 = 1.2;
-const SNAP_SECONDS: f32 = 0.2;
+/// How far a hit moves every particle toward its new place on the hit's
+/// own frame (the stream's flag, `particles_update.glsl`): a change of
+/// shape, and a snare's twist. The spring finishes the rest.
+const CHANGE_JUMP: f32 = 0.9;
+const SNARE_JUMP: f32 = 0.35;
+/// How much of the way to the new vantage the camera cuts on a change's
+/// own frame, and how fast it settles the rest (a second).
+const CAMERA_JUMP: f32 = 0.65;
+const CAMERA_SETTLE: f32 = 9.0;
 /// Without a beat to count, seconds a shape holds.
 const NO_BEAT_SECONDS: f32 = 20.0;
 /// Seconds without a new bar after which there is no beat to count.
@@ -77,7 +86,8 @@ pub struct Camera {
 pub struct Cues {
     /// The shape before and after, how far each particle has moved on,
     /// and, while a drop holds the shape apart, 1 and the seconds since
-    /// it landed; 0 otherwise (`uSwarmForm`).
+    /// it landed; otherwise minus the seconds since the shape last changed
+    /// (0 on the change's own frame, which flashes) (`uSwarmForm`).
     pub form: [f32; 4],
     pub forces: Forces,
     /// The shape's own moves (`uSwarmMove`): the snares' twist (radians),
@@ -364,13 +374,13 @@ impl Choreography {
                 self.scattered = None;
                 self.reformed = time;
                 self.section_changed = false;
-                self.change(time, SNAP_SECONDS);
+                self.change(time, 0.0);
             }
         } else if downbeat {
             self.bars_on += 1;
             if self.bars_on >= PHRASE_BARS || self.section_changed {
                 self.section_changed = false;
-                self.change(time, MORPH_SECONDS);
+                self.change(time, 0.0);
             }
         } else if beatless && time - self.changed > NO_BEAT_SECONDS {
             self.change(time, MORPH_SECONDS);
@@ -379,24 +389,27 @@ impl Choreography {
         // Each kick blows the flock outward and pushes the camera in.
         let rise = music.kick - self.last_kick;
         self.last_kick = music.kick;
+        let mut kicked = 0.0;
         if rise > KICK_RISE {
-            blast += rise * (0.7 + 1.2 * music.energy);
+            kicked = rise * (0.7 + 1.2 * music.energy);
             self.push = (self.push + rise).min(1.5);
         }
         self.push *= (-dt * 7.0).exp();
-        // Each snare twists the shape a step, the other color leading.
-        if parts.snare - self.last_snare > SNARE_RISE {
+        // Each snare twists the shape a step, the other color leading, on
+        // the snare's own frame: the camera tips and the particles jump
+        // most of the way there at once.
+        let snared = parts.snare - self.last_snare > SNARE_RISE;
+        if snared {
             self.snares += 1;
         }
         self.last_snare = parts.snare;
-        let follow = 1.0 - (-dt * 16.0).exp();
-        self.twist += (self.snares as f32 * SNARE_TWIST - self.twist) * follow;
-        self.swap += ((self.snares % 2) as f32 - self.swap) * follow;
+        self.twist = self.snares as f32 * SNARE_TWIST;
+        self.swap = (self.snares % 2) as f32;
 
         // A build tightens: the flock squeezes in and spins faster, the
         // camera creeps in and narrows; in its last beat it squeezes to a
-        // core and the camera draws back to frame it, and the landing
-        // throws the camera back with the lens punched wide.
+        // small knot spinning fastest, the camera barely drawing back, and
+        // the landing throws the camera back with the lens punched wide.
         let building = cue.until < super::cues::FAR;
         let tight = f32::max(music.tension, if building { cue.build } else { 0.0 });
         let tight = tight.powf(1.5);
@@ -407,11 +420,20 @@ impl Choreography {
         };
         self.lunge = f32::max(rush * rush, self.lunge * (-dt * 3.0).exp());
         let land = (-(time - self.landed).max(0.0) * 2.2).exp();
-        self.spin += dt * (0.15 + 0.3 * music.energy + 2.2 * tight);
+        self.spin += dt * (0.15 + 0.3 * music.energy + 2.2 * tight + 3.0 * rush);
+        // The squeeze: a kick never blows the flock out against it, so the
+        // shape only tightens into a landing.
+        let squeeze = (0.9 * tight * (1.0 - rush) + 0.9 * rush).min(0.9);
+        blast += kicked * (1.0 - squeeze);
 
         let scatter = if self.scattered.is_some() { 1.0 } else { 0.0 };
         let snap = (-(time - self.reformed).max(0.0) * 2.5).exp();
-        let morph = ((time - self.changed) / self.morph).clamp(0.0, 1.0);
+        let since_change = (time - self.changed).max(0.0);
+        let morph = if self.morph > 0.0 {
+            (since_change / self.morph).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         // Apart, the update pass puts each particle on its place in the
         // burst (the stream's flag below); back together, a stiff, damped
         // spring snaps it into the new shape within a few frames.
@@ -441,16 +463,28 @@ impl Choreography {
         };
         let a = rig(self.from, music.beats, side, self.from_vantage);
         let b = rig(self.to, music.beats, side, self.to_vantage);
-        let ease = smooth(morph);
+        // A change on the beat cuts most of the way to the new vantage on
+        // its own frame and settles the rest; one without a beat eases.
+        let ease = if self.morph > 0.0 {
+            smooth(morph)
+        } else {
+            1.0 - (1.0 - CAMERA_JUMP) * (-since_change * CAMERA_SETTLE).exp()
+        };
         let mut eye = mix3(a.eye, b.eye, ease);
         let look = mix3(a.look, b.look, ease);
-        let roll = a.roll + (b.roll - a.roll) * ease + 0.3 * land * side;
+        // Each snare tips the picture the other way, a step you can see;
+        // a landing throws it over.
+        let roll = a.roll + (b.roll - a.roll) * ease + 0.3 * land * side + 0.3 * (self.swap - 0.5);
         let mut focal = a.focal + (b.focal - a.focal) * ease;
         let toward = sub(look, eye);
-        let dolly = 0.2 * self.push + 0.15 * tight * (1.0 - rush) - 0.12 * self.lunge - 0.15 * land;
+        let dolly = 0.2 * self.push + 0.15 * tight * (1.0 - rush) - 0.03 * self.lunge - 0.15 * land;
         eye = mix3(eye, look, dolly);
-        focal *=
-            (1.0 - 0.07 * self.push) * (1.0 + 0.25 * tight * (1.0 - rush)) * (1.0 - 0.2 * land);
+        // The landing's own frame slams in, then the lens punches wide.
+        let slam = (-(time - self.landed).max(0.0) * 14.0).exp();
+        focal *= (1.0 - 0.07 * self.push)
+            * (1.0 + 0.25 * tight * (1.0 - rush))
+            * (1.0 - 0.2 * land)
+            * (1.0 + 0.6 * slam);
         let forward = normalized(toward);
         let flat_right = normalized(cross(forward, [0.0, 1.0, 0.0]));
         let flat_up = cross(flat_right, forward);
@@ -469,7 +503,8 @@ impl Choreography {
                 self.from as f32,
                 self.to as f32,
                 morph,
-                self.scattered.map_or(0.0, |at| 1.0 + (time - at)),
+                self.scattered
+                    .map_or(-since_change.min(100.0), |at| 1.0 + (time - at)),
             ],
             forces: Forces {
                 force: [pull, swirl, drag, dt],
@@ -483,19 +518,24 @@ impl Choreography {
                 // The stream's last value is 2 while apart: then every
                 // particle sits exactly on its place in the burst
                 // (`particles_update.glsl`), which moves too fast to chase.
+                // Between 1 and 2 on a hit's frame: each particle jumps
+                // that far past 1 of the way to its new place at once.
                 stream: [
                     self.stream_clock,
                     (parts.melody - 0.5) * 1.6,
                     parts.lead,
-                    if self.scattered.is_some() { 2.0 } else { 0.5 },
+                    if self.scattered.is_some() {
+                        2.0
+                    } else if since_change == 0.0 && self.morph == 0.0 {
+                        1.0 + CHANGE_JUMP
+                    } else if snared {
+                        1.0 + SNARE_JUMP
+                    } else {
+                        0.5
+                    },
                 ],
             },
-            moves: [
-                self.twist,
-                self.swap,
-                (0.6 * tight * (1.0 - rush) + 0.85 * rush).min(0.9),
-                self.spin,
-            ],
+            moves: [self.twist, self.swap, squeeze, self.spin],
             camera: Camera {
                 eye: [eye[0], eye[1], eye[2], focal],
                 right: [right[0], right[1], right[2], 0.0],
@@ -785,6 +825,78 @@ mod tests {
         assert_ne!(back.form[1], landed.form[1]);
         assert!(back.forces.force[0] > 40.0, "{back:?}");
         assert!(at(12.3).form[2] >= 1.0);
+    }
+
+    #[test]
+    fn every_move_hits_on_its_own_frame() {
+        // A phrase's change: the new shape, a flash, most of the camera's
+        // move and most of every particle's, all on the downbeat's frame.
+        let mut choreography = Choreography::new(0.5);
+        let frames = play(&mut choreography, 0.0, 17.0, |_| {});
+        let hit = frames
+            .iter()
+            .position(|(_, cues)| cues.form[1] != frames[0].1.form[1])
+            .expect("no change");
+        let (time, cues) = frames[hit];
+        assert!((time - 16.0).abs() < 0.02, "{time}");
+        assert_eq!(cues.form[2], 1.0, "the whole flock moves on at once");
+        assert_eq!(cues.form[3], 0.0, "the flash is on the hit");
+        assert_eq!(cues.forces.stream[3], 1.0 + CHANGE_JUMP);
+        assert_eq!(frames[hit + 1].1.forces.stream[3], 0.5);
+        let moved = |frame: usize| {
+            let (a, b) = (frames[frame - 1].1.camera.eye, frames[frame].1.camera.eye);
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        for after in 1..30 {
+            assert!(
+                moved(hit) > moved(hit + after),
+                "the camera moves most on the hit"
+            );
+        }
+
+        // A snare: the twist, the colors, the roll, and a jump, all on its
+        // frame and none after.
+        let mut choreography = Choreography::new(0.3);
+        let frames = play(&mut choreography, 0.0, 2.0, |frame| {
+            let since = frame.time - 1.0;
+            frame.parts.snare = if since >= 0.0 {
+                (-since * 8.0).exp()
+            } else {
+                0.0
+            };
+        });
+        let hit = frames
+            .iter()
+            .position(|(time, _)| *time >= 1.0 - 1e-4)
+            .unwrap();
+        assert_eq!(frames[hit - 1].1.moves[0], 0.0);
+        assert_eq!(frames[hit].1.moves[0], SNARE_TWIST);
+        assert_eq!(frames[hit].1.moves[1], 1.0);
+        assert_eq!(frames[hit].1.forces.stream[3], 1.0 + SNARE_JUMP);
+        assert_eq!(frames[hit + 1].1.moves[..2], frames[hit + 2].1.moves[..2]);
+
+        // A kick: the camera is pushed in furthest on its frame.
+        let mut choreography = Choreography::new(0.3);
+        let frames = play(&mut choreography, 0.0, 2.0, |frame| {
+            let since = frame.time - 1.0;
+            frame.kick = if since >= 0.0 {
+                (-since * 12.0).exp()
+            } else {
+                0.0
+            };
+        });
+        let hit = frames
+            .iter()
+            .position(|(time, _)| *time >= 1.0 - 1e-4)
+            .unwrap();
+        let focal = |frame: usize| frames[frame].1.camera.eye[3];
+        assert!(frames[hit].1.forces.blast[3] > 0.0);
+        for after in 1..20 {
+            assert!(
+                focal(hit) < focal(hit + after),
+                "the push is deepest on the kick"
+            );
+        }
     }
 
     #[test]

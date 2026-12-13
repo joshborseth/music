@@ -54,6 +54,7 @@ use super::motion::{Motion, Screen, hash, hit, unit};
 use super::music::{
     AHEAD_BEHIND, AHEAD_ROWS, BANDS, HISTORY_ROWS, LEVELS, Listener, Music, SCORE_COLUMNS, WAVE,
 };
+use super::orrery;
 use super::scenes::{Blend, Layer, SceneSpec};
 use super::sims::Sims;
 use super::sizing::{self, Change, Seen, Sizing};
@@ -1786,6 +1787,50 @@ impl Renderer {
             }
             let [through, strength] = self.shatter.now(music);
             set_vec2(gl, program, "uDioramaShatter", through, strength);
+
+            // Orrery's camera and orbits, once a frame (orrery.rs).
+            if let Some(at) = program.uniforms.get("uOrreryEye") {
+                let cue = &parts.cue;
+                let rig = orrery::Rig::new(&orrery::Input {
+                    beats: music.beats,
+                    beat_seconds: music.beat_seconds,
+                    section: music
+                        .section
+                        .as_ref()
+                        .map_or(0.0, |section| section.group as f32),
+                    seed,
+                    scene_time: showing.map_or(0.0, |showing| showing.age),
+                    cue_in: cue.until,
+                    cue_build: cue.build,
+                    cue_since: cue.since,
+                    cue_landed: cue.landed,
+                    drop: music.drop,
+                    hit: hit(music),
+                    snare: parts.snare,
+                    bass: parts.bass,
+                });
+                let [x, y, z, w] = rig.eye;
+                gl.uniform_4_f32(Some(at), x, y, z, w);
+                set_vec4(gl, program, "uOrreryRight", rig.right);
+                set_vec4(gl, program, "uOrreryUp", rig.up);
+                set_vec4(gl, program, "uOrreryForward", rig.forward);
+                set_vec4(gl, program, "uOrreryMoment", rig.moment);
+                set_vec4(gl, program, "uOrreryMore", rig.more);
+                set_vec4(gl, program, "uOrreryBuild", rig.build);
+                if let Some(at) = program.uniforms.get("uOrreryOrbits") {
+                    gl.uniform_4_f32_slice(Some(at), rig.orbits.as_flattened());
+                }
+                let hot = painted
+                    .named
+                    .iter()
+                    .find(|(name, _)| *name == "uColorHot")
+                    .map_or([1.0; 3], |(_, color)| *color);
+                let rgba = self
+                    .cover_shown
+                    .as_ref()
+                    .map_or(&[][..], |cover| &cover.rgba[..]);
+                set_vec4(gl, program, "uOrreryCover", orrery::cover_light(rgba, hot));
+            }
         }
     }
 

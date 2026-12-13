@@ -40,19 +40,25 @@ float shapeShare(float k) {
 }
 
 // The cover's own average light, and how much of it is colored at all
-// (as in swarm_targets.glsl), from a few places on it (every pixel reads
-// the same texels, so this costs next to nothing).
+// (as in swarm_targets.glsl), from a few places on it. Every pixel reads
+// the same texels, so they stay in the cache, but each is still a fetch:
+// on the TV a 3 by 3 grid stands in for the film's 4 by 4.
+#ifdef FILM
+const int LOOK_GRID = 4;
+#else
+const int LOOK_GRID = 3;
+#endif
 vec2 coverLook() {
   float light = 0.0;
   float colored = 0.0;
-  for (int i = 0; i < 4; i++) {
-    for (int j = 0; j < 4; j++) {
-      vec3 c = cover((vec2(float(i), float(j)) + 0.5) / 4.0);
+  for (int i = 0; i < LOOK_GRID; i++) {
+    for (int j = 0; j < LOOK_GRID; j++) {
+      vec3 c = cover((vec2(float(i), float(j)) + 0.5) / float(LOOK_GRID));
       light += dot(c, vec3(0.3, 0.55, 0.15));
       colored += smoothstep(0.08, 0.2, peakOf3(c) - min(c.r, min(c.g, c.b)));
     }
   }
-  return vec2(light, colored) / 16.0;
+  return vec2(light, colored) / float(LOOK_GRID * LOOK_GRID);
 }
 
 // `c` greyed toward its own lightness, keeping its hue where it keeps
@@ -178,6 +184,8 @@ void main() {
     float glow_ = exp(-dot(off, off) / (reach * reach));
     vec3 heat = lead * (1.0 + squeeze);
     sky += heat * glow_ * 0.4 * squeeze * squeeze;
+    // And everything round it darkens, so the knot is all there is.
+    sky *= 1.0 - 0.55 * squeeze * squeeze * (1.0 - glow_);
   }
 
   // The particles are added on: over a sky of another hue they would mix
@@ -213,17 +221,26 @@ void main() {
     vec3 field = uColorA;
     if (colored < 0.5) {
       rayColor = pick < 0.3 ? uColorA : uColorHot;
-      field = uColorD * 0.35;
+      field = uColorD * 0.5;
     }
     highp float run = log(r + 0.02) * 2.2 - since * (3.0 + 2.0 * lane) + lane * 7.0;
     float dash = smoothstep(0.6, 0.97, fract(run)) * (1.0 - smoothstep(0.1, 0.7, across)) * step(0.35, lane);
     float near = smoothstep(0.02, 0.5, r);
     float strength = 0.8 + 0.2 * exp(-since * 2.5);
-    vec3 warp = (field * (0.1 + 0.14 * near) + rayColor * 0.9 * dash * near * (0.4 + lane)) * strength;
-    sky = uColorDeep * 0.5 + warp;
+    vec3 warp = (field * (0.2 + 0.2 * near) + rayColor * 0.9 * dash * near * (0.4 + lane)) * strength;
+    // The landing's own frame burns a core in the strong color at the
+    // middle, gone within half a beat: the color of the debris flying out
+    // over it, so the two never add up to a hue the cover lacks.
+    float core = exp(-r * r / 0.015) * exp(-since * 10.0);
+    sky = uColorDeep * 0.5 + warp * (1.0 - core) + uColorA * 1.1 * core;
   }
 
   // A little noise, so the sky's slow gradients don't step.
+#ifdef FILM
   sky += (hash12(gl_FragCoord.xy + fract(uTime) * 91.0) + hash12(gl_FragCoord.yx * 1.37 + fract(uTime * 1.7) * 57.0) - 1.0) * (6.0 / 255.0);
+#else
+  // On the TV one hash: present.glsl's grain covers the rest.
+  sky += (hash12(gl_FragCoord.xy + fract(uTime) * 91.0) - 0.5) * (6.0 / 255.0);
+#endif
   fragColor = vec4(max(trail, sky), 1.0);
 }

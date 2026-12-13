@@ -76,7 +76,7 @@ export const STATE_UNIT = 11
 export const STATE2_UNIT = 12
 /** The particle texture: one particle a texel (`particles::SIDE`). The
  * lab draws the TV's count; a film draws `particles::FILM_SIDE`. */
-export const SIDE: [number, number] = [256, 128]
+export const SIDE: [number, number] = [128, 128]
 
 const VERSION = '#version 300 es\n'
 
@@ -289,7 +289,10 @@ const COVER = 2
 const SHAPES = 4
 const PHRASE_BARS = 8
 const MORPH_SECONDS = 1.2
-const SNAP_SECONDS = 0.2
+const CHANGE_JUMP = 0.9
+const SNARE_JUMP = 0.35
+const CAMERA_JUMP = 0.65
+const CAMERA_SETTLE = 9
 const NO_BEAT_SECONDS = 20
 const NO_BEAT_BARS_SECONDS = 4
 const KICK_RISE = 0.2
@@ -517,13 +520,13 @@ export const choreography = (seed: number) => {
         scattered = null
         reformed = time
         sectionChanged = false
-        change(time, SNAP_SECONDS)
+        change(time, 0)
       }
     } else if (downbeat) {
       barsOn++
       if (barsOn >= PHRASE_BARS || sectionChanged) {
         sectionChanged = false
-        change(time, MORPH_SECONDS)
+        change(time, 0)
       }
     } else if (beatless && time - changed > NO_BEAT_SECONDS) {
       change(time, MORPH_SECONDS)
@@ -531,16 +534,17 @@ export const choreography = (seed: number) => {
 
     const rise = music.kick - lastKick
     lastKick = music.kick
+    let kicked = 0
     if (rise > KICK_RISE) {
-      blast += rise * (0.7 + 1.2 * music.energy)
+      kicked = rise * (0.7 + 1.2 * music.energy)
       push = Math.min(1.5, push + rise)
     }
     push *= Math.exp(-dt * 7)
-    if (parts.snare - lastSnare > SNARE_RISE) snares++
+    const snared = parts.snare - lastSnare > SNARE_RISE
+    if (snared) snares++
     lastSnare = parts.snare
-    const follow = 1 - Math.exp(-dt * 16)
-    twist += (snares * SNARE_TWIST - twist) * follow
-    swap += ((snares % 2) - swap) * follow
+    twist = snares * SNARE_TWIST
+    swap = snares % 2
 
     const building = cue.until < FAR
     const tight = Math.pow(
@@ -555,11 +559,14 @@ export const choreography = (seed: number) => {
       : 0
     lunge = Math.max(rush * rush, lunge * Math.exp(-dt * 3))
     const land = Math.exp(-Math.max(0, time - landed) * 2.2)
-    spin += dt * (0.15 + 0.3 * music.energy + 2.2 * tight)
+    spin += dt * (0.15 + 0.3 * music.energy + 2.2 * tight + 3 * rush)
+    const squeeze = Math.min(0.9, 0.9 * tight * (1 - rush) + 0.9 * rush)
+    blast += kicked * (1 - squeeze)
 
     const scatter = scattered !== null ? 1 : 0
     const snap = Math.exp(-Math.max(0, time - reformed) * 2.5)
-    const morph = Math.min(1, Math.max(0, (time - changed) / morphSeconds))
+    const sinceChange = Math.max(0, time - changed)
+    const morph = morphSeconds > 0 ? Math.min(1, sinceChange / morphSeconds) : 1
     const pull = scatter > 0 ? 30 : 20 * (1 + 15 * snap)
     const swirl =
       (0.25 + 1.2 * parts.snare + 0.5 * parts.fill) * (1 - 0.8 * tight) +
@@ -571,17 +578,25 @@ export const choreography = (seed: number) => {
     const side = section !== null && sectionIndex(section) % 2 === 1 ? -1 : 1
     const a = rig(from, music.beats, side, fromVantage)
     const b = rig(to, music.beats, side, toVantage)
-    const ease = smooth(morph)
+    const ease =
+      morphSeconds > 0
+        ? smooth(morph)
+        : 1 - (1 - CAMERA_JUMP) * Math.exp(-sinceChange * CAMERA_SETTLE)
     let eye = mix3(a.eye, b.eye, ease)
     const look = mix3(a.look, b.look, ease)
-    const roll = a.roll + (b.roll - a.roll) * ease + 0.3 * land * side
+    const roll =
+      a.roll + (b.roll - a.roll) * ease + 0.3 * land * side + 0.3 * (swap - 0.5)
     let focal = a.focal + (b.focal - a.focal) * ease
     const toward: Vec3 = [look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]]
     const dolly =
-      0.2 * push + 0.15 * tight * (1 - rush) - 0.12 * lunge - 0.15 * land
+      0.2 * push + 0.15 * tight * (1 - rush) - 0.03 * lunge - 0.15 * land
     eye = mix3(eye, look, dolly)
+    const slam = Math.exp(-Math.max(0, time - landed) * 14)
     focal *=
-      (1 - 0.07 * push) * (1 + 0.25 * tight * (1 - rush)) * (1 - 0.2 * land)
+      (1 - 0.07 * push) *
+      (1 + 0.25 * tight * (1 - rush)) *
+      (1 - 0.2 * land) *
+      (1 + 0.6 * slam)
     const forward = normalized(toward)
     const flatRight = normalized(cross(forward, [0, 1, 0]))
     const flatUp = cross(flatRight, forward)
@@ -597,7 +612,14 @@ export const choreography = (seed: number) => {
     forwardWas = forward
 
     return {
-      form: [from, to, morph, scattered === null ? 0 : 1 + (time - scattered)],
+      form: [
+        from,
+        to,
+        morph,
+        scattered === null
+          ? -Math.min(100, sinceChange)
+          : 1 + (time - scattered),
+      ],
       forces: {
         force: [pull, swirl, drag, dt],
         blast:
@@ -608,15 +630,16 @@ export const choreography = (seed: number) => {
           streamClock,
           (parts.melody - 0.5) * 1.6,
           parts.lead,
-          scattered !== null ? 2 : 0.5,
+          scattered !== null
+            ? 2
+            : sinceChange === 0 && morphSeconds === 0
+              ? 1 + CHANGE_JUMP
+              : snared
+                ? 1 + SNARE_JUMP
+                : 0.5,
         ],
       },
-      moves: [
-        twist,
-        swap,
-        Math.min(0.9, 0.6 * tight * (1 - rush) + 0.85 * rush),
-        spin,
-      ],
+      moves: [twist, swap, squeeze, spin],
       camera: {
         eye: [eye[0], eye[1], eye[2], focal],
         right: [right[0], right[1], right[2], 0],

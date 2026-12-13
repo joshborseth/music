@@ -25,7 +25,9 @@ uniform vec4 uSwarmForce;
 // second).
 uniform vec4 uSwarmBlast;
 // The stream (`swarm.rs`); only its last value is read here: 2 while a
-// drop holds the shape apart.
+// drop holds the shape apart; between 1 and 2 on a hit's own frame (a
+// change of shape, a snare), how far past 1 each particle jumps toward
+// its place at once.
 uniform vec4 uSwarmStream;
 // 1 on the first step: every particle starts over, from the seed.
 uniform float uSwarmReset;
@@ -90,7 +92,13 @@ void main() {
   // each of which swirls without bunching particles up or spreading them.
   highp vec3 q = at * 0.55 + vec3(uSeed * 7.0, uTime * 0.05, -uTime * 0.04);
   vec2 a = fbmSlope(q.xy);
+#ifdef FILM
   vec2 b = fbmSlope(q.yz + 3.7);
+#else
+  // On the TV one look at the noise does for both: cheaper, and the
+  // swirl still turns in depth.
+  vec2 b = vec2(a.y, -a.x) * 0.8;
+#endif
   accel += vec3(a.y, -a.x + b.y, -b.x) * uSwarmForce.y;
 
   // A blast throws everything outward, the near harder, each particle a
@@ -102,6 +110,14 @@ void main() {
   // frame it lands on already shows the shockwave, crisp.
   // Apart (`uSwarmStream.w` 2), the burst moves faster than any spring
   // could follow: each particle sits on its place, moving as it moves.
+  if (uSwarmStream.w > 1.0 && uSwarmStream.w < 1.99) {
+    // A hit: most of the move happens on its own frame, the spring
+    // finishes the rest.
+    at = mix(at, goal, uSwarmStream.w - 1.0);
+    velocity = (goal - at) * 3.0;
+    stateOut = uvec4(floatBitsToUint(at), packVelocity(velocity));
+    return;
+  }
   if (uSwarmStream.w > 1.0) {
     velocity = (goal - at) / max(dt, 1e-3);
     float speed = length(velocity);
@@ -116,7 +132,11 @@ void main() {
     stateOut = uvec4(floatBitsToUint(at), packVelocity(velocity));
     return;
   }
-  velocity += away / distance_ * uSwarmBlast.w * (0.5 + own) * (0.35 + 0.65 * exp(-distance_ * 0.4));
+  // A kick's blast moves each particle out on the kick's own frame, so the
+  // flock is widest then; the spring draws it back in.
+  highp vec3 kick = away / distance_ * uSwarmBlast.w * (0.5 + own) * (0.35 + 0.65 * exp(-distance_ * 0.4));
+  at += kick * 0.25;
+  velocity += kick * 0.3;
 
   velocity += accel * dt;
   velocity *= exp(-uSwarmForce.z * dt);
