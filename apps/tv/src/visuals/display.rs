@@ -31,6 +31,13 @@ const GIVE_UP_AFTER: usize = 7;
 const INTERVAL_EVERY: u32 = 120;
 /// Milliseconds kept apart in the histograms; longer goes in the last.
 const HISTOGRAM_MS: usize = 100;
+/// How long a frame takes from its start to the screen is the median of
+/// this many of the latest frames shown...
+const LATENCY_FRAMES: usize = 120;
+/// ...once at least this many came back...
+const LATENCY_LEAST: usize = 30;
+/// ...and believed between these, in seconds.
+const SANE_LATENCY: std::ops::RangeInclusive<f64> = 0.004..=0.15;
 
 /// How often the screen refreshes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -254,6 +261,37 @@ pub struct Timing {
     bench: Option<ScreenStats>,
     /// Frames until the compositor's interval is read again.
     interval_in: u32,
+    /// Seconds from the latest frames' start to the screen (`latency`).
+    latencies: Latencies,
+}
+
+/// The latest frames' seconds from their start to the screen.
+#[derive(Debug, Clone, Default)]
+pub struct Latencies {
+    recent: VecDeque<f64>,
+}
+
+impl Latencies {
+    pub fn add(&mut self, seconds: f64) {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        self.recent.push_back(seconds);
+        if self.recent.len() > LATENCY_FRAMES {
+            self.recent.pop_front();
+        }
+    }
+
+    /// Their median, once enough came back and it is believable.
+    pub fn median(&self) -> Option<f64> {
+        if self.recent.len() < LATENCY_LEAST {
+            return None;
+        }
+        let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        SANE_LATENCY.contains(&median).then_some(median)
+    }
 }
 
 impl Default for Timing {
@@ -267,6 +305,7 @@ impl Default for Timing {
             stats: ScreenStats::default(),
             bench: None,
             interval_in: 0,
+            latencies: Latencies::default(),
         }
     }
 }
@@ -285,6 +324,13 @@ pub fn monotonic_nanos() -> i64 {
 impl Timing {
     pub fn refresh(&self) -> Refresh {
         self.refresh
+    }
+
+    /// How long the latest frames took from their start to the screen, in
+    /// seconds, when the compositor tells: what the visuals read the
+    /// song's timeline ahead by (`Listener::set_show_ahead`).
+    pub fn latency(&self) -> Option<f64> {
+        self.latencies.median()
     }
 
     /// A new GL surface, its context current: find what this device tells.
@@ -365,6 +411,9 @@ impl Timing {
                 }
                 match egl.times(frame.id, frame.times) {
                     Some(times) => {
+                        if let Some(shown) = times.shown {
+                            self.latencies.add((shown - times.began) as f64 / 1e9);
+                        }
                         self.stats.record(times, refresh);
                         if let Some(bench) = &mut self.bench {
                             bench.record(times, refresh);
@@ -709,5 +758,26 @@ mod tests {
         assert_eq!(Refresh::from_hz(1000.0), None);
         let fifty = Refresh::from_hz(50.0).unwrap();
         assert!((fifty.period - 0.02).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    #[test]
+    fn the_latency_is_the_median_of_the_latest_frames_once_enough_came_back() {
+        let mut latencies = Latencies::default();
+        for _ in 0..LATENCY_LEAST - 1 {
+            latencies.add(0.04);
+        }
+        assert_eq!(latencies.median(), None);
+        latencies.add(0.5);
+        assert_eq!(latencies.median(), Some(0.04));
+        // A screen whose frames all took longer than believable.
+        for _ in 0..LATENCY_FRAMES {
+            latencies.add(0.3);
+        }
+        assert_eq!(latencies.median(), None);
     }
 }

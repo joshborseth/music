@@ -43,6 +43,8 @@ mod lab;
 /// The film renderer, `music-film` (host only, `--features film`).
 #[cfg(feature = "film")]
 pub mod offline;
+#[cfg(test)]
+mod sync;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -615,6 +617,11 @@ impl State {
         let now = Instant::now();
         self.timing.begin();
         let refresh = self.timing.refresh();
+        // The song's timeline is read as far ahead as a frame takes to
+        // reach the screen, where the compositor says how long that is.
+        if let Some(latency) = self.timing.latency() {
+            self.listener.set_show_ahead(latency);
+        }
         // How long the last frame really took; `None` on the first.
         let took = self.last_frame.map(|last| (now - last).as_secs_f32());
         let dt = took.unwrap_or(refresh.seconds()).clamp(0.001, 0.1);
@@ -760,6 +767,7 @@ impl State {
             (music.on_beat, music.on_downbeat),
             dt,
             refresh.period,
+            self.listener.show_ahead(),
             &mut film_lines,
         );
         for (level, line) in film_lines {
@@ -864,7 +872,10 @@ impl State {
             log::info!("{line}");
             (self.report)(log::Level::Info, line);
             if let Some(line) = self.timing.take_line() {
-                let line = format!("visuals: {line}");
+                let line = format!(
+                    "visuals: {line}; the song read {:.0} ms ahead",
+                    self.listener.show_ahead() * 1000.0
+                );
                 log::info!("{line}");
                 (self.report)(log::Level::Info, line);
             }

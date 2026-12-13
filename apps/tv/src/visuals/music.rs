@@ -30,11 +30,19 @@ const BUILD_BARS: f64 = 4.0;
 const DROP_BARS: f64 = 2.0;
 /// Seconds between the made-up beats while nothing plays.
 const CALM_BEAT: f32 = 2.6;
-/// How long after it is drawn a frame shows: it goes to the screen on the
-/// next refresh or the one after. The song's timeline is read this far
-/// ahead of what is heard, so a beat lands on screen as it is heard. The
-/// scope reads its samples this far ahead too (`visualizer.rs`).
+/// How long after it is drawn a frame shows, until the TV measures it: it
+/// goes to the screen on the next refresh or the one after. The song's
+/// timeline is read this far ahead of what is heard, so a beat lands on
+/// screen as it is heard. The scope reads its samples this far ahead too
+/// (`visualizer.rs`). Where Android tells when each frame reached the
+/// screen (`display.rs`), the TV reads that time instead
+/// (`Listener::set_show_ahead`); a film is drawn for no delay at all, frame
+/// `n` the song at `n / fps` exactly, and the TV picks its frame for when it
+/// will show (`film.rs`).
 pub const SHOW_AHEAD: f64 = 0.035;
+/// The most a measured show-ahead may move a frame, in seconds: the
+/// song's timeline never jumps, and a moment never lands twice.
+const SHOW_AHEAD_SLEW: f64 = 0.0005;
 /// The loudness curve is averaged over this many seconds each side of now:
 /// enough to smooth out each beat's own swell, and no lag, as the curve
 /// is known ahead.
@@ -78,6 +86,13 @@ pub struct SectionNow {
 /// without an analysis.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Parts {
+    /// The moment this frame cuts on, when one fell due: seconds since it
+    /// (negative when it is up to half a frame ahead), for the frame shown
+    /// nearest a moment hits it. A drop landing or the music coming back
+    /// after a stop, else a section's start, else a downbeat (`on_downbeat`).
+    /// A change of scene starts this far along (`director.rs`), so its hit
+    /// shows on the frame nearest the music's.
+    pub struck: Option<f32>,
     /// The snare (or clap) and the hi-hat, 1 on each hit and falling away.
     pub snare: f32,
     pub hat: f32,
@@ -214,6 +229,15 @@ pub struct Listener {
 
     // The song's timeline.
     clock: Option<f64>,
+    /// How far ahead of what is heard the timeline is read (`SHOW_AHEAD`,
+    /// or what the TV measured), and where it is heading.
+    show_ahead: f64,
+    show_ahead_aim: f64,
+    /// The latest frame's song time plus half a frame: a moment up to then
+    /// has fallen due.
+    last_soon: f64,
+    /// The song time the latest frame shows.
+    song_seconds: f64,
     last_beats: f64,
     last_bar_count: f64,
     last_drop: Option<usize>,
@@ -267,6 +291,10 @@ impl Listener {
             last_chord: None,
             last_stop: None,
             clock: None,
+            show_ahead: SHOW_AHEAD,
+            show_ahead_aim: SHOW_AHEAD,
+            last_soon: f64::NAN,
+            song_seconds: 0.0,
             last_beats: 0.0,
             last_bar_count: 0.0,
             last_drop: None,
@@ -287,6 +315,32 @@ impl Listener {
         std::mem::take(&mut self.ahead_changed)
     }
 
+    /// The song time the latest frame shows, in seconds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn song_seconds(&self) -> f64 {
+        self.song_seconds
+    }
+
+    /// Read the song's timeline `seconds` ahead of what is heard: how long a
+    /// frame takes to reach the screen, as measured. It moves there half a
+    /// millisecond a frame. A film is drawn with 0: its frames are placed
+    /// on the screen by the TV.
+    pub fn set_show_ahead(&mut self, seconds: f64) {
+        self.show_ahead_aim = seconds;
+    }
+
+    /// Read the timeline `seconds` ahead from now on, at once.
+    #[cfg_attr(not(any(test, feature = "film")), allow(dead_code))]
+    pub fn jump_show_ahead(&mut self, seconds: f64) {
+        self.show_ahead = seconds;
+        self.show_ahead_aim = seconds;
+    }
+
+    /// How far ahead of what is heard the timeline is read now.
+    pub fn show_ahead(&self) -> f64 {
+        self.show_ahead
+    }
+
     /// Forget the song's clock: a new song, or a seek.
     pub fn new_song(&mut self) {
         self.clock = None;
@@ -300,7 +354,9 @@ impl Listener {
     pub fn hear(&mut self, dt: f32, song: Option<Song<'_>>) -> Music {
         self.time += dt;
         let time = self.time;
-        let mut bands = *self.analyzer.frame(SHOW_AHEAD);
+        self.show_ahead +=
+            (self.show_ahead_aim - self.show_ahead).clamp(-SHOW_AHEAD_SLEW, SHOW_AHEAD_SLEW);
+        let mut bands = *self.analyzer.frame(self.show_ahead);
         let live = self.analyzer.is_moving();
         self.calm = if live {
             0.0
@@ -498,20 +554,41 @@ impl Listener {
         };
         self.clock = Some(clock);
         // Where the song will be when this frame shows.
-        let t = clock + SHOW_AHEAD;
+        let t = clock + self.show_ahead;
+        self.song_seconds = t;
+        // A moment falls due on the frame shown nearest it: up to half a
+        // frame ahead of this one's time. What decays from a moment (a
+        // pulse, a flash) peaks on that frame, `ago` clamped at 0 there.
+        let early = f64::from(dt) / 2.0;
+        let soon = t + early;
+        let ago = |moment: f64| (t - moment).max(0.0);
 
-        let (beats, beat_seconds) = position_in(&analysis.beats, t, 60.0 / analysis.tempo.max(1.0));
-        let (bars, _) = position_in(&analysis.downbeats, t, 240.0 / analysis.tempo.max(1.0));
-        let jumped = !self.last_beats.is_finite() || (beats - self.last_beats).abs() > 2.0;
-        music.on_beat = !jumped && song.playing && beats.floor() > self.last_beats.floor();
-        music.on_downbeat = !jumped && song.playing && bars.floor() > self.last_bar_count.floor();
-        self.last_beats = beats;
-        self.last_bar_count = bars;
+        let beat_period = 60.0 / analysis.tempo.max(1.0);
+        let (beats, beat_seconds) = position_in(&analysis.beats, t, beat_period);
+        let (bars, _) = position_in(&analysis.downbeats, t, 4.0 * beat_period);
+        let (beats_due, _) = position_in(&analysis.beats, soon, beat_period);
+        let (bars_due, bar_gap) = position_in(&analysis.downbeats, soon, 4.0 * beat_period);
+        let jumped = !self.last_beats.is_finite() || (beats_due - self.last_beats).abs() > 2.0;
+        music.on_beat = !jumped && song.playing && beats_due.floor() > self.last_beats.floor();
+        music.on_downbeat =
+            !jumped && song.playing && bars_due.floor() > self.last_bar_count.floor();
+        self.last_beats = beats_due;
+        self.last_bar_count = bars_due;
+        // Which moments fell due since the last frame.
+        let last_soon = if jumped || !song.playing {
+            soon
+        } else {
+            self.last_soon
+        };
+        self.last_soon = soon;
+        let due = |moment: f64| last_soon < moment && moment <= soon;
         music.beats = beats as f32;
         music.bar = bars.rem_euclid(1.0) as f32;
         music.beat_seconds = beat_seconds as f32;
-        music.beat_pulse = (-(beats.rem_euclid(1.0) * beat_seconds) as f32 * 9.0).exp();
-        music.bar_pulse = (-(bars.rem_euclid(1.0) * beat_seconds * 4.0) as f32 * 5.0).exp();
+        let beat_ago = (beats_due.rem_euclid(1.0) * beat_seconds - early).max(0.0);
+        let bar_ago = (bars_due.rem_euclid(1.0) * bar_gap - early).max(0.0);
+        music.beat_pulse = (-beat_ago as f32 * 9.0).exp();
+        music.bar_pulse = (-bar_ago as f32 * 5.0).exp();
         if !song.playing {
             music.beat_pulse *= 0.3;
             music.bar_pulse *= 0.3;
@@ -526,7 +603,7 @@ impl Listener {
         let section = analysis
             .sections
             .iter()
-            .position(|section| section.start_seconds <= t && t < section.end_seconds);
+            .position(|section| section.start_seconds <= soon && soon < section.end_seconds);
         music.section = section.map(|index| {
             let section = &analysis.sections[index];
             SectionNow {
@@ -551,9 +628,9 @@ impl Listener {
 
         // Drops: the build-up before, the hit, the aftershock.
         let bar_seconds = beat_seconds * 4.0;
-        let landed = analysis.drops.iter().rposition(|drop| *drop <= t);
+        let landed = analysis.drops.iter().rposition(|drop| *drop <= soon);
         if let Some(index) = landed {
-            let since = t - analysis.drops[index];
+            let since = ago(analysis.drops[index]);
             if since < bar_seconds * DROP_BARS * 3.0 {
                 music.drop = (-(since / (bar_seconds * DROP_BARS)) as f32 * 1.6).exp();
             }
@@ -564,7 +641,7 @@ impl Listener {
             self.last_drop = landed;
         }
         let build = bar_seconds * BUILD_BARS;
-        let coming = analysis.drops.iter().find(|drop| **drop > t);
+        let coming = analysis.drops.iter().find(|drop| **drop > soon);
         if let Some(drop) = coming {
             let left = drop - t;
             if left < build {
@@ -590,9 +667,9 @@ impl Listener {
         // kicks, an open hat), and a guess fires late by the time it is
         // sure: in house music it fired a quarter second early as often as
         // on the beat.
-        let after = analysis.accents.partition_point(|accent| *accent <= t);
+        let after = analysis.accents.partition_point(|accent| *accent <= soon);
         music.accent = after.checked_sub(1).map_or(0.0, |index| {
-            (-((t - analysis.accents[index]) as f32) * 14.0).exp()
+            (-(ago(analysis.accents[index]) as f32) * 14.0).exp()
         });
         // The kick: each beat, as hard as the music is loud and wild, and
         // hardest on the bar's first beat.
@@ -609,6 +686,33 @@ impl Listener {
             strength,
             wild,
         );
+
+        // The moment this frame cuts on, if one fell due: a landing, a
+        // section's start, a downbeat, in that order.
+        let landing = landed
+            .map(|index| analysis.drops[index])
+            .filter(|_| music.drop_landed)
+            .or_else(|| {
+                let stopped = analysis
+                    .stops
+                    .iter()
+                    .rev()
+                    .find(|stop| due(stop.end_seconds));
+                stopped
+                    .map(|stop| stop.end_seconds)
+                    .filter(|_| music.parts.stop_ended)
+            });
+        let started = section
+            .map(|index| analysis.sections[index].start_seconds)
+            .filter(|start| due(*start));
+        let downbeat = usize::try_from(bars_due.floor() as i64)
+            .ok()
+            .and_then(|index| analysis.downbeats.get(index).copied())
+            .filter(|_| music.on_downbeat);
+        music.parts.struck = landing
+            .or(started)
+            .or(downbeat)
+            .map(|moment| (t - moment) as f32);
     }
 
     /// The parts of the song the analysis tells apart: real drum hits, the
@@ -626,11 +730,14 @@ impl Listener {
         wild: f32,
     ) {
         let mut parts = music.parts;
+        // As in `follow`: a moment up to half a frame ahead is now.
+        let early = f64::from(dt) / 2.0;
+        let soon = t + early;
         let since = |times: &[f64]| {
-            let after = times.partition_point(|time| *time <= t);
+            let after = times.partition_point(|time| *time <= soon);
             after
                 .checked_sub(1)
-                .map_or(f32::INFINITY, |index| (t - times[index]) as f32)
+                .map_or(f32::INFINITY, |index| (t - times[index]).max(0.0) as f32)
         };
         // The beat's pulse stands in for drums the analysis didn't find; in
         // a song driven by them, each real kick punches.
@@ -699,23 +806,23 @@ impl Listener {
         let in_stop = analysis
             .stops
             .iter()
-            .position(|stop| stop.start_seconds <= t && t < stop.end_seconds);
+            .position(|stop| stop.start_seconds <= t && soon < stop.end_seconds);
         let ended = analysis
             .stops
             .iter()
-            .rposition(|stop| stop.end_seconds <= t);
+            .rposition(|stop| stop.end_seconds <= soon);
         parts.stop = match in_stop {
             Some(index) => {
                 let stop = analysis.stops[index];
                 ((t - stop.start_seconds) / 0.06).min(1.0) as f32
             }
             None => ended.map_or(0.0, |index| {
-                (1.0 - (t - analysis.stops[index].end_seconds) / 0.15).max(0.0) as f32
+                (1.0 - (t - analysis.stops[index].end_seconds).max(0.0) / 0.15).max(0.0) as f32
             }),
         };
         if let Some(index) = ended {
             let stop = analysis.stops[index];
-            let back = (t - stop.end_seconds) as f32;
+            let back = (t - stop.end_seconds).max(0.0) as f32;
             parts.stop_ended = running && self.last_stop != Some(index) && back < 0.25;
             if parts.stop_ended || !running {
                 self.last_stop = Some(index);
@@ -753,6 +860,7 @@ impl Listener {
         parts.cue = Cues::at(
             &analysis.choreography,
             t,
+            early,
             music
                 .section
                 .map(|section| analysis.sections[section.index].start_seconds),

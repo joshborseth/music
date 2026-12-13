@@ -41,6 +41,14 @@
 //! server's choreography names the kind for each section's start
 //! (`cues.rs`); without one, it is guessed from how the intensity moves.
 //!
+//! Every change hits on the music's shot: the server has already moved
+//! each downbeat, section start, drop, and landing onto the hit it sits on
+//! (`apps/server/src/analysis/shots.ts`), the listener fires a moment on
+//! the frame shown nearest it and says how far off it fell
+//! (`Parts::struck`), and a change starts that far into its transition, at
+//! the point where it first visibly hits (`transition::impact`). So the
+//! frame nearest the hit carries the punch, not the frame after.
+//!
 //! The climax (the song's biggest stretch, from the choreography) gets one
 //! of the wildest scenes the song may show (the song's seed picks which,
 //! among those near the wildest), and keeps it to its end. Only scenes
@@ -240,6 +248,10 @@ pub struct Director {
     sectioned: bool,
     /// The latest change, until `take_change`.
     changed: Option<Change>,
+    /// Seconds since the moment this frame cuts on (`Parts::struck`), 0
+    /// when none fell due: a change starts that far along, so its hit
+    /// shows on the frame nearest the music's.
+    struck: f32,
     random: u32,
     song: Option<String>,
 }
@@ -267,6 +279,7 @@ impl Director {
             owed: None,
             sectioned: false,
             changed: None,
+            struck: 0.0,
             random: seed | 1,
             song: None,
         };
@@ -414,7 +427,11 @@ impl Director {
         if seconds.is_nan() || seconds <= 0.0 {
             self.current = showing;
         } else {
-            self.next = Some((showing, 0.0, seconds));
+            // The frame nearest the moment shows the change's first hit
+            // (`transition::impact`), however far between two frames the
+            // moment falls.
+            let progress = super::transition::impact(kind) + self.struck / seconds;
+            self.next = Some((showing, progress, seconds));
         }
     }
 
@@ -528,6 +545,7 @@ impl Director {
     /// Decide this frame's shot.
     pub fn direct(&mut self, music: &Music, song: Option<&str>) -> Shot {
         let dt = music.dt;
+        self.struck = music.parts.struck.unwrap_or(0.0);
         self.current.age += dt;
         self.since_change += dt;
         self.song_age += dt;

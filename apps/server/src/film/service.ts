@@ -22,6 +22,7 @@ import sharp from 'sharp'
 
 import { Tv } from '@music/shared'
 
+import { ANALYZER_VERSION } from '../analysis/analyze.ts'
 import { SongAnalysis } from '../analysis/service.ts'
 import { VIDEO_ID } from '../audio.ts'
 import { AudioStore } from '../audioStore.ts'
@@ -79,8 +80,10 @@ export interface FilmSong {
 }
 
 /**
- * The cache key of the films an engine makes: the renderer's version and
- * every setting that changes the stream, hashed short enough for a name.
+ * The cache key of the films an engine makes: the renderer's version, the
+ * analyzer's (a film is drawn from the song's analysis, so a new analysis
+ * times its moments anew), and every setting that changes the stream,
+ * hashed short enough for a name.
  */
 export const engineKey = (
   rendererVersion: string,
@@ -91,6 +94,7 @@ export const engineKey = (
       JSON.stringify({
         format: FILM_FORMAT,
         rendererVersion,
+        analyzerVersion: ANALYZER_VERSION,
         width: settings.width,
         height: settings.height,
         fps: settings.fps,

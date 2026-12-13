@@ -80,10 +80,22 @@ pub(super) const WAITING: usize = 2 * BATCH;
 /// Times in a row a read of the stream may fail before the film gives up.
 pub(super) const FETCH_TRIES: u32 = 5;
 
-/// How far ahead of the clock the film's frame is picked: the frame asked
-/// for now reaches the texture by the next refresh, and shows a refresh or
-/// two after that is drawn (as `music.rs` reads the analysis).
-const FILM_LEAD: f64 = 0.05;
+/// How far ahead of the song's clock the film's frame is picked, for a
+/// screen refreshing every `period` seconds whose frames take `show_ahead`
+/// to reach it (what `music.rs` reads the live scenes ahead by): the frame
+/// asked for now reaches the texture by the next refresh, and shows
+/// `show_ahead` after that is drawn. A film's frame `n` is the song at
+/// exactly `n / fps` (`offline/`), so this is the film's whole lead; the
+/// frame picked is the nearest, not the one before (`ideal_frame`).
+pub(super) fn film_lead(period: f64, show_ahead: f64) -> f64 {
+    period + show_ahead
+}
+
+/// The film's frame, fractional, for the song's clock at `seconds`, half a
+/// frame on, so the `Pacer`'s whole frames round to the nearest.
+pub(super) fn ideal_frame(seconds: f64, lead: f64, fps: f64) -> f64 {
+    (seconds + lead) * fps + 0.5
+}
 /// While a film renders, it takes over once this many seconds of it are
 /// ready beyond the song's position...
 const TAKE_OVER_AHEAD: f64 = 10.0;
@@ -822,7 +834,8 @@ impl FilmShow {
     /// Decide this frame: start and stop the player as songs and renders
     /// come and go, pick the frame due next, and move between the live
     /// scenes and the film. `can_draw`: the GPU can sample video. `period`:
-    /// the screen's seconds a refresh.
+    /// the screen's seconds a refresh. `show_ahead`: how long a frame takes
+    /// to reach the screen (`Listener::show_ahead`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update(
         &mut self,
@@ -835,6 +848,7 @@ impl FilmShow {
         beat: (bool, bool),
         dt: f32,
         period: f64,
+        show_ahead: f64,
         lines: &mut Lines,
     ) -> Plan {
         let now = Instant::now();
@@ -886,7 +900,7 @@ impl FilmShow {
         let fps = view.as_ref().map_or(0.0, |(_, view)| f64::from(view.fps));
         let ideal = smooth
             .filter(|_| view.is_some())
-            .map(|seconds| (seconds + FILM_LEAD) * fps);
+            .map(|seconds| ideal_frame(seconds, film_lead(period, show_ahead), fps));
         let due = ideal.map(|ideal| ideal.max(0.0).floor() as usize);
 
         // Start the player once the film is near.
@@ -1762,7 +1776,11 @@ mod tests {
             let elapsed = refreshes.advance(now, period);
             let seconds = clock.tick(elapsed, period, Some(song), true).unwrap();
             let expected = f64::from(elapsed) * period * 60.0;
-            picked.push((pacer.next((seconds + FILM_LEAD) * 60.0, expected), elapsed));
+            let lead = film_lead(period, super::super::music::SHOW_AHEAD);
+            picked.push((
+                pacer.next(ideal_frame(seconds, lead, 60.0), expected),
+                elapsed,
+            ));
         }
         picked
     }
