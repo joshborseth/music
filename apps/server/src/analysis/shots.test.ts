@@ -29,7 +29,10 @@ describe('hits', () => {
   test('are timed to a couple of milliseconds', () => {
     const times = [0.5, 1.234, 2.0071, 3.3]
     const hits = findHits(
-      clicks(4, times.map(at => [at, 1] as const)),
+      clicks(
+        4,
+        times.map(at => [at, 1] as const),
+      ),
       SAMPLE_RATE,
     )
     for (const at of times) {

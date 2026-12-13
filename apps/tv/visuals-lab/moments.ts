@@ -425,9 +425,7 @@ export const momentsPage = <M>(lab: MomentLab<M>) => {
         dt,
         a,
         to,
-        changing
-          ? Math.max(1e-4, IMPACT.Shatter + since / (2 * BEAT))
-          : 0,
+        changing ? Math.max(1e-4, IMPACT.Shatter + since / (2 * BEAT)) : 0,
         screen,
         undefined,
         changing ? { kind: transitionCode('Shatter'), seed: 0.61 } : undefined,
