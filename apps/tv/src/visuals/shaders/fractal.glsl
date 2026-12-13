@@ -86,7 +86,10 @@ float fractalHold() {
 highp float fractalTravel() {
   highp float f = fract(uBeats);
   float lunge = 1.0 - (1.0 - f) * (1.0 - f) * (1.0 - f);
-  return 0.32 * (floor(uBeats) + mix(f, lunge, 0.5 + 0.42 * uIntensity)) + 0.42 * uDrive;
+  // One of the lattice's modules a beat (0.22 * pace, about 0.57 units),
+  // lunging on the beat: the room comes round again each beat instead of
+  // sliding past faster than it can be read.
+  return 0.22 * (floor(uBeats) + mix(f, lunge, 0.5 + 0.42 * uIntensity)) + 0.04 * uDrive;
 }
 
 float fractalRoll(FractalMemory m, float build) {
@@ -193,6 +196,8 @@ vec4 roseWindow(highp vec2 rwUv, float open, float build, float kick, float hat,
 // colored one only trims, and the rest take bands in turn.
 int fBody;
 int fAccent;
+// How many of the swatches are real colors (not neutrals).
+int fColored;
 
 float fractalChroma(vec3 c) {
   return peakOf3(c) - min(c.r, min(c.g, c.b));
@@ -203,12 +208,15 @@ void fractalPickSwatches() {
   float hi = -1.0;
   fBody = 0;
   fAccent = 0;
+  fColored = 0;
   for (int i = 0; i < 4; i++) {
     float c = fractalChroma(uPalette[i]) / max(peakOf3(uPalette[i]), 0.05);
     // Of two plain swatches the darker is the stone (chrome, not paper).
     float cb = c + 0.03 * peakOf3(uPalette[i]);
     if (cb < lo) { lo = cb; fBody = i; }
-    if (c > hi) { hi = c; fAccent = i; }
+    float raw = fractalChroma(uPalette[i]);
+    if (c > 0.2) fColored++;
+    if (raw > hi) { hi = raw; fAccent = i; }
   }
 }
 
@@ -236,9 +244,24 @@ vec3 coverArchMaterial(vec4 trap, float zCell, float snareFlip, float chordSweep
   float sameHue = dot(hueBand, hueTrim) / max(length(hueBand) * length(hueTrim), 1e-4);
   // Bands in the trim's own hue would spread the accent over the walls; the
   // accent stays a trim, and colored bands sit a little below the stone.
-  if (other == fAccent || sameHue > 0.8) band = body * 1.15;
-  else band *= 0.8;
+  // On a cover with colored stone (cream, steel blue) the accent may band
+  // the walls too; on a plain one (chrome, concrete) it stays a trim.
   vec3 trim = uPalette[fAccent];
+  if (fColored >= 3) {
+    // A colorful cover (TRICERATOPS, Levels, Cobra): its strongest color
+    // leads the walls as it leads the cover, and the other colors take
+    // the trim in turn, one per chamber.
+    band = uPalette[fAccent];
+    int t2 = other == fAccent ? (other + 1) & 3 : other;
+    if (t2 == fBody) t2 = (t2 + 1) & 3;
+    if (t2 == fAccent) t2 = (t2 + 1) & 3;
+    trim = uPalette[t2];
+  } else if (other == fAccent || sameHue > 0.8) {
+    // A mostly plain cover (All Caps): its one color stays a trim.
+    band = body * 1.15;
+  } else {
+    band *= 0.8;
+  }
   vec3 mat = fBand < 0.66 ? body : (fBand < 0.96 ? band : trim);
   // A chord change turns a slab of the nave's bands to the accent, outright.
   return chordSweep > 0.4 && fBand >= 0.9 ? trim : mat;
@@ -250,17 +273,33 @@ vec3 coverArchMaterial(vec4 trap, float zCell, float snareFlip, float chordSweep
 
 #ifdef FILM
 const int MAX_STEPS = 42;
+const float MARCH_EPS = 1.0;
+const int TRAP_ITERS = 4;
 const int MENGER_ITERS = 4;
 const int KIFS_ITERS = 4;
 const float FAR_DIST = 8.5;
 #else
-const int MAX_STEPS = 22;
+// A quarter of the film's steps, stopping at a looser hit: about half the work of
+// the earlier live tier, the same nave and lattice.
+const int MAX_STEPS = 10;
+const float MARCH_EPS = 3.0;
+// The material bands and seams only need the lattice's two big folds.
+const int TRAP_ITERS = 2;
 const int MENGER_ITERS = 3;
 const int KIFS_ITERS = 3;
-const float FAR_DIST = 6.5;
+const float FAR_DIST = 5.5;
 #endif
 
 // Global per-pixel fold constants (uniform across the raymarch loop).
+// The nave's curve inside the distance estimators, as a line through the
+// camera's stretch of path (`fPathAt` + `fPathSlope` * z): the path bends
+// over about 40 units and fog hides everything past 8, so a line is within a
+// few hundredths of it, and the estimators need no sine at every step.
+highp vec2 fPathAt;
+highp vec2 fPathSlope;
+// Levels of the lattice to draw here: the finest level past mid-distance
+// is smaller than a pixel's footprint and only speckles.
+int fIters;
 float fScale;
 float fNave;
 float fStraight;
@@ -272,9 +311,10 @@ int fFamily;
 // Gothic/Octagonal ribbed nave clearance: recessed bays & pointed arch crown
 // so fractal pillars and buttresses overhang cleanly rather than flat tubes.
 float fractalNave(highp vec3 p) {
-  highp vec2 o = p.xy - fractalPath(p.z, fStraight);
+  highp vec2 o = p.xy - (fPathAt + fPathSlope * p.z);
   // Periodic cathedral bay ribs along z create recessed side alcoves.
-  float bay = 0.13 * cos(p.z * PI * 1.2) * fButtress;
+  // A triangle wave for the ribs' cosine: the same bays, no transcendental.
+  float bay = 0.13 * (abs(fract(p.z * 0.6) * 4.0 - 2.0) - 1.0) * fButtress;
   // Pointed Gothic arch profile (taller crown, wide shoulders) vs octagonal vault.
   float gothic = max(abs(o.x) * 1.10, max(o.y * 0.92 + abs(o.x) * 0.36, -o.y * 1.02));
   float roundOct = mix(length(o), gothic, 0.50 + 0.50 * fSquare);
@@ -287,7 +327,7 @@ float mengerDe(highp vec3 p, out vec4 trap) {
   highp vec3 q = p * 1.18;
   float d = -1e3;
   float s = 1.0;
-  for (int i = 0; i < MENGER_ITERS; i++) {
+  for (int i = 0; i < TRAP_ITERS; i++) {
     highp vec3 a = mod(q * s, 2.0) - 1.0;
     if (i == 1) a.xy = fTurn * a.xy;
     s *= 3.0;
@@ -304,6 +344,9 @@ float mengerDist(highp vec3 p) {
   float d = -1e3;
   float s = 1.0;
   for (int i = 0; i < MENGER_ITERS; i++) {
+#ifdef FILM
+    if (i >= fIters) break;
+#endif
     highp vec3 a = mod(q * s, 2.0) - 1.0;
     if (i == 1) a.xy = fTurn * a.xy;
     s *= 3.0;
@@ -318,13 +361,13 @@ float mengerDist(highp vec3 p) {
 // bubble sponge; clear central nave, flying diagonal buttresses, clean Lipschitz).
 float kifsDe(highp vec3 p, out vec4 trap) {
   trap = vec4(1e3);
-  highp vec2 o = p.xy - fractalPath(p.z, fStraight);
+  highp vec2 o = p.xy - (fPathAt + fPathSlope * p.z);
   // Wrap periodically around the nave in C0-continuous 3.6-unit cathedral bays.
   highp vec3 q = vec3(mod(o + 1.8, 3.6) - 1.8, mod(p.z + 1.8, 3.6) - 1.8) * 0.85;
   const float kScale = 1.85;
   float scale = 1.0;
   vec3 off = vec3(1.02, 0.90, 0.86) * fScale;
-  for (int i = 0; i < KIFS_ITERS; i++) {
+  for (int i = 0; i < TRAP_ITERS; i++) {
     q = abs(q);
     if (q.x < q.y) q.xy = q.yx;
     if (q.x < q.z) q.xz = q.zx;
@@ -340,7 +383,7 @@ float kifsDe(highp vec3 p, out vec4 trap) {
 }
 
 float kifsDist(highp vec3 p) {
-  highp vec2 o = p.xy - fractalPath(p.z, fStraight);
+  highp vec2 o = p.xy - (fPathAt + fPathSlope * p.z);
   highp vec3 q = vec3(mod(o + 1.8, 3.6) - 1.8, mod(p.z + 1.8, 3.6) - 1.8) * 0.85;
   const float kScale = 1.85;
   float scale = 1.0;
@@ -359,7 +402,7 @@ float kifsDist(highp vec3 p) {
   return sMax(d, fractalNave(p), 0.065);
 }
 
-highp vec3 fractalNormal(highp vec3 p, float e) {
+highp vec3 fractalNormal(highp vec3 p, float e, highp vec3 screenNormal) {
 #ifdef FILM
   const vec2 k = vec2(1.0, -1.0);
   if (fFamily == 1) {
@@ -371,19 +414,9 @@ highp vec3 fractalNormal(highp vec3 p, float e) {
     k.xyy * kifsDist(p + k.xyy * e) + k.yyx * kifsDist(p + k.yyx * e) +
     k.yxy * kifsDist(p + k.yxy * e) + k.xxx * kifsDist(p + k.xxx * e));
 #else
-  // 3-tap forward difference on live Mali tier for crisp 3D normals at 25% cost.
-  if (fFamily == 1) {
-    float d0 = mengerDist(p);
-    return normalize(vec3(
-      mengerDist(p + vec3(e, 0.0, 0.0)) - d0,
-      mengerDist(p + vec3(0.0, e, 0.0)) - d0,
-      mengerDist(p + vec3(0.0, 0.0, e)) - d0));
-  }
-  float d0 = kifsDist(p);
-  return normalize(vec3(
-    kifsDist(p + vec3(e, 0.0, 0.0)) - d0,
-    kifsDist(p + vec3(0.0, e, 0.0)) - d0,
-    kifsDist(p + vec3(0.0, 0.0, e)) - d0));
+  // Live: the facet's normal from how the hit point moves across the screen
+  // (no extra estimator calls; the lattice is boxes, so facets read true).
+  return screenNormal;
 #endif
 }
 
@@ -420,10 +453,10 @@ void main() {
 
   if (fFamily == 1) {
     fScale = 0.94 + 0.08 * chamber - 0.05 * kick - 0.04 * breathe + 0.06 * build - 0.10 * drop;
-    fNave = 0.62 + 0.2 * kick - 0.30 * build + 0.52 * open;
+    fNave = 0.62 + 0.1 * kick - 0.30 * build + 0.52 * open;
   } else {
     fScale = 0.96 + 0.07 * chamber + 0.02 * kick + 0.04 * breathe - 0.08 * build + 0.14 * open;
-    fNave = 0.68 + 0.2 * kick - 0.32 * build + 0.54 * open;
+    fNave = 0.68 + 0.1 * kick - 0.32 * build + 0.54 * open;
   }
   float turnBy = fFamily == 1 ? PI * 0.25 : PI * 0.18;
   fTurn = rot(0.12 * sin(uSeed * 31.0) + chamber * 0.55 + 0.0 * turnBy);
@@ -432,6 +465,11 @@ void main() {
   float pace = fFamily == 1 ? 2.6 : 2.3;
   highp float z = fractalTravel() * pace;
   highp vec3 ro = vec3(fractalPath(z, fStraight), z);
+  {
+    highp vec2 farPath = fractalPath(z + FAR_DIST, fStraight);
+    fPathSlope = (farPath - ro.xy) / FAR_DIST;
+    fPathAt = ro.xy - fPathSlope * z;
+  }
   highp vec3 ahead = vec3(fractalPath(z + 2.4, fStraight), z + 2.4);
   highp vec3 fw = normalize(ahead - ro);
   float roll = fractalRoll(m, build);
@@ -440,7 +478,7 @@ void main() {
   up = cross(fw, rt);
 
   // Instantaneous flight speed for score-gate placement ahead in z.
-  float speed = pace * (0.32 / max(uBeatSeconds, 0.15) + 0.42 * (0.25 + 1.1 * uIntensity + 0.4 * uEnergy + 1.4 * build * build));
+  float speed = pace * (0.22 / max(uBeatSeconds, 0.15) + 0.04 * (0.25 + 1.1 * uIntensity + 0.4 * uEnergy + 1.4 * build * build));
 
   // Focus shifts smoothly right-of-cover during normal flight and locks
   // dead-center during build/hold so final.glsl's iris frames the rose window.
@@ -461,9 +499,14 @@ void main() {
   highp vec2 rwUv = vec2(dot(rd, rt), dot(rd, up)) / max(dot(rd, fw), 0.20);
   float rwDist = length(rwUv);
   highp vec2 rwDir = rwUv / max(rwDist, 1e-4);
+  float rwAngle = atan(rwUv.y, rwUv.x);
   // Real cover color cast in each angular direction around the rose window.
   // The cover's own light, untinted: a grey photo casts grey, not peach.
+#ifdef FILM
   vec3 castColor = stainedCover(vec2(0.5) + rwDir * 0.34, uColorHot, 0.0);
+#else
+  vec3 castColor = cover(vec2(0.5) + rwDir * 0.34);
+#endif
 
   // Raymarch specialized per world (no branch inside the hot loop!).
   highp float t = 0.32;
@@ -471,8 +514,11 @@ void main() {
   float d = 1.0;
   if (fFamily == 1) {
     for (int i = 0; i < MAX_STEPS; i++) {
+#ifdef FILM
+      fIters = t < 2.6 ? MENGER_ITERS : MENGER_ITERS - 1;
+#endif
       d = mengerDist(ro + rd * t);
-      float eps = px * t * (1.5 - 0.4 * uIntensity);
+      float eps = px * t * MARCH_EPS * (1.5 - 0.4 * uIntensity);
       if (d < eps || t > FAR_DIST) break;
       t += d * 0.92;
       steps += 1.0;
@@ -480,7 +526,7 @@ void main() {
   } else {
     for (int i = 0; i < MAX_STEPS; i++) {
       d = kifsDist(ro + rd * t);
-      float eps = px * t * (1.6 - 0.4 * uIntensity);
+      float eps = px * t * MARCH_EPS * (1.6 - 0.4 * uIntensity);
       if (d < eps || t > FAR_DIST) break;
       t += d * 0.90;
       steps += 1.0;
@@ -488,7 +534,14 @@ void main() {
   }
 
   bool hit = t < FAR_DIST;
+  fIters = t < 2.6 ? MENGER_ITERS : MENGER_ITERS - 1;
   highp vec3 pos = ro + rd * t;
+#ifdef FILM
+  highp vec3 screenNormal = vec3(0.0);
+#else
+  // Taken out here, where every pixel runs it (derivatives need that).
+  highp vec3 screenNormal = normalize(cross(dFdx(pos), dFdy(pos)) + vec3(0.0, 0.0, 1e-7));
+#endif
   float spill = exp(-rwDist * 3.4) * (0.65 + 0.35 * open + 0.25 * build);
 
   // Background / far apse haze strictly in cover colors.
@@ -501,7 +554,8 @@ void main() {
     if (fFamily == 1) mengerDe(pos, trap);
     else kifsDe(pos, trap);
 
-    highp vec3 n = fractalNormal(pos, max(px * t, 2e-4));
+    highp vec3 n = fractalNormal(pos, max(px * t, 2e-4), screenNormal);
+    n = faceforward(n, rd, n);
     float ao = clamp(1.08 - steps / (1.15 * float(MAX_STEPS)), 0.16, 1.0);
     ao *= 0.62 + 0.38 * smoothstep(0.0, 0.32, trap.w);
 
@@ -527,7 +581,7 @@ void main() {
     vec3 lit = baseMat * (0.2 + 1.25 * shade);
     // The plain stone's shadows fall to the cover's deep shade, not to a
     // darker copy of itself (cream darkened reads khaki).
-    float plain = 1.0 - smoothstep(0.12, 0.45, fractalChroma(baseMat) / max(peakOf3(baseMat), 0.05));
+    float plain = all(lessThan(abs(baseMat - uPalette[fBody]), vec3(1e-3))) ? 1.0 : 1.0 - smoothstep(0.12, 0.45, fractalChroma(baseMat) / max(peakOf3(baseMat), 0.05));
     lit = mix(lit, mix(uColorDeep * 1.4, lit, smoothstep(0.15, 0.9, shade)), plain);
     // The cover's light brightens the faces near the window, by its brightness.
     float castLum = dot(castColor, vec3(0.30, 0.55, 0.15));
@@ -540,12 +594,14 @@ void main() {
     float spec2 = specBase * specBase;
     float spec4 = spec2 * spec2;
     float spec16 = spec4 * spec4;
-    lit += baseMat * (spec16 * 2.2 + fresnel * 0.6) * ao;
+    lit += baseMat * (spec16 * 2.2 * smoothstep(4.0, 1.6, t) + fresnel * 0.6) * ao;
     // A pinpoint of white at the very top of a highlight (a few pixels).
     float spec64 = spec16 * spec16 * spec16 * spec16;
     // However much light falls on it, a colored face keeps its own color.
     lit = lightUp(baseMat, peakOf3(lit) / max(peakOf3(baseMat), 0.02));
-    lit += uColorHot * spec64 * 1.5 * ao;
+    // Fine highlights fade with distance, where they would only speckle.
+    float near = smoothstep(4.0, 1.6, t);
+    lit += uColorHot * spec64 * 1.5 * ao * near;
 
     // Crease filigree seams (`uColorA` / `uColorF` + `uColorHot`), stronger near window.
     float trapDist = fFamily == 1 ? trap.w * 15.0 : trap.w * 6.5;
@@ -565,11 +621,16 @@ void main() {
     // Future score kick gates (`SCORE_KICK`) laid ahead in world z.
     float aheadS = (pos.z - ro.z) / max(speed, 0.2);
     float aheadAt = clamp(aheadS, 0.0, 5.8);
+#ifdef FILM
     float kAhead = score(SCORE_KICK, aheadAt);
     float kDiff = kAhead - score(SCORE_KICK, max(aheadAt - 0.07, 0.0));
     float gate = hasScore() * step(0.0, aheadS) * step(aheadS, 5.8) * smoothstep(0.16, 0.48, kDiff) * step(0.28, kAhead);
+#else
+    // Live leaves the score's gates out (two texture reads a pixel).
+    float gate = 0.0;
+#endif
 
-    float burn = clamp(seam * (0.38 + 0.48 * uSnare + 0.35 * build + 0.32 * open), 0.0, 1.0);
+    float burn = near * clamp(seam * (0.38 + 0.48 * uSnare + 0.35 * build + 0.32 * open), 0.0, 1.0);
     vec3 trimHue = uPalette[fAccent];
     // Seams take the trim swatch in place of the face, brighter as they burn.
     surf = mix(lit, lightUp(trimHue, 0.7 + 2.2 * burn), smoothstep(0.4, 0.85, burn));
@@ -579,8 +640,10 @@ void main() {
     highp vec3 sparkCell = floor(pos * sparkScale);
     float sparkPick = hash12(sparkCell.xy + sparkCell.z * 17.31 + floor(uBeats * 4.0) * 3.7);
     float sparkR = length(fract(pos * sparkScale) - 0.5) / max(px * t * sparkScale, 1e-4);
-    float spark = step(1.0 - 0.22 * smoothstep(0.15, 0.6, uHat), sparkPick) * smoothstep(3.0, 1.0, sparkR) * smoothstep(4.0, 2.0, t);
-    surf = mix(surf, uColorHot * 2.0, clamp(spark, 0.0, 1.0));
+    float spark = step(1.0 - 0.35 * smoothstep(0.15, 0.6, uHat), sparkPick) * smoothstep(4.0, 2.0, t);
+    // A white star: a hard core and a soft halo a few pixels wide.
+    float star = smoothstep(2.2, 0.8, sparkR) + 0.6 * smoothstep(6.0, 2.0, sparkR);
+    surf += uColorHot * 2.2 * spark * star;
     // Kick gates light only the creases they pass through, so a slab of
     // wall never turns to one flat sheet of accent.
     float gateLine = gate * smoothstep(0.55, 0.95, edgeTrap) * (0.45 + 0.55 * ao);
@@ -597,9 +660,12 @@ void main() {
 
   // Recessed 3D Stained-Glass Rose Window at the far end of the nave:
   // foreground pillars cleanly occlude it; deep open vaults reveal it!
-  vec4 rw = roseWindow(rwUv, open, build, kick, uHat, uBeats * 0.015, lens);
-  float rwVisible = hit ? smoothstep(2.4, 4.0, t) : 1.0;
-  color = mix(color, rw.rgb, rw.a * rwVisible);
+  // Only pixels near the window pay for it (it never reaches past 0.6).
+  if (rwDist < 0.6) {
+    vec4 rw = roseWindow(rwUv, open, build, kick, uHat, uBeats * 0.015, lens);
+    float rwVisible = hit ? smoothstep(2.4, 4.0, t) : 1.0;
+    color = mix(color, rw.rgb, rw.a * rwVisible);
+  }
 
   // The lead: two smooth strands of trim light spiralling round the nave's
   // axis at a fixed radius, drawn in front of whatever wall lies behind them.
@@ -610,7 +676,7 @@ void main() {
     highp float zd = HELIX_R / r;
     highp float zz = ro.z + zd;
     highp float hA = zz * 1.1 - uBeats * 0.55 + (uMelody - 0.5) * 3.2;
-    float phi = atan(rwUv.y, rwUv.x) + roll;
+    float phi = rwAngle + roll;
     float d = abs(mod(phi - hA + PI * 0.5, PI) - PI * 0.5) * r;
     float pxUv = px / lens;
     // Thicker near, thinner far; at least three pixels.
@@ -624,11 +690,21 @@ void main() {
 
   // Volumetric stained-glass god rays radiating from the rose window (~25% radius);
   // occluded partially by foreground dark arches for deep silhouette parallax!
-  float raySpokes = 0.55 + 0.45 * cos(atan(rwUv.y, rwUv.x) * 12.0 + uBeats * 0.08);
+#ifdef FILM
+  float raySpokes = 0.55 + 0.45 * cos(rwAngle * 12.0 + uBeats * 0.08);
+#else
+  // Live: an even glow (the spokes cost a cosine a pixel).
+  const float raySpokes = 0.8;
+#endif
   float halo = exp(-rwDist * mix(5.8, 3.4, max(open, build))) * raySpokes;
   float shaftOcclude = hit ? mix(0.25, 0.85, smoothstep(1.2, FAR_DIST, t)) : 1.0;
   float haloGain = halo * (0.12 + 0.35 * open + 0.3 * build + 0.15 * kick) * shaftOcclude;
   color = hit ? color * (1.0 + 0.6 * haloGain) : color + castColor * haloGain;
+
+  // The landing's flare: the window's light bursts across the walls on the
+  // landing frame itself and dies over a beat.
+  float flareT = uCueLanded * step(uCueSince, 98.0) * exp(-uCueSince / max(0.35 * uBeatSeconds, 0.05));
+  color += uColorHot * exp(-rwDist * 2.2) * flareT * 0.9;
 
   // Build climax center core light right before final.glsl's iris closes.
   color += uColorHot * exp(-rwDist * mix(42.0, 11.0, max(build, open))) * (0.25 * build + 0.35 * open);
@@ -640,8 +716,10 @@ void main() {
 
   // Motion streak toward vanishing focus during fast flight & builds (suppressed on drop).
   highp vec2 vpUv = (focus * uRes.y + 0.5 * uRes) / uRes;
+#ifdef FILM
   vec3 trail = texture(uPrev, vpUv + (vUv - vpUv) * 0.986).rgb;
   color = mix(color, max(color, trail * 0.88), 0.1 * min(uDt * 60.0, 1.0) * (1.0 - drop) * (1.0 - fresh));
+#endif
 
   // A stop freezes the flight.
   color = mix(color, prevRgb, uStop * 0.95);
@@ -657,7 +735,9 @@ void main() {
   if (here.y == 0 && here.x == 5) a = drop;
   if (here.y == 0 && here.x == 6) a = m.kick;
 
+#ifdef FILM
   color += (hash12(gl_FragCoord.xy + fract(uTime) * 91.0) - 0.5) / 255.0;
+#endif
   fragColor = vec4(color, a);
 }
 

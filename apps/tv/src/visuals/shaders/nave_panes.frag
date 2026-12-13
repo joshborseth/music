@@ -22,5 +22,8 @@ void main() {
   // Lit by multiplying its own swatch, never toward white: a lifted
   // emerald is mint, a lifted cobalt cyan.
   jewel += vColor * 0.3 * (0.28 * diag + 0.85 * bevel);
+  // Room for the shared lift on a drop (about half again), as the hall's
+  // own glass leaves it: at full light emerald shards went mint.
+  jewel *= 0.78 / (1.0 + 0.5 * uDrop);
   fragColor = vec4(jewel, clamp(vLight * smoothstep(0.0, 0.03, edge), 0.0, 1.0));
 }
