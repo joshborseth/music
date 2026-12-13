@@ -1569,8 +1569,8 @@ impl Renderer {
     }
 
     /// Diorama, into the slot's second target: the relief, with the depth
-    /// buffer lent to the target for the frame. Whole, it covers the whole
-    /// picture; shattering, the backdrop goes behind it, only where it
+    /// buffer lent to the target for the frame, then (in a film always, on
+    /// the TV only while it shatters) the backdrop behind it, only where it
     /// left the picture empty (drawn at the far plane, so the depth test
     /// throws away every pixel the relief covered before it is shaded).
     unsafe fn draw_diorama(
@@ -1614,11 +1614,22 @@ impl Renderer {
             gl.use_program(Some(relief.program));
             self.set_music(gl, relief, music, size, Some(showing), listener);
             self.bind_inputs(gl, relief, None);
+            let [exposure, mono] = self
+                .cover_shown
+                .as_ref()
+                .map_or([1.0, 0.0], |cover| diorama::cover_tone(&cover.rgba));
+            set_vec2(gl, relief, "uDioramaCover", exposure, mono);
             let shatter = self.shatter.now(music);
-            let (mode, points) = diorama::relief_draw(shatter);
+            let (mode, points) = diorama::relief_draw(shatter, self.quality == Quality::Film);
             gl.draw_arrays(mode, 0, points);
 
-            if shatter[1] > 0.0 {
+            // The backdrop, wherever the relief left the picture empty:
+            // between the shards, and in a film past the panorama's far
+            // ends too. The TV leaves those black (the backdrop is nearly
+            // black there) and draws it only between the shards: a whole
+            // screen's pass more, even one the depth test mostly throws
+            // away, costs it more than the relief's own pixels.
+            if shatter[1] > 0.0 || self.quality == Quality::Film {
                 gl.depth_func(glow::LEQUAL);
                 gl.depth_mask(false);
                 gl.depth_range_f32(1.0, 1.0);

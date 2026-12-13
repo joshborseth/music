@@ -251,8 +251,8 @@ pub const SCENES: &[SceneSpec] = &[
         // rows of 2 × 10 lots on the TV, 32 of 2 × 14 in a film with 6
         // boxes a lot (`ROWS`, `SIDE`, `BOXES` in skyline.glsl); then the
         // searchlights (10), a beacon a lot, a street lamp each side a
-        // row, and the melody's ribbon (48), added behind the towers in
-        // front.
+        // row, and the melody's ribbon (48), laid over by alpha behind the
+        // towers in front (added, a red light over a blue face turned pink).
         layers: &[
             Layer {
                 with_scene: true,
@@ -268,7 +268,7 @@ pub const SCENES: &[SceneSpec] = &[
             Layer {
                 with_scene: true,
                 depth: true,
-                blend: Blend::Add,
+                blend: Blend::Alpha,
                 film_vertices: 6 * (10 + 32 * 2 * 14 + 2 * 32 + 48),
                 ..layer(
                     shader!("skyline_lights.vert"),

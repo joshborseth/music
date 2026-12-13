@@ -10,15 +10,29 @@
  * contact sheets of the scene through the made-up song.
  */
 
-/** The relief's grid (`diorama.vert`, `diorama::COLUMNS`/`ROWS`). */
-const COLUMNS = 66 + 2 * 32
-const ROWS = 66 + 2 * 12
-/** Whole, a triangle strip a row; shattering, three points a triangle. */
-const STRIP_POINTS = ROWS * (2 * (COLUMNS + 1) + 2) - 2
-const SHARD_POINTS = COLUMNS * ROWS * 6
+import { quality } from './quality.ts'
+
+/**
+ * The relief's grid (`diorama.vert`, `diorama::LIVE_GRID`/`FILM_GRID`):
+ * squares across the cover and past its edges; a film's is denser. Whole, a
+ * triangle strip a row; shattering, three points a triangle, the TV's cut
+ * from squares twice as large (`COARSE`).
+ */
+const reliefPoints = (shattering: boolean): number => {
+  const [inner, outerX, outerY, coarse] = quality.film
+    ? [100, 40, 16, 1]
+    : [66, 32, 12, 2]
+  const columns = inner + 2 * outerX
+  const rows = inner + 2 * outerY
+  return shattering
+    ? Math.floor(columns / coarse) * Math.floor(rows / coarse) * 6
+    : rows * (2 * (columns + 1) + 2) - 2
+}
 /** `RELIEF` in diorama.glsl: how far the nearest part stands out. */
 const RELIEF = 0.62
 const SHATTER_BEATS = 8
+/** `diorama::LANDING_SHATTERS`: a landing this big shatters it too. */
+const LANDING_SHATTERS = 0.45
 const NEAREST_SHARE = 0.08
 const SIDE = 256
 
@@ -32,6 +46,36 @@ export interface DioramaMusic {
   readonly drop: number
   readonly parts: { readonly snare: number }
   readonly dropLanded?: boolean
+  readonly cue?: { readonly since: number; readonly landed: number }
+}
+
+// COVER ----------------------------------------------------------------
+
+/**
+ * As `diorama::cover_tone`: from five of the cover's pixels (`SIDE` ×
+ * `SIDE` RGBA), how much to open up for a dark cover and how
+ * black-and-white it is (`uDioramaCover`).
+ */
+export const coverTone = (rgba: ArrayLike<number>): [number, number] => {
+  if (rgba.length < SIDE * SIDE * 4) return [1, 0]
+  let light = 0
+  let chroma = 0
+  for (const [x, y] of [
+    [2, 2],
+    [1, 1],
+    [3, 1],
+    [1, 3],
+    [3, 3],
+  ] as const) {
+    const at = (((y * SIDE) / 4) * SIDE + (x * SIDE) / 4) * 4
+    const r = (rgba[at] ?? 0) / 255
+    const g = (rgba[at + 1] ?? 0) / 255
+    const b = (rgba[at + 2] ?? 0) / 255
+    light += 0.3 * r + 0.55 * g + 0.15 * b
+    chroma += Math.max(r, g, b) - Math.min(r, g, b)
+  }
+  const exposure = Math.min(1.4, Math.max(1, 0.3 / Math.max(light / 5, 0.05)))
+  return [exposure, 1 - smoothstep(0.08, 0.22, chroma / 5)]
 }
 
 // DEPTH ----------------------------------------------------------------
@@ -146,23 +190,36 @@ export const depthFocus = (pixels: Uint8Array): Vec3 => {
 export const makeShatter = () => {
   let landed: [number, number] | null = null
   let lastDrop = 0
+  let lastSince = 0
+  const now = (music: DioramaMusic): [number, number] => {
+    if (landed === null) return [0, 0]
+    const through = (music.beats - landed[0]) / SHATTER_BEATS
+    return through >= 0 && through < 1 ? [through, landed[1]] : [0, 0]
+  }
   return {
-    /** As `Shatter::hear`: only a drop landing while Diorama shows alone. */
+    /**
+     * As `Shatter::hear`: a drop landing while Diorama shows alone, or a
+     * big landing of the song's choreography (`LANDING_SHATTERS`).
+     */
     hear: (music: DioramaMusic, alone: boolean) => {
       // The made-up song says nothing of landing: its drop leaps to 1.
-      const landing = music.dropLanded ?? (music.drop > 0.9 && lastDrop < 0.5)
+      const drop = music.dropLanded ?? (music.drop > 0.9 && lastDrop < 0.5)
       lastDrop = music.drop
-      if (landing && alone)
-        landed = [music.beats, Math.min(1, Math.max(0, music.drop))]
+      const since = music.cue?.since ?? 99
+      const landedBig = music.cue?.landed ?? 0
+      const landing =
+        since < lastSince && since < 0.25 && landedBig >= LANDING_SHATTERS
+      lastSince = since
+      if (!alone) return
+      if (drop) landed = [music.beats, Math.min(1, Math.max(0, music.drop))]
+      else if (landing && now(music)[1] === 0)
+        landed = [music.beats, 0.85 * Math.min(1, Math.max(0, landedBig))]
     },
     clear: () => {
       landed = null
+      lastSince = 0
     },
-    now: (music: DioramaMusic): [number, number] => {
-      if (landed === null) return [0, 0]
-      const through = (music.beats - landed[0]) / SHATTER_BEATS
-      return through >= 0 && through < 1 ? [through, landed[1]] : [0, 0]
-    },
+    now,
   }
 }
 
@@ -232,7 +289,7 @@ export const dioramaCamera = (
     home[1] + (subject[1] - home[1]) * toward,
     home[2] + (subject[2] - home[2]) * toward,
   ]
-  const distance = 2.25 * (1 - 0.07 * hit) - 0.9 * tension * Math.sqrt(tension)
+  const distance = 2.25 * (1 - 0.07 * hit) - 0.65 * tension * Math.sqrt(tension)
   const eye: Vec3 = [
     at[0] + distance * Math.sin(yaw) * Math.cos(pitch),
     at[1] + distance * Math.sin(pitch),
@@ -287,6 +344,11 @@ export const makeDiorama = (gl: WebGL2RenderingContext) => {
     focus = depthFocus(pixels)
   }
   setDepth(madeUpDepth())
+  let tone: [number, number] = [1, 0]
+  /** The cover's pixels (`SIDE` × `SIDE` RGBA), as the engine uploads them. */
+  const setCover = (rgba: ArrayLike<number>) => {
+    tone = coverTone(rgba)
+  }
 
   /** Its uniforms, for a program that has them. */
   const setUniforms = (
@@ -305,11 +367,14 @@ export const makeDiorama = (gl: WebGL2RenderingContext) => {
     }
     const shatterAt = p.uniforms.get('uDioramaShatter')
     if (shatterAt !== undefined) gl.uniform2f(shatterAt, ...shatter.now(music))
+    const coverAt = p.uniforms.get('uDioramaCover')
+    if (coverAt !== undefined) gl.uniform2f(coverAt, ...tone)
   }
 
   /**
-   * Into `target`: the relief, then while it shatters the backdrop where it
-   * left the picture empty, as `Renderer::draw_diorama`. `relief` and
+   * Into `target`: the relief, then (in a film always, on the TV while it
+   * shatters) the backdrop where it left the picture empty, as
+   * `Renderer::draw_diorama`. `relief` and
    * `backdrop` set up each program (uniforms, textures) before its draw.
    */
   const draw = (
@@ -349,9 +414,15 @@ export const makeDiorama = (gl: WebGL2RenderingContext) => {
     gl.enable(gl.DEPTH_TEST)
     gl.depthFunc(gl.LESS)
     relief()
-    if (shattering) gl.drawArrays(gl.TRIANGLES, 0, SHARD_POINTS)
-    else gl.drawArrays(gl.TRIANGLE_STRIP, 0, STRIP_POINTS)
-    if (shattering) {
+    gl.drawArrays(
+      shattering ? gl.TRIANGLES : gl.TRIANGLE_STRIP,
+      0,
+      reliefPoints(shattering),
+    )
+    // The backdrop, wherever the relief left the picture empty: between
+    // the shards, and in a film past the panorama's far ends too (the TV
+    // leaves those black, as `Renderer::draw_diorama` says).
+    if (shattering || quality.film) {
       gl.depthFunc(gl.LEQUAL)
       gl.depthMask(false)
       gl.depthRange(1, 1)
@@ -373,6 +444,7 @@ export const makeDiorama = (gl: WebGL2RenderingContext) => {
   return {
     texture,
     setDepth,
+    setCover,
     setUniforms,
     draw,
     hear: shatter.hear,

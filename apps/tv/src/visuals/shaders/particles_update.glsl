@@ -24,6 +24,9 @@ uniform vec4 uSwarmForce;
 // A blast: from (x, y, z), how hard it throws particles outward (units a
 // second).
 uniform vec4 uSwarmBlast;
+// The stream (`swarm.rs`); only its last value is read here: 2 while a
+// drop holds the shape apart.
+uniform vec4 uSwarmStream;
 // 1 on the first step: every particle starts over, from the seed.
 uniform float uSwarmReset;
 #ifdef FILM
@@ -97,6 +100,15 @@ void main() {
   // A landing's blast (the only one this strong) puts every particle
   // straight onto its place in the burst and flings it outward, so the
   // frame it lands on already shows the shockwave, crisp.
+  // Apart (`uSwarmStream.w` 2), the burst moves faster than any spring
+  // could follow: each particle sits on its place, moving as it moves.
+  if (uSwarmStream.w > 1.0) {
+    velocity = (goal - at) / max(dt, 1e-3);
+    float speed = length(velocity);
+    velocity *= min(speed, 4.0) / max(speed, 1e-3);
+    stateOut = uvec4(floatBitsToUint(goal), packVelocity(velocity));
+    return;
+  }
   if (uSwarmBlast.w > 12.0) {
     highp vec3 out_ = goal - uSwarmBlast.xyz;
     at = goal;

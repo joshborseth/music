@@ -170,7 +170,7 @@ const SCENES: ReadonlyArray<SceneDef> = [
         primitive: 'triangles',
         vertices: 6 * (10 + 14 * 2 * 10 + 2 * 14 + 48),
         filmVertices: 6 * (10 + 32 * 2 * 14 + 2 * 32 + 48),
-        blend: 'add',
+        blend: 'alpha',
         depth: true,
         withScene: true,
       },
@@ -1039,6 +1039,7 @@ const makeEngine = (
       new Uint8Array(data.data.buffer),
     )
     palette = paletteOf(data.data)
+    diorama.setCover(data.data)
     hasCover = 1
   }
 

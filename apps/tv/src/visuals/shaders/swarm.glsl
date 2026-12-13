@@ -72,6 +72,7 @@ void main() {
   float warp = apart * exp(-(uSwarmForm.w - 1.0) * 3.0);
   highp vec2 back = 0.5 + (uv - 0.5) * (1.0 - 0.008 * uHit - 0.012 * apart - 0.03 * warp);
   vec3 trail = texture(uPrev, back).rgb;
+  vec3 last = texture(uPrev, uv).rgb;
   // Fade, and take a step more so the last dim pixels go black instead of
   // sticking at the 8-bit floor.
   trail = max(trail * uSwarmTrail - 1.5 / 255.0, 0.0);
@@ -87,23 +88,23 @@ void main() {
   // THE SKY, in the cover's own tone: a light cover gives a light sky, a
   // dark one a deep sky; the horizon glows in its strong color, the key
   // light burns where it comes from, and clouds turn with the camera.
-  // A neutral sky as light as the cover, its strong color only in the
-  // glow along the horizon (never a greyed, muddied blend of the two).
-  // The sky takes the cover's second color (blue under Triceratops'
-  // red), or, when that is a neutral, the strong color's own shade (gold
-  // over Levels): one hue, lit and darkened, never a blend.
-  float secondChroma = peakOf3(uColorD) - min(min(uColorD.r, uColorD.g), uColorD.b);
-  vec3 second = secondChroma > 0.2 ? uColorD : uColorB;
-  vec3 skyHue = second / max(peakOf3(second), 0.3);
+  // The sky takes the cover's second color: blue under Triceratops'
+  // red, concrete under Levels' gold. One hue, lit and darkened, never a
+  // blend.
+  vec3 skyHue = uColorD / max(peakOf3(uColorD), 0.3);
   vec3 grey = vec3(0.55, 0.57, 0.6) * (0.7 + 0.6 * toneLight);
   float horizon = exp(-abs(dir.y + 0.05) * 3.0);
   // A colored cover's sky is its deep shade; a black-and-white one's is
   // steel, and its horizon glows white, not in its one accent.
   float colored = smoothstep(0.15, 0.25, look.y);
   skyHue = colored > 0.5 ? skyHue : grey * 1.3;
-  vec3 high = colored > 0.5 ? skyHue * (0.13 + 0.1 * toneLight) : grey * (0.09 + 0.14 * toneLight);
-  vec3 sky = high * (0.45 + 0.55 * smoothstep(-0.6, 0.6, dir.y));
-  sky += skyHue * (colored > 0.5 ? 0.2 : 0.1) * horizon * horizon * horizon;
+  // Lit enough that a drop's frame is never mostly black, and more in a
+  // drop.
+  float drive = 1.0 + 0.5 * uDrop;
+  vec3 high = (colored > 0.5 ? skyHue * (0.19 + 0.1 * toneLight) : grey * (0.11 + 0.14 * toneLight)) * drive;
+  // Deep overhead, one band of haze along the horizon.
+  vec3 sky = high * (0.35 + 0.45 * smoothstep(-0.6, 0.6, dir.y));
+  sky += skyHue * (colored > 0.5 ? 0.3 : 0.15) * horizon * horizon * horizon * drive;
   float toward = max(dot(dir, KEY), 0.0);
   sky += lead * 0.14 * pow(toward, 5.0) + uColorHot * 0.5 * pow(toward, 80.0);
   highp vec2 q = vec2(atan(dir.z, dir.x) * 1.4, dir.y * 3.0 / (0.35 + abs(dir.y)));
@@ -118,7 +119,7 @@ void main() {
     highp float t = (FLOOR - eye.y) / dir.y;
     highp vec3 at = eye + dir * t;
     float fade = exp(-t * 0.06);
-    vec3 mirror = uColorDeep * 1.4 + skyHue * 0.25 * exp(-abs(dir.y) * 6.0);
+    vec3 mirror = uColorDeep * 1.4 + skyHue * (0.1 + 0.25 * exp(-abs(dir.y) * 6.0)) * drive;
     // Lines across, flying past a step a beat, lit as each passes now.
     highp float z = at.z + uBeats * 1.6;
     float line = smoothstep(0.92, 1.0, abs(fract(z / 1.6) * 2.0 - 1.0)) * fade;
@@ -177,6 +178,49 @@ void main() {
     float glow_ = exp(-dot(off, off) / (reach * reach));
     vec3 heat = lead * (1.0 + squeeze);
     sky += heat * glow_ * 0.4 * squeeze * squeeze;
+  }
+
+  // The particles are added on: over a sky of another hue they would mix
+  // into one the cover lacks (crimson over blue reads pink). Where they
+  // lit the last frame, the sky gives way to dark, so each keeps its own
+  // color, standing out the stronger.
+  float before = max(peakOf3(last) - peakOf3(sky), 0.0);
+  sky *= 1.0 - 0.85 * smoothstep(0.04, 0.3, before);
+  // While a landing's shockwave flies, the sky turns to warp: light in
+  // the strong color only, rays rushing out from the middle past the
+  // frame's edges, so the rings and debris over it burn in their own
+  // color and the whole frame moves.
+  if (apart > 0.5) {
+    float since = uSwarmForm.w - 1.0;
+    float r = length(p);
+    highp float angle = atan(p.y, p.x);
+    // Each showing its own: how many rays, and how they spiral.
+    float look_ = hash12(vec2(floor(uSeed * 61.0), 3.7));
+    float rays = floor(90.0 + 120.0 * look_);
+    highp float swirl = (hash12(vec2(floor(uSeed * 61.0), 9.1)) - 0.5) * 3.0;
+    highp float turned = angle + swirl * log(r + 0.05);
+    // Counted round, so the rays meet where the angle wraps.
+    float ray = mod(floor(turned / TAU * rays + 0.5), rays);
+    float lane = hash12(vec2(ray, floor(uSeed * 97.0)));
+    float across = abs(fract(turned / TAU * rays + 0.5) - 0.5) * 2.0;
+    // Each ray in one of the cover's colors: mostly the strong one, some
+    // in its second and its others (Triceratops' denim, teal and cream,
+    // All Caps' chrome), never two mixed.
+    float pick = hash12(vec2(ray, 17.0 + floor(uSeed * 97.0)));
+    vec3 rayColor = pick < 0.55 ? uColorA : pick < 0.75 ? uColorD : pick < 0.88 ? uColorE : uColorF;
+    // A black-and-white cover with one accent (All Caps): chrome rays
+    // over obsidian, its accent in a few.
+    vec3 field = uColorA;
+    if (colored < 0.5) {
+      rayColor = pick < 0.3 ? uColorA : uColorHot;
+      field = uColorD * 0.35;
+    }
+    highp float run = log(r + 0.02) * 2.2 - since * (3.0 + 2.0 * lane) + lane * 7.0;
+    float dash = smoothstep(0.6, 0.97, fract(run)) * (1.0 - smoothstep(0.1, 0.7, across)) * step(0.35, lane);
+    float near = smoothstep(0.02, 0.5, r);
+    float strength = 0.8 + 0.2 * exp(-since * 2.5);
+    vec3 warp = (field * (0.1 + 0.14 * near) + rayColor * 0.9 * dash * near * (0.4 + lane)) * strength;
+    sky = uColorDeep * 0.5 + warp;
   }
 
   // A little noise, so the sky's slow gradients don't step.

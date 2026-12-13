@@ -9,9 +9,10 @@
 //! silver/white neutrals and tonal shades; a multi-hue cover uses its
 //! real hues directly.
 //!
-//! The music moves the palette gently each frame (`Palette::paint`):
-//! subtle luminance, contrast, and tight harmony breathing (`MAX_TURN`)
-//! that never leave the cover's own palette.
+//! The music moves the palette each frame (`Palette::paint`) in lightness
+//! and chroma only, never in hue: even a few degrees turn a crimson cover
+//! hot pink, a color the cover doesn't have. Only a gold's shades lean
+//! toward amber, as gold in shadow does.
 //!
 //! The lab (`apps/tv/visuals-lab/palette.ts`) does exactly the same; keep
 //! the two in step (`the_palette_matches_the_lab`).
@@ -50,9 +51,8 @@ const COLORED_SHARE: f32 = 0.008;
 const NEUTRAL_CHROMA: f32 = 0.03;
 const NEUTRAL_BRIGHT: f32 = 0.65;
 const MAX_NEUTRAL_CHROMA: f32 = 0.015;
-/// Maximum harmony/minor shift so colors stay strictly on the cover.
+/// How far the harmony turns the ring's order (`Painted::shift`), at most.
 const MAX_TURN: f32 = 8.0 / 360.0;
-const MINOR_COOL: f32 = 4.0 / 360.0;
 
 /// The now-playing cover, decoded off the UI thread with the artwork.
 pub struct Cover {
@@ -383,8 +383,7 @@ impl Palette {
     /// The colors for this frame of music.
     pub fn paint(&self, mood: &Mood) -> Painted {
         let turn = mood.turn.clamp(-MAX_TURN, MAX_TURN);
-        let minor_cool = -MINOR_COOL * mood.minor;
-        let moved = |hue: f32| (hue + turn + minor_cool).rem_euclid(1.0);
+        let moved = |hue: f32| hue.rem_euclid(1.0);
         let lighter = 1.0 - 0.06 * mood.minor + 0.06 * mood.chord_change;
         let chroma_scale = 0.92 + 0.10 * mood.intensity.clamp(0.0, 1.0);
         let paint_swatch = |[l, c, h]: Oklch| -> Rgb {
@@ -404,11 +403,7 @@ impl Palette {
         let [a, d, e, f] = self.swatches.map(paint_swatch);
         let shade = |depth: f32, gold_shift: f32| -> Rgb {
             let [l0, c0, h0] = self.swatches[0];
-            let shift = if is_gold(h0) {
-                gold_shift
-            } else {
-                gold_shift * 0.35
-            };
+            let shift = if is_gold(h0) { gold_shift } else { 0.0 };
             let hue = moved(h0 + shift);
             let out_l = (l0 * lighter * depth).clamp(0.08, 0.95);
             let out_c = if c0 <= 0.025 {
@@ -688,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn the_music_modulates_gently_within_cover_hues() {
+    fn the_music_moves_light_and_chroma_never_hue() {
         let palette = palette_of(|_, _| [200, 20, 30]);
         let calm = still(&palette);
         let huge_turn = palette.paint(&Mood {
@@ -696,8 +691,8 @@ mod tests {
             intensity: 1.0,
             ..Mood::default()
         });
-        // Clamped within MAX_TURN (~8°), never rotating 120° off cover.
-        assert!(apart(degrees(huge_turn.anchor()), degrees(calm.anchor())) <= 9.0);
+        // The harmony never turns a cover's hue, not even a little.
+        assert!(apart(degrees(huge_turn.anchor()), degrees(calm.anchor())) <= 0.5);
         let minor = palette.paint(&Mood {
             minor: 1.0,
             intensity: 1.0,
@@ -770,9 +765,9 @@ mod tests {
                     [0.7506, 0.0429, 0.6839],
                 ],
                 [
-                    [0.6467, 0.7914, 0.9337],
-                    [0.8011, 0.8754, 0.9859],
-                    [0.9412, 0.9487, 0.9563],
+                    [0.6314, 0.7971, 0.9271],
+                    [0.7902, 0.8796, 0.9833],
+                    [0.9406, 0.949, 0.9559],
                 ],
             ),
             (
@@ -783,9 +778,9 @@ mod tests {
                     [0.38, 0.1305, 0.7113],
                 ],
                 [
-                    [0.7571, 0.1389, 0.0],
-                    [0.2014, 0.0997, 0.8972],
-                    [0.9688, 0.9409, 0.9346],
+                    [0.7664, 0.0976, 0.1241],
+                    [0.086, 0.1514, 0.8997],
+                    [0.9691, 0.9405, 0.9367],
                 ],
             ),
             (

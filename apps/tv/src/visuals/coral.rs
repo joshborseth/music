@@ -1,30 +1,45 @@
 //! CORAL: a reaction-diffusion reef growing in time with the music.
 //!
-//! Gray-Scott runs on a small grid (`grid`), several steps a frame
-//! (`shaders/coral_step.glsl`), its two chemicals kept as float bits in an
-//! integer texture (RG32UI): the patterns live in differences of a
-//! thousandth, which an 8-bit texture can't hold, and float textures can't
-//! be drawn into without an extension. After the steps, one pass turns the
-//! reef into an 8-bit picture the GPU can filter (`coral_field.glsl`), and
-//! the scene lights it at its own size (`coral.glsl`), one read a pixel.
+//! Gray-Scott runs on a small grid (`grid`) that wraps round at its edges,
+//! several steps a frame (`shaders/coral_step.glsl`), its two chemicals
+//! kept as float bits in an integer texture (RG32UI): the patterns live in
+//! differences of a thousandth, which an 8-bit texture can't hold, and
+//! float textures can't be drawn into without an extension. After the
+//! steps, one pass turns the reef into a smooth 8-bit picture the GPU can
+//! filter, twice the grid each way in a film and the grid's own size live
+//! (`FILM_FIELD_SCALE`, `coral_field.glsl`), and
+//! the scene (`coral.glsl`) flies a camera over it, repeating, as a lit
+//! relief.
 //!
 //! [`Rhythm`] decides, once a frame, how the music grows it: how many
 //! steps (busy music grows faster, a stop nearly freezes it), the feed and
 //! kill rates (the bass moves them from spots through coral to a maze), a
-//! blob seeded where each kick lands, a line drawn by the lead melody, and
-//! the drop, which bursts rings of new growth out across the whole reef
-//! in a flash, which the reaction turns into its own pattern over the
-//! next second or two. The lab (`apps/tv/visuals-lab/coral.ts`) makes the same
-//! moves; keep the two in step.
+//! blob seeded where each kick lands, a trail behind the melody's light
+//! (placed by the shader, where the camera looks), and the drop, which
+//! bursts rings of new growth out across the whole reef, which the
+//! reaction turns into its own pattern over the next second or two (the
+//! shader bursts them on a build's landing too). The lab
+//! (`apps/tv/visuals-lab/coral.ts`) makes the same moves; keep the two in
+//! step.
 
 use glow::HasContext;
 
-use super::gpu::{FULLSCREEN, Gl, Program, Target, begin_pass, bind_texture, fullscreen, set_vec4};
+use super::gpu::{
+    FULLSCREEN, Gl, Program, Target, begin_pass, bind_texture, fullscreen, set_f32, set_vec4,
+};
 use super::music::Music;
 use super::particles::{self, Prepare, STATE_UNIT, STATE2_UNIT, State};
 
 /// The grid's height in texels; its width follows the screen's shape.
 const GRID_HEIGHT: i32 = 144;
+/// How many times the grid each way the reef's smooth picture is in a
+/// film, for close-ups without facets. Live it is the grid's own size,
+/// since the TV's GPU can't spare four times the reads: only a film's
+/// `coral_field.glsl` asks for `uCoralFieldScale`, which is how this
+/// tells the two apart.
+const FILM_FIELD_SCALE: i32 = 2;
+/// Steps the first frame takes, so the reef is grown thick from the start.
+const WARMUP_STEPS: u32 = 48;
 /// Steps a frame at 60 frames a second, calm to wild, and the most any
 /// frame takes. Each step reads the whole grid five times: with four at
 /// the most, the scene costs about what Terrain does (the lab's bench).
@@ -34,9 +49,9 @@ const MOST_STEPS: u32 = 4;
 /// The kick and drop envelopes jump this much on a new hit, a new drop.
 const KICK_RISE: f32 = 0.2;
 const DROP_RISE: f32 = 0.3;
-/// A drop: how bright its flash lights the reef, the seconds it takes to
-/// fade by two thirds, and how much faster the reef runs at first, so
-/// the burst reorganizes while the drop is still hitting.
+/// A drop: how hard it hits the reef, the seconds that takes to fade by
+/// two thirds, and how much faster the reef runs at first, so the burst
+/// reorganizes while the drop is still hitting.
 const FLASH: f32 = 0.75;
 const FLASH_FADE: f32 = 0.35;
 const REGROW: f32 = 1.0;
@@ -70,18 +85,19 @@ pub fn feed_kill(pattern: f32) -> (f32, f32) {
 pub struct Cues {
     /// Steps to run this frame.
     pub steps: u32,
-    /// Feed, kill, how fast the reaction runs, and nothing (`uCoralFeed`).
+    /// Feed, kill, how fast the reaction runs, and nothing (`uCoralFeed`;
+    /// its last is set to 1 on each frame's first step).
     pub feed: [f32; 4],
-    /// A blob to seed in the first step: x, y, radius in texels, how much
-    /// (`uCoralBlob`).
+    /// A blob to seed in the first step: x, y in texels from the grid's
+    /// middle (the shader puts that where the camera looks), radius in
+    /// texels, how much (`uCoralBlob`).
     pub blob: [f32; 4],
-    /// A line to seed in the first step, in texels (`uCoralLine`).
-    pub line: [f32; 4],
-    /// The line's strength and radius, 1 for a drop's burst of rings
-    /// across the whole reef, and 1 to start over (`uCoralInk`).
+    /// How much the melody's light seeds and its radius in texels, 1 for
+    /// a drop's burst of rings across the whole reef, and 1 to start over
+    /// (`uCoralInk`).
     pub ink: [f32; 4],
-    /// The growing edge's glow, how bright a drop's flash lights the
-    /// reef, and the grid's size (`uCoralLook`).
+    /// The growing edge's glow, how hard a drop hits the reef, and the
+    /// grid's size (`uCoralLook`).
     pub look: [f32; 4],
 }
 
@@ -98,8 +114,6 @@ pub struct Rhythm {
     energy: f32,
     kicks: u32,
     dropped: Option<f32>,
-    /// Where the melody's line was last frame.
-    pen: Option<[f32; 2]>,
     /// Steps owed: a fraction carried to the next frame.
     owed: f32,
     fresh: bool,
@@ -117,7 +131,6 @@ impl Rhythm {
             energy: 0.4,
             kicks: 0,
             dropped: None,
-            pen: None,
             owed: 0.0,
             fresh: true,
         }
@@ -153,10 +166,12 @@ impl Rhythm {
         let steps = (self.owed.floor() as u32).min(MOST_STEPS);
         self.owed = (self.owed - steps as f32).min(1.0);
 
-        // The bass picks the pattern.
-        let (feed, kill) = feed_kill(0.15 + 0.8 * self.bass);
+        // The bass picks the pattern, from coral (thick even in a quiet
+        // song) to a maze.
+        let (feed, kill) = feed_kill(0.35 + 0.6 * self.bass);
 
-        // A blob where each kick lands: round a spiral, so the reef fills.
+        // A blob where each kick lands: round a spiral about where the
+        // camera looks, so the reef in sight fills.
         let rise = music.kick - self.last_kick;
         self.last_kick = music.kick;
         let mut blob = [0.0; 4];
@@ -164,25 +179,16 @@ impl Rhythm {
             let n = self.kicks as f32;
             self.kicks = self.kicks.wrapping_add(1);
             let angle = n * 2.399_963 + self.seed * std::f32::consts::TAU;
-            let reach = (0.12 + 0.3 * (n * 0.618_034).fract()) * tall;
+            let reach = (0.04 + 0.22 * (n * 0.618_034).fract()) * tall;
             blob = [
-                wide * 0.5 + angle.cos() * reach * 1.6,
-                tall * 0.5 + angle.sin() * reach,
+                angle.cos() * reach * 1.4,
+                angle.sin() * reach,
                 2.5 + 3.0 * rise,
                 1.0,
             ];
         }
 
-        // The lead melody draws a line, left to right, as high as it sings.
-        let pen = [
-            ((time * 0.035 + self.seed).fract()) * wide,
-            (0.2 + 0.6 * parts.melody) * tall,
-        ];
-        let from = match self.pen {
-            Some(last) if (last[0] - pen[0]).abs() < wide * 0.5 => last,
-            _ => pen,
-        };
-        self.pen = Some(pen);
+        // The lead melody's light leaves a trail of growth.
         let drawing = smoothstep(0.25, 0.6, parts.lead);
 
         // A drop: a burst of rings across the whole reef, in a flash.
@@ -198,12 +204,16 @@ impl Rhythm {
         let reset: f32 = if self.fresh { 1.0 } else { 0.0 };
         self.fresh = false;
         Cues {
-            // Starting over, and a burst, take a step of their own.
-            steps: steps.max(reset.max(burst) as u32),
+            // Starting over grows the reef thick at once; a burst takes a
+            // step of its own.
+            steps: if reset > 0.5 {
+                WARMUP_STEPS
+            } else {
+                steps.max(burst as u32)
+            },
             feed: [feed, kill, RATE, 0.0],
             blob,
-            line: [from[0], from[1], pen[0], pen[1]],
-            ink: [drawing, 1.3, burst, reset],
+            ink: [drawing, 1.6, burst, reset],
             look: [
                 0.5 + 1.6 * music.kick * (0.4 + 0.6 * music.energy) + 0.6 * music.drop,
                 white,
@@ -251,11 +261,16 @@ impl Coral {
                 &fragment(include_str!("shaders/coral_field.glsl")),
             );
             let (wide, tall) = grid(16.0 / 9.0);
+            let film = picture.as_ref().is_some_and(|picture| {
+                gl.get_uniform_location(picture.program, "uCoralFieldScale")
+                    .is_some()
+            });
+            let scale = if film { FILM_FIELD_SCALE } else { 1 };
             let made = (
                 picture,
                 State::new(gl, wide, tall, glow::RG32UI),
                 State::new(gl, wide, tall, glow::RG32UI),
-                super::gpu::target(gl, wide, tall),
+                super::gpu::target(gl, wide * scale, tall * scale),
             );
             let (Some(picture), Some(a), Some(b), Some(field)) = made else {
                 let (picture, a, b, field) = made;
@@ -272,6 +287,11 @@ impl Coral {
                 }
                 return None;
             };
+            // The reef repeats: the scene reads its picture past the edges.
+            gl.bind_texture(glow::TEXTURE_2D, Some(field.texture));
+            for name in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, name, glow::REPEAT as i32);
+            }
             Some(Self {
                 states: [a, b],
                 field,
@@ -309,7 +329,6 @@ impl Coral {
             // The music and the inputs stay set on the program through
             // every step; only what is seeded changes.
             prepare(program);
-            set_vec4(gl, program, "uCoralFeed", cues.feed);
             for step in 0..cues.steps {
                 let [now, next] = &self.states;
                 next.begin(gl);
@@ -318,8 +337,10 @@ impl Coral {
                     // The seeds go in once; after the first step, nothing.
                     let first = step == 0;
                     let pick = |values: [f32; 4]| if first { values } else { [0.0; 4] };
+                    let [feed, kill, rate, _] = cues.feed;
+                    let first_step = if first { 1.0 } else { 0.0 };
+                    set_vec4(gl, program, "uCoralFeed", [feed, kill, rate, first_step]);
                     set_vec4(gl, program, "uCoralBlob", pick(cues.blob));
-                    set_vec4(gl, program, "uCoralLine", pick(cues.line));
                     set_vec4(gl, program, "uCoralInk", pick(cues.ink));
                 }
                 fullscreen(gl);
@@ -329,6 +350,7 @@ impl Coral {
             let program = &self.picture;
             begin_pass(gl, &self.field);
             gl.use_program(Some(program.program));
+            set_f32(gl, program, "uCoralFieldScale", FILM_FIELD_SCALE as f32);
             bind_texture(gl, program, "uState", STATE_UNIT, self.states[0].texture);
             fullscreen(gl);
         }
@@ -419,7 +441,8 @@ mod tests {
         let mut rhythm = Rhythm::new(0.4, grid(16.0 / 9.0));
         let first = rhythm.step(&music(0.0));
         assert_eq!(first.ink[3], 1.0);
-        assert!(first.steps >= 1);
+        // Grown thick at once.
+        assert_eq!(first.steps, WARMUP_STEPS);
         let mut calm = 0;
         for frame in 1..121 {
             let cues = rhythm.step(&music(frame as f32 / 60.0));
@@ -459,11 +482,11 @@ mod tests {
                 seeds.push(cues.blob);
             }
         }
-        // A kick on each beat.
+        // A kick on each beat, near the middle (where the camera looks).
         assert_eq!(seeds.len(), 16);
         for seed in &seeds {
-            assert!((0.0..wide as f32).contains(&seed[0]), "{seed:?}");
-            assert!((0.0..tall as f32).contains(&seed[1]), "{seed:?}");
+            assert!(seed[0].abs() < wide as f32 * 0.5, "{seed:?}");
+            assert!(seed[1].abs() < tall as f32 * 0.5, "{seed:?}");
         }
         // Each lands somewhere new.
         assert!(seeds.windows(2).all(|pair| pair[0][..2] != pair[1][..2]));

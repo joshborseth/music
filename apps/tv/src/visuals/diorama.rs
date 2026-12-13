@@ -9,25 +9,82 @@ use std::f32::consts::TAU;
 use super::look::COVER_SIDE;
 use super::music::Music;
 
-/// The relief's grid (`diorama.vert`): squares across and down, over the
-/// cover and past its edges.
-const COLUMNS: i32 = 66 + 2 * 32;
-const ROWS: i32 = 66 + 2 * 12;
-/// Whole, it is drawn as a triangle strip a row, joined by empty
-/// triangles; shattering, as two triangles a square, three points each.
-const STRIP_POINTS: i32 = ROWS * (2 * (COLUMNS + 1) + 2) - 2;
-const SHARD_POINTS: i32 = COLUMNS * ROWS * 6;
+/// The relief's grid (`diorama.vert`): squares across the cover itself and
+/// past each of its edges, across and down; a film's is denser (`FILM`).
+/// The TV's keeps its vertices few: the Mali shades each one, and writes
+/// every point's outputs to memory for its tiler to read back.
+const LIVE_GRID: Grid = Grid {
+    inner: 66,
+    outer: [32, 12],
+    coarse: 2,
+};
+const FILM_GRID: Grid = Grid {
+    inner: 100,
+    outer: [40, 16],
+    coarse: 1,
+};
 
-/// How to draw the relief with the shatter at `shatter` (`Shatter::now`):
-/// the primitive and the points, as `diorama.vert` reads them. Only a
-/// shattering relief leaves gaps for the backdrop to show through.
-pub fn relief_draw(shatter: [f32; 2]) -> (u32, i32) {
-    if shatter[1] > 0.0 {
-        (glow::TRIANGLES, SHARD_POINTS)
-    } else {
-        (glow::TRIANGLE_STRIP, STRIP_POINTS)
+struct Grid {
+    inner: i32,
+    outer: [i32; 2],
+    /// Shards are cut from squares this many of the grid's on a side
+    /// (`COARSE`): the TV's from larger ones, a quarter of the points.
+    coarse: i32,
+}
+
+impl Grid {
+    const fn columns(&self) -> i32 {
+        self.inner + 2 * self.outer[0]
+    }
+    const fn rows(&self) -> i32 {
+        self.inner + 2 * self.outer[1]
+    }
+    /// Whole, it is drawn as a triangle strip a row, joined by empty
+    /// triangles; shattering, as two triangles a square, three points each.
+    const fn strip_points(&self) -> i32 {
+        self.rows() * (2 * (self.columns() + 1) + 2) - 2
+    }
+    const fn shard_points(&self) -> i32 {
+        (self.columns() / self.coarse) * (self.rows() / self.coarse) * 6
     }
 }
+
+/// How to draw the relief with the shatter at `shatter` (`Shatter::now`),
+/// for a film (`film`) or the TV: the primitive and the points, as
+/// `diorama.vert` reads them. Only a shattering relief leaves gaps between
+/// its pieces.
+pub fn relief_draw(shatter: [f32; 2], film: bool) -> (u32, i32) {
+    let grid = if film { &FILM_GRID } else { &LIVE_GRID };
+    if shatter[1] > 0.0 {
+        (glow::TRIANGLES, grid.shard_points())
+    } else {
+        (glow::TRIANGLE_STRIP, grid.strip_points())
+    }
+}
+/// The cover's tone (`uDioramaCover`), from five of its pixels: the middle
+/// and the four points halfway to its corners. How much to open up for a
+/// dark cover (a bright one keeps its light, a black one opens up by less
+/// than half again), and how black-and-white it is (only such a cover's
+/// greys are metal, a chrome mask; a colored cover's greys, a backlit
+/// figure against the sky, keep its hue). Worked out once a frame here,
+/// not at each of the relief's points; the lab's `coverTone` is its twin.
+pub fn cover_tone(rgba: &[u8]) -> [f32; 2] {
+    let side = COVER_SIDE;
+    if rgba.len() < side * side * 4 {
+        return [1.0, 0.0];
+    }
+    let mut light = 0.0;
+    let mut chroma = 0.0;
+    for (x, y) in [(2, 2), (1, 1), (3, 1), (1, 3), (3, 3)] {
+        let at = (y * side / 4 * side + x * side / 4) * 4;
+        let [r, g, b] = [0, 1, 2].map(|i| f32::from(rgba[at + i]) / 255.0);
+        light += 0.3 * r + 0.55 * g + 0.15 * b;
+        chroma += r.max(g).max(b) - r.min(g).min(b);
+    }
+    let exposure = (0.3 / (light / 5.0).max(0.05)).clamp(1.0, 1.4);
+    [exposure, 1.0 - smoothstep(0.08, 0.22, chroma / 5.0)]
+}
+
 /// How far the nearest part of the cover stands out (`RELIEF`), the cover
 /// being 2 across.
 const RELIEF: f32 = 0.62;
@@ -114,21 +171,36 @@ fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The shatter on a drop: when the last one landed, and how hard.
+/// The shatter on a drop or a big landing: when the last one landed, and
+/// how hard; and the seconds since the latest landing a frame ago.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Shatter {
     landed: Option<(f32, f32)>,
+    since: f32,
 }
+
+/// A landing at least this big (`Cues::landed`) shatters the picture too,
+/// though no drop comes with it: a hip-hop song's beat coming back in.
+const LANDING_SHATTERS: f32 = 0.45;
 
 impl Shatter {
     /// Note this frame's music: a drop landing while Diorama shows alone
     /// (`alone`) starts a shatter, as hard as the drop (a calm song's
-    /// barely loosens the picture). A drop that changes the scene is the
+    /// barely loosens the picture); so does a big landing of the song's
+    /// choreography, a little softer. One that changes the scene is the
     /// change's to shatter: Diorama coming in on it starts whole, and one
     /// leaving is frozen.
     pub fn hear(&mut self, music: &Music, alone: bool) {
-        if music.drop_landed && alone {
+        let cue = &music.parts.cue;
+        let landing = cue.since < self.since && cue.since < 0.25 && cue.landed >= LANDING_SHATTERS;
+        self.since = cue.since;
+        if !alone {
+            return;
+        }
+        if music.drop_landed {
             self.landed = Some((music.beats, music.drop.clamp(0.0, 1.0)));
+        } else if landing && self.now(music)[1] == 0.0 {
+            self.landed = Some((music.beats, 0.85 * cue.landed.clamp(0.0, 1.0)));
         }
     }
 
@@ -181,7 +253,7 @@ impl Camera {
         ];
         let toward = 0.15 + 0.7 * tension;
         let at = [0, 1, 2].map(|axis| home[axis] + (subject[axis] - home[axis]) * toward);
-        let distance = 2.25 * (1.0 - 0.07 * hit) - 0.9 * tension * tension.sqrt();
+        let distance = 2.25 * (1.0 - 0.07 * hit) - 0.65 * tension * tension.sqrt();
         let eye = [
             at[0] + distance * yaw.sin() * pitch.cos(),
             at[1] + distance * pitch.sin(),
@@ -323,6 +395,30 @@ mod tests {
     }
 
     #[test]
+    fn a_big_landing_shatters_it_too() {
+        let mut shatter = Shatter::default();
+        let mut music = music_at(40.0);
+        music.parts.cue.since = 3.0;
+        music.parts.cue.landed = 0.8;
+        shatter.hear(&music, true);
+        assert_eq!(shatter.now(&music), [0.0, 0.0]);
+        // The landing: the seconds since it start again.
+        music.parts.cue.since = 0.01;
+        shatter.hear(&music, true);
+        let [through, strength] = shatter.now(&music);
+        assert_eq!(through, 0.0);
+        assert!((strength - 0.68).abs() < 1e-4);
+        // A small one doesn't.
+        let mut quiet = Shatter::default();
+        music.parts.cue.since = 3.0;
+        music.parts.cue.landed = 0.2;
+        quiet.hear(&music, true);
+        music.parts.cue.since = 0.01;
+        quiet.hear(&music, true);
+        assert_eq!(quiet.now(&music), [0.0, 0.0]);
+    }
+
+    #[test]
     fn the_camera_frames_the_cover_and_closes_in_as_a_drop_builds() {
         let focus = [0.7, 0.6, 0.9];
         let mut music = music_at(0.0);
@@ -343,7 +439,8 @@ mod tests {
             let [x, y, z, _] = camera.eye;
             ((x - subject[0]).powi(2) + (y - subject[1]).powi(2) + (z - subject[2]).powi(2)).sqrt()
         };
-        assert!(distance(&built) < distance(&calm) - 0.6);
+        // (diorama.vert tightens the shot on top of this.)
+        assert!(distance(&built) < distance(&calm) - 0.4);
         // And the subject sits near the middle of the picture.
         let seen = project(&built.view, subject);
         assert!((seen[0] / seen[3]).abs() < 0.2 && (seen[1] / seen[3]).abs() < 0.2);

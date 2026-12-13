@@ -1,9 +1,9 @@
-// SKYLINE (lights): additive 3D lights drawn over the depth-buffered city:
+// SKYLINE (lights): 3D lights laid by alpha over the depth-buffered city:
 // 1. BEAMS (10): volumetric sky searchlights sweeping on hats & crossing on snares.
 // 2. BEACONS (ROWS * 2 * SIDE): kick-triggered cover-colored roof beacons & spire strobes.
 // 3. LAMPS (2 * ROWS): avenue streetlamps strobing sequentially down the boulevard on hats.
-// 4. MELODY (48): thick, mitered, banking 3D sky-ribbon floating down the center
-//    canyon at 1/3 frame height, rising & curving cleanly with uMelody / uLead.
+// 4. MELODY (48): a round glass rod of the melody beside the avenue, below
+//    the eye, rising and curving with uMelody / uLead.
 
 const int BEAMS = 10;
 
@@ -49,18 +49,17 @@ highp vec3 melodyCurve(float s, Cam c, out float noteOut, out float leadOut) {
   noteOut = mix(uMelody, noteOut, smoothstep(0.0, 0.14, s));
   leadOut = mix(smoothstep(0.1, 0.5, uLead), leadOut, smoothstep(0.0, 0.14, s));
 
-  // Close in front of the camera, so the notes swing it up and down a
-  // good part of the screen: the line coming is drawn toward you.
-  // Down the whole avenue toward the camera, below its eye, at a height
-  // above the road that follows the pitch: the line coming in rides in.
-  highp float dz = 1.6 + s * 12.0;
-  highp float sway = (0.1 + 0.08 * leadOut) * sin(s * PI * 2.2 + float(uBeats) * 0.38 + uSeed * 6.0) * smoothstep(0.0, 0.25, s);
-  highp float y = 0.3 + (0.15 + 0.85 * noteOut) * min(c.pos.y, 1.3) * (0.6 + 0.3 * leadOut);
-  // Always below the camera's eye, so a low camera never flies into it.
-  y = max(min(y + 0.25, c.pos.y * 0.88), 0.4);
-  // Off to one side of the avenue, so it is seen across, not end on,
-  // and its rise and fall reads against the towers.
-  return vec3(c.pos.x * 0.3 + 0.36 + sway * 0.6, y, c.pos.z + dz);
+  // Down the avenue ahead, a beat a unit, as the camera flies, so the
+  // notes coming ride in toward it fixed in the street, not on the
+  // lens: its side and its sway are the street's, its height the pitch.
+  highp float dz = 1.0 + s * 11.0;
+  highp float wz = c.pos.z + dz;
+  highp float sway = (0.12 + 0.08 * leadOut) * sin(float(wz) * 0.9 + uSeed * 6.0);
+  highp float y = 0.18 + 0.55 * noteOut * (0.7 + 0.3 * leadOut);
+  // Well below the camera's eye: at eye height a line down the street
+  // lies along the horizon and reads as a flat bar across the screen.
+  y = clamp(y, 0.12, c.pos.y * 0.55);
+  return vec3(0.3 + sway, y, wz);
 }
 
 void main() {
@@ -69,6 +68,23 @@ void main() {
   vec2 q = quadCorner(corner);
   Cam c = camera();
   highp float camRow = floor(c.pos.z / LOT);
+
+  // For the beat after a landing the first beam is the landing's ring
+  // instead: a hoop of the cover's near-white over the whole screen, in
+  // front of everything, opening out from the middle (`skyline_lights.frag`).
+  if (id == 0) {
+    float beat = clamp(uBeatSeconds, 0.25, 1.2);
+    if (max(uCueLanded, uDrop) > 0.05 && uCueSince < 0.8 * beat) {
+      vec2 p = vec2(q.x * 2.0 - 1.0, q.y);
+      gl_Position = vec4(p, -0.99, 1.0);
+      vQuad = p * vec2(uRes.x / uRes.y, 1.0);
+      vColor = uColorHot * (1.0 - uStop);
+      vAltColor = vec3(uCueSince / beat);
+      vKind = 3.0;
+      vRibZ = 0.0;
+      return;
+    }
+  }
 
   if (id < BEAMS) {
     float i = float(id);
@@ -129,36 +145,9 @@ void main() {
 
   int towers = ROWS * 2 * SIDE;
   if (id >= BEAMS + towers + LAMPS) {
-    // BOLD 3D MITERED MELODY SKY-RIBBON floating down the avenue!
-    // The last few of the ribbon's quads are posts holding the tube up off
-    // the road, so its height reads.
+    // The melody: a round glass rod beside the avenue, on nothing.
     int j = id - BEAMS - towers - LAMPS;
-    const int POSTS = 8;
-    const int TUBE = MELODY - POSTS;
-    if (j >= TUBE) {
-      float sp = (float(j - TUBE) + fract(-float(uBeats) * 0.25)) / float(POSTS) * 0.8;
-      float pn, pl;
-      highp vec3 top = melodyCurve(sp, c, pn, pl);
-      highp vec3 foot = vec3(top.x, 0.0, top.z);
-      highp vec4 pt = project(c, top);
-      highp vec4 pf = project(c, foot);
-      if (pt.w < NEAR_PLANE || pf.w < NEAR_PLANE) {
-        hide();
-        return;
-      }
-      highp float aspect = uRes.x / uRes.y;
-      highp vec2 along = (pt.xy / pt.w - pf.xy / pf.w) * vec2(aspect, 1.0);
-      highp vec2 n = normalize(vec2(-along.y, along.x) + 1e-6);
-      highp float halfW = max(0.012 * focal() / pt.w, pixels(2.0));
-      gl_Position = offsetClip(q.x < 0.5 ? pf : pt, n * q.y * halfW);
-      vQuad = q;
-      float fadeP = (1.0 - fogAt(pt.w, c.pos.y)) * (1.0 - 0.6 * sp) * (1.0 - uStop);
-      vColor = uColorA * 0.9 * fadeP;
-      vAltColor = uColorA * 1.3 * fadeP;
-      vKind = 2.0;
-      vRibZ = 0.0;
-      return;
-    }
+    const int TUBE = MELODY;
     float s0 = float(j) / float(TUBE);
     float s1 = float(j + 1) / float(TUBE);
     float ds = 0.5 / float(TUBE);
@@ -188,7 +177,7 @@ void main() {
     float sCur = q.x < 0.5 ? s0 : s1;
     float note = q.x < 0.5 ? note0 : note1;
     float lead = q.x < 0.5 ? lead0 : lead1;
-    highp float half_ = max((0.04 + 0.02 * lead) * focal() / centerP.w, pixels(4.0));
+    highp float half_ = clamp((0.05 + 0.02 * lead) * focal() / centerP.w, pixels(4.0), pixels(16.0));
 
     gl_Position = offsetClip(centerP, n * q.y * half_);
     vQuad = q;
@@ -200,7 +189,8 @@ void main() {
     // Dimmer with distance, so the far end never piles up at the
     // vanishing point.
     fade *= 1.0 - 0.75 * smoothstep(0.1, 0.8, sCur);
-    float energy = (0.5 + 0.4 * lead + 0.3 * note) * fade;
+    // A bright bead on the note sounding now, at the tube's near end.
+    float energy = (0.5 + 0.4 * lead + 0.3 * note) * fade * (1.0 + 1.5 * exp(-sCur * 25.0));
     vColor = uColorA * energy;
     vAltColor = uColorA * (energy * 1.6);
     vKind = 2.0;

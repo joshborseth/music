@@ -1,8 +1,10 @@
 /*
  * The Coral scene, as the TV runs it (`apps/tv/src/visuals/coral.rs`):
- * Gray-Scott on a small grid in an integer texture (RG32UI), several steps
- * a frame, turned into a filtered picture the scene lights. `rhythm`
- * matches `coral.rs`'s `Rhythm`; keep the two in step.
+ * Gray-Scott on a small grid in an integer texture (RG32UI) that wraps
+ * round, several steps a frame, turned into a smooth filtered picture,
+ * twice the grid each way in a film (its own size live), that the scene
+ * flies over. `rhythm` matches `coral.rs`'s `Rhythm`; keep the two in
+ * step.
  */
 
 import {
@@ -18,13 +20,16 @@ import {
   bindUnit,
   fullscreenVertex,
   makeState,
+  setFloat,
   setVec4,
   stateSource,
 } from './particles'
+import { quality } from './quality.ts'
 
 type Vec4 = [number, number, number, number]
 
 const GRID_HEIGHT = 144
+const WARMUP_STEPS = 48
 const CALM_STEPS = 1.5
 const WILD_STEPS = 4
 const MOST_STEPS = 4
@@ -62,7 +67,6 @@ export interface CoralCues {
   readonly steps: number
   readonly feed: Vec4
   readonly blob: Vec4
-  readonly line: Vec4
   readonly ink: Vec4
   readonly look: Vec4
 }
@@ -76,7 +80,6 @@ export const rhythm = (seed: number, [wide, tall]: [number, number]) => {
   let energy = 0.4
   let kicks = 0
   let dropped: number | null = null
-  let pen: [number, number] | null = null
   let owed = 0
   let fresh = true
   return (music: SimMusic): CoralCues => {
@@ -100,7 +103,7 @@ export const rhythm = (seed: number, [wide, tall]: [number, number]) => {
     const steps = Math.min(MOST_STEPS, Math.floor(owed))
     owed = Math.min(1, owed - steps)
 
-    const [feed, kill] = feedKill(0.15 + 0.8 * bass)
+    const [feed, kill] = feedKill(0.35 + 0.6 * bass)
 
     const rise = music.kick - lastKick
     lastKick = music.kick
@@ -110,23 +113,15 @@ export const rhythm = (seed: number, [wide, tall]: [number, number]) => {
       kicks++
       const angle = n * 2.399963 + seed * 2 * Math.PI
       const reach =
-        (0.12 + 0.3 * (n * 0.618034 - Math.floor(n * 0.618034))) * tall
+        (0.04 + 0.22 * (n * 0.618034 - Math.floor(n * 0.618034))) * tall
       blob = [
-        wide * 0.5 + Math.cos(angle) * reach * 1.6,
-        tall * 0.5 + Math.sin(angle) * reach,
+        Math.cos(angle) * reach * 1.4,
+        Math.sin(angle) * reach,
         2.5 + 3 * rise,
         1,
       ]
     }
 
-    const x = time * 0.035 + seed
-    const nextPen: [number, number] = [
-      (x - Math.floor(x)) * wide,
-      (0.2 + 0.6 * parts.melody) * tall,
-    ]
-    const from =
-      pen !== null && Math.abs(pen[0] - nextPen[0]) < wide * 0.5 ? pen : nextPen
-    pen = nextPen
     const drawing = smoothstep(0.25, 0.6, parts.lead)
 
     let burst = 0
@@ -141,11 +136,10 @@ export const rhythm = (seed: number, [wide, tall]: [number, number]) => {
     const reset = fresh ? 1 : 0
     fresh = false
     return {
-      steps: Math.max(steps, reset, burst),
+      steps: reset > 0 ? WARMUP_STEPS : Math.max(steps, burst),
       feed: [feed, kill, RATE, 0],
       blob,
-      line: [from[0], from[1], nextPen[0], nextPen[1]],
-      ink: [drawing, 1.3, burst, reset],
+      ink: [drawing, 1.6, burst, reset],
       look: [
         0.5 + 1.6 * music.kick * (0.4 + 0.6 * music.energy) + 0.6 * music.drop,
         white,
@@ -176,7 +170,17 @@ export const makeCoral = (tools: SimTools): Sim => {
   )
   const a = makeState(gl, wide, tall, 'rg')
   const b = makeState(gl, wide, tall, 'rg')
-  const field: LabTarget = tools.makeTarget(wide, tall)
+  // Twice the grid each way in a film, the grid's own size live
+  // (`field_scale` in coral.rs).
+  const fieldScale = quality.film ? 2 : 1
+  const field: LabTarget = tools.makeTarget(
+    wide * fieldScale,
+    tall * fieldScale,
+  )
+  // The reef repeats: the scene reads its picture past the edges.
+  gl.bindTexture(gl.TEXTURE_2D, field.texture)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT)
   const ready = step !== null && picture !== null && a !== null && b !== null
   let states: [State | null, State | null] = [a, b]
   let moves = rhythm(0, [wide, tall])
@@ -194,7 +198,6 @@ export const makeCoral = (tools: SimTools): Sim => {
       look = cues.look
       gl.useProgram(step.program)
       prepare(step)
-      setVec4(gl, step, 'uCoralFeed', cues.feed)
       for (let i = 0; i < cues.steps; i++) {
         const [now, next] = states
         if (now === null || next === null) return
@@ -202,8 +205,9 @@ export const makeCoral = (tools: SimTools): Sim => {
         bindUnit(gl, step, 'uState', STATE_UNIT, now.texture)
         if (i < 2) {
           const pick = (values: Vec4): Vec4 => (i === 0 ? values : [0, 0, 0, 0])
+          const [feed, kill, rate] = cues.feed
+          setVec4(gl, step, 'uCoralFeed', [feed, kill, rate, i === 0 ? 1 : 0])
           setVec4(gl, step, 'uCoralBlob', pick(cues.blob))
-          setVec4(gl, step, 'uCoralLine', pick(cues.line))
           setVec4(gl, step, 'uCoralInk', pick(cues.ink))
         }
         gl.drawArrays(gl.TRIANGLES, 0, 3)
@@ -213,6 +217,7 @@ export const makeCoral = (tools: SimTools): Sim => {
       gl.viewport(0, 0, field.width, field.height)
       gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0])
       gl.useProgram(picture.program)
+      setFloat(gl, picture, 'uCoralFieldScale', fieldScale)
       bindUnit(gl, picture, 'uState', STATE_UNIT, states[0]?.texture ?? null)
       gl.drawArrays(gl.TRIANGLES, 0, 3)
     },

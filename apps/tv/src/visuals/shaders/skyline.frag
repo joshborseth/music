@@ -12,6 +12,8 @@ flat in float vLand;
 flat in float vDz;
 flat in float vSideSign;
 in vec2 vFace;
+in float vWz;
+in float vWy;
 in float vFog;
 
 float windowCover(float x, float width, float a, float b) {
@@ -28,6 +30,9 @@ void main() {
   vec3 color;
   float kick = max(uHit, uKick * (0.45 + 0.55 * uIntensity));
   float neutral = 1.0 - smoothstep(0.03, 0.15, peakOf3(uColorE) - min(uColorE.r, min(uColorE.g, uColorE.b)));
+  // A sunlit cover (its anchor a light blue), as `daySky` in `skyline.glsl`.
+  float day = smoothstep(0.15, 0.35, uColorA.b - uColorA.r) * smoothstep(0.35, 0.55, peakOf3(uColorA))
+    * (1.0 - neutral);
 
   if (kind < 1.5) {
     // True 3D directional lighting from the moon/sky direction + vertical AO.
@@ -40,6 +45,11 @@ void main() {
 
     // Rich dark brushed steel / obsidian / cover-toned wall (never washed-out pastel!).
     vec3 baseWall = mix(uColorDeep * 0.55 + uColorC * 0.14, uColorDeep * 0.52 + uColorE * 0.16, neutral);
+    // Under a day sky the faces are slate steel, the cover's deep tone
+    // drained toward its own grey, so the blue is left to the sky and the
+    // windows.
+    vec3 slate = mix(vec3(dot(uColorC, vec3(0.3, 0.6, 0.1))), uColorC, 0.3) * 0.75;
+    baseWall = mix(baseWall, slate, day);
     vec3 wall = baseWall * diff * ao;
     // Crisp metallic sheen near top of sunlit faces.
     wall += uColorD * 0.12 * max(dot(N, L), 0.0) * smoothstep(0.35, 1.0, heightFrac);
@@ -91,6 +101,9 @@ void main() {
     // cream never reads khaki; then capped so panes stay crisp.
     light *= clamp(0.8 / max(peakOf3(light), 0.01), 1.0, 1.8);
     light *= 0.85 / max(0.85, peakOf3(light));
+    // Under a day sky the windows burn less, or their glow washes every
+    // face pale and leaves each pane in a dark frame.
+    light *= 1.0 - 0.35 * day;
     color = wall + light * glowing;
 
     // Cover artwork billboard on select tall tower shafts (capped below bloom knee!).
@@ -120,11 +133,14 @@ void main() {
     // Snare: every roof's sign flares; hats: every other tower's cap
     // strobes hard on and off.
     float hatOn = step(0.3, uHat) * step(0.5, fract(vBox.w * 13.7));
-    color += capColor * (1.05 * roofCap + 0.45 * signGlow)
-      + capColor * (roofCap + 2.0 * signGlow) * 1.2 * smoothstep(0.22, 0.6, uSnare)
-      + capColor * roofCap * 1.6 * hatOn;
+    // Laid over the face rather than added, so an emerald cap on a crimson
+    // face stays emerald instead of mixing to a third hue.
     float corner = min(vFace.x, vBox.x - vFace.x);
-    color += capColor * 0.42 * exp(-corner * 85.0);
+    vec3 caps = capColor * (1.05 * roofCap + 0.45 * signGlow)
+      + capColor * (roofCap + 2.0 * signGlow) * 1.2 * smoothstep(0.22, 0.6, uSnare)
+      + capColor * roofCap * 1.6 * hatOn
+      + capColor * 0.42 * exp(-corner * 85.0);
+    color = color * (1.0 - clamp(peakOf3(caps), 0.0, 1.0)) + caps;
   } else {
     // 3D Rooftop: dark architectural deck catching moonlight + sharp `uColorHot` parapet edge.
     float edge = min(min(vFace.x, vBox.x - vFace.x), min(vFace.y, vBox.y - vFace.y));
@@ -134,6 +150,29 @@ void main() {
     color = roofBase + capColor * (1.05 * border + 0.25 * exp(-edge * 45.0));
   }
 
-  color = mix(color, vFogColor, vFog);
+  // The landing's ring: a wall of the cover's lightest colour (`uColorHot`,
+  // its own near-white) sweeping out across every tower face from the
+  // camera over the beat after it, so it shows on faces of any hue.
+  {
+    float beat = clamp(uBeatSeconds, 0.25, 1.2);
+    float landed = step(0.05, max(uCueLanded, uDrop)) * step(uCueSince, 2.0 * beat);
+    float ringAt = 2.5 + uCueSince / beat * 10.0;
+    // A low hoop around the camera, as high as a first floor, so with
+    // its arc across the road it reads as one ring.
+    float band = (1.0 - smoothstep(0.25, 0.35, abs(vWz - ringAt))) * landed * exp(-0.7 * uCueSince / beat)
+      * (1.0 - smoothstep(0.9, 1.1, vWy));
+    vec3 wall = uColorHot * 1.1 * band;
+    color = color * (1.0 - clamp(peakOf3(wall), 0.0, 1.0)) + wall;
+  }
+  // Distance haze, as `hazeOver` in `skyline.glsl`: a lit window dims in
+  // its own hue rather than blending into the blue haze.
+  // (Not under a day sky, whose haze is lighter than the windows: there
+  // a window kept out of it would sit in a dark ring on a hazed face.)
+  float hazeLit = smoothstep(0.03, 0.15, peakOf3(color)) * (1.0 - day);
+  // A day sky's haze is thinner, or it washes the near faces out.
+  float fog = vFog * (1.0 - 0.55 * day);
+  color = mix(mix(color, vFogColor, fog), color * (1.0 - 0.6 * fog), hazeLit);
+  // Held below the burn to white (`BURN` in `skyline.glsl`).
+  color *= min(1.0, 1.1 / max(peakOf3(color), 1e-4));
   fragColor = vec4(color, 1.0);
 }

@@ -45,10 +45,10 @@ void main() {
   // Each hi-hat makes a few particles flare for a moment, different ones
   // each time: a glint across the shape.
   uint flicker = id ^ hashU(uint(uTime * 24.0));
-  float sparkle = step(unitU(flicker), uHat * 0.02);
+  float sparkle = step(unitU(flicker), uHat * 0.045);
 
   // Nearer is larger, a little larger for the bright ones.
-  float pixels = uSwarmSize * (0.8 + 0.6 * color.a) * (4.5 / depth) * (1.0 + 1.5 * sparkle);
+  float pixels = uSwarmSize * (0.8 + 0.6 * color.a) * (4.5 / depth) * (1.0 + 3.0 * sparkle);
   float drawn = clamp(pixels, 1.0, 0.06 * uRes.y);
   gl_PointSize = drawn;
   // A point smaller than a pixel still covers one: dim it to match. A
@@ -58,7 +58,7 @@ void main() {
   // Fog: far ones fade toward the deep color, and out.
   float fog = exp(-max(depth - 3.0, 0.0) * 0.075);
   vec3 tint = mix(uColorDeep * 1.5, color.rgb, fog);
-  vec3 hot = mix(tint, uColorHot, 0.6 * sparkle);
+  vec3 hot = sparkle > 0.5 ? uColorHot : tint;
   // The nearest fade out before they reach the lens, so they never haze
   // over the picture.
   float close = smoothstep(0.35, 1.6, depth);

@@ -297,7 +297,7 @@ const SNARE_RISE = 0.3
 const DROP_RISE = 0.3
 const BURST_AHEAD = 1.7
 const BIG_LANDING = 0.3
-const APART_BEATS = 1.5
+const APART_BEATS = 3.5
 const APART_SECONDS = 1.2
 const LONGEST_STEP = 1 / 20
 const SNARE_TWIST = 0.42
@@ -560,13 +560,13 @@ export const choreography = (seed: number) => {
     const scatter = scattered !== null ? 1 : 0
     const snap = Math.exp(-Math.max(0, time - reformed) * 2.5)
     const morph = Math.min(1, Math.max(0, (time - changed) / morphSeconds))
-    const pull = scatter > 0 ? 30 : 20 * (1 + 5 * snap)
+    const pull = scatter > 0 ? 30 : 20 * (1 + 15 * snap)
     const swirl =
       (0.25 + 1.2 * parts.snare + 0.5 * parts.fill) * (1 - 0.8 * tight) +
       1 * scatter
-    const drag = scatter > 0 ? 6 : 4.2 + 8 * snap
+    const drag = scatter > 0 ? 6 : 4.2 + 24 * snap
     streamClock += dt * (0.5 + 0.7 * music.energy)
-    const keep = 0.7 + 0.08 * scatter
+    const keep = 0.5 + 0.1 * scatter
 
     const side = section !== null && sectionIndex(section) % 2 === 1 ? -1 : 1
     const a = rig(from, music.beats, side, fromVantage)
@@ -578,7 +578,7 @@ export const choreography = (seed: number) => {
     let focal = a.focal + (b.focal - a.focal) * ease
     const toward: Vec3 = [look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]]
     const dolly =
-      0.06 * push + 0.15 * tight * (1 - rush) - 0.12 * lunge - 0.15 * land
+      0.2 * push + 0.15 * tight * (1 - rush) - 0.12 * lunge - 0.15 * land
     eye = mix3(eye, look, dolly)
     focal *=
       (1 - 0.07 * push) * (1 + 0.25 * tight * (1 - rush)) * (1 - 0.2 * land)
@@ -604,7 +604,12 @@ export const choreography = (seed: number) => {
           scattered !== null
             ? [burst[0], burst[1], burst[2], blast]
             : [0, 0, 0, blast],
-        stream: [streamClock, (parts.melody - 0.5) * 1.6, parts.lead, 0.5],
+        stream: [
+          streamClock,
+          (parts.melody - 0.5) * 1.6,
+          parts.lead,
+          scattered !== null ? 2 : 0.5,
+        ],
       },
       moves: [
         twist,
@@ -690,7 +695,7 @@ export const makeSwarm = (tools: SimTools): Sim => {
       const count = SIDE[0] * SIDE[1]
       particles?.draw(
         target,
-        (2.4 * target.height) / 612,
+        (3.0 * target.height) / 612,
         (0.55 * 32768) / count,
         program => {
           prepare(program)
