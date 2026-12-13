@@ -1,130 +1,69 @@
-// LASERS: a headline set seen from the crowd, where the show is drawn
-// from the song itself. A truss across the top carries 24 moving heads
-// whose beams cut down through dark haze; laser fans scan up from the
-// stage's edge; the album cover plays on a video wall of 4 x 4 panels,
-// placed and sized per part of the song; a line of laser draws the
-// melody of the next two bars across the rig; the LED lip under the stage
-// is the score, the coming kicks and snares riding in from both ends to
-// meet in the middle as they are heard; a wet floor mirrors it all over
-// the crowd's heads.
+// LASERS: a true 3D headline festival rig seen from dynamic arena cameras,
+// where the entire stage responds to the song. A 3D overhead & side-catwalk
+// truss canopy carries 24 moving heads whose volumetric cones cut through
+// deep cover-toned haze; 4 banks of 3D laser emitters project sweeping sheets,
+// overhead tunnel arches, and converging build webs; a multi-panel 3D LED
+// video wall displays the album cover with panels that physically lunge
+// forward in depth on kicks, flanked by vertical spectrum pillars; a 3D
+// melody ribbon arcs across the stage depth; a curved front LED stage lip
+// and receding runway score rails carry upcoming kicks and snares in from
+// the horizon; and a wet 3D stage floor mirrors the wall, beams, and lasers.
 //
-// Programmed like a lighting desk running a chase list: a new programme
-// every four bars, its order set by the part of the song (looks cut on
-// the backbeat; a fan shaped by the spectrum about to play; a tunnel of
-// beams turning round the focus; a wave rolling along the truss with the
-// lasers in sheets). Between kicks the rig pans a step each eighth note
-// and the bass sweeps it. Every kick re-aims the heads (they hold the new
-// aim for the beat), throws every fan wide, pushes the wall's panels out
-// and pushes the camera in; any snare swaps every beam to the palette's
-// other side, flips half the wall's panels and the look; the hats step a
-// chase along the beams and the truss lights; one hero head follows the
-// voice's pitch. A build counts down a beat at a time: the beams close on
-// the middle, each of the last four beats a big step, the fans gain a
-// beam, the lip fills in from its ends with a white-hot edge; the rig
-// stays lit through the last beat, under the engine's iris; the landing
-// snaps all 24 out with white-hot cores. A ballad is a slow stage of wide
-// soft beams in warm and cool hues, swaying with the strums.
-//
-// Four draws. This file's `main` is the room: haze lit by what lit it last
-// frame, short trails, the video wall, the truss, the LED lip, the floor's
-// reflection and the crowd. Then three added layers, which share the rig
-// below (`with_scene`): the beams (`lasers.vert`), the lasers
-// (`lasers_laser.vert`) and the lenses and truss lights (`lasers_lens.vert`).
+// Strictly cover-faithful palette: zero off-cover colors, zero fake hue
+// complements. All camera rigs, trusses, fixtures, lasers, wall panels, and
+// floor reflections share one exact 3D perspective camera (`Cam3D`).
 
-const float TRUSS_Y = 0.43;
-const float LENS_Y = 0.395;
-// The stage's edge: the floor and its reflection below.
-const float FLOOR_Y = -0.18;
-const float LIP = 0.034;
-const float CROWD_Y = -0.4;
+const float STAGE_Y = -1.20;
+const float TRUSS_Y = 1.92;
+const float SIDE_X = 3.05;
+const float WALL_Z = -2.35;
+const float FRONT_ARCH_Z = 0.92;
+const float MID_ARCH_Z = -0.65;
+const float BACK_ARCH_Z = -2.18;
+const float NEAR_Z = 0.22;
 const int FIXTURES = 24;
-// The LED wall: the cover, centred a little right, behind the beams.
-// The video wall's place and size are set per part of the song (a big
-// wall, a smaller one off to a side), so a verse and a chorus are staged
-// differently: see `wallFrame`.
 
-// Where a build pulls every beam.
-highp vec2 focusPoint() {
-  return vec2(0.1, -0.02);
+// Where a build pulls every 3D beam and laser web.
+highp vec3 focusPoint3D() {
+  return vec3(0.0, 0.34, -0.35);
 }
 
-// The video wall: its centre and half size, a layout for each part of the
-// song.
-vec3 wallFrame() {
-  float h = hash12(vec2(uSection * 3.0 + 5.0, uSeed * 11.0));
-  if (h < 0.4) return vec3(0.1, 0.1, 0.28);
-  if (h < 0.7) return vec3(-0.32, 0.12, 0.24);
-  return vec3(0.0, 0.14, 0.31);
-}
-
-// 1 when the palette's hues sit close together (one hue family), so the
-// rig forces their opposite onto half of itself.
-float paletteNarrow() {
-  vec3 a = normalize(pal(0.0) + 0.001);
-  vec3 b = normalize(pal(0.5) + 0.001);
-  return smoothstep(0.88, 0.97, dot(a, b));
-}
-
-// Half the truss's width.
-highp float rigHalf() {
-  return uRes.x / uRes.y * 0.46;
-}
-
-// 1 for a slow song (under about 100 beats a minute; its beat wanders,
-// so the edge is sharp and low): a calm stage whatever its sections do.
+// 1 for a slow song (under ~100 BPM): a calm, luminous stage.
 float slowSong() {
   return smoothstep(0.55, 0.6, uBeatSeconds);
 }
 
-// How hard the rig runs, 0 calm to 1 the drop.
+// How hard the rig runs, 0 calm to 1 drop/climax.
 float rigEnergy() {
-  // The section's intensity, nudged by how loud it is now.
   float e = uIntensity + 0.3 * (uEnergy - 0.5) + 0.3 * uCueClimax;
   e = e * mix(0.65, 1.0, clamp(uDrums * 2.0, 0.0, 1.0)) - 0.3 * slowSong();
   return clamp(e, 0.0, 1.0);
 }
 
-// 1 while a build is under way.
 float building() {
   return uCueIn < 90.0 ? 1.0 : 0.0;
 }
 
-// The build's last beat was once black but one beam; the engine's iris
-// now closes the picture there, so the rig stays lit and wound up under
-// it. Kept as 0 so its uses read as before.
-float blackout() {
-  return 0.0;
-}
-
-// The latest landing, 1 on its frame and gone over two bars: a drop's,
-// or a quieter landing's (`uCueSince`), which `uDrop` leaves out.
 float landing() {
   highp float beats = uCueSince / max(uBeatSeconds, 0.2);
   float cue = uCueLanded * clamp(1.0 - beats / 8.0, 0.0, 1.0) * step(uCueSince, 90.0);
   return max(uDrop, cue);
 }
 
-// The shape of the latest landing whatever its size: 1 on its frame,
-// held for a beat, gone after six. A quiet song's landing snaps the rig
-// out as fully as a drop's.
 float landed() {
   highp float beats = uCueSince / max(uBeatSeconds, 0.2);
   float fresh = step(uCueSince, 90.0) * step(0.15, uCueLanded);
   return fresh * (1.0 - smoothstep(1.0, 6.0, beats));
 }
 
-// The kick as a snap: up at once, gone within a sixth of a beat or so.
 float kickSnap() {
   return smoothstep(0.35, 0.9, uHit);
 }
 
-// Any kick heard now, a ballad's soft thump included: what moves the rig.
 float kickNow() {
   return max(smoothstep(0.3, 0.85, uHit), smoothstep(0.35, 0.9, uKick));
 }
 
-// How hard the beat playing began: the score's kick (or snare) at its
-// start, so a kick re-aims the heads and they hold there for the beat.
 float beatStruck() {
   highp float since = fract(uBeats) * uBeatSeconds;
   float k = score(SCORE_KICK, -since + 0.03);
@@ -132,84 +71,110 @@ float beatStruck() {
   return max(max(k, 0.7 * s), smoothstep(0.3, 0.8, uHit) * step(fract(uBeats), 0.3));
 }
 
-// How far the landing has thrown the heads into their full-width fan.
 float fanOutOf(float drop) {
-  return max(smoothstep(0.55, 0.9, drop), smoothstep(0.2, 0.7, landed()));
+  return max(smoothstep(0.50, 0.9, drop), smoothstep(0.2, 0.7, landed()));
 }
 
-// Beats until a build lands (99 when none is), whole beats only, so the
-// countdown steps on each beat.
 float beatsLeft() {
   return building() > 0.5 ? ceil(uCueIn / max(uBeatSeconds, 0.2) - 0.05) : 99.0;
 }
 
-// The haze's tint: deep violet, leaning toward the palette's deep colour
-// (wine, indigo), saturated: never a grey mix nor a dark shade of yellow,
-// whatever the cover.
-vec3 hazeTint() {
-  vec3 d = uColorC / max(peakOf3(uColorC), 0.05);
-  vec3 t = mix(vec3(0.42, 0.1, 1.0), d, 0.35);
-  t = saturate3(t / max(peakOf3(t), 0.05), 1.4);
-  // A ballad's is a lighter lavender, so its lit haze reads as light.
-  return mix(t, vec3(0.8, 0.5, 1.0), 0.35 * slowSong());
+// Stage architecture config per section & seed: wall placement/size + truss variant.
+vec4 stageConfig() {
+  float h = hash12(vec2(uSection * 5.0 + 3.0, uSeed * 17.0 + 1.0));
+  if (h < 0.36) return vec4(0.0, 0.36, 1.42, 0.0);
+  if (h < 0.68) return vec4(-0.24, 0.38, 1.34, 1.0);
+  return vec4(0.24, 0.34, 1.40, 2.0);
 }
 
-// The camera: a shot for every eight bars (wide, low, close on the right,
-// a slow drift in a ballad), pushed in and tilted by the kick, pulled back
-// by a landing. x, y: where it looks; z: its zoom; w: its roll.
-highp vec4 camera() {
-  highp float shot = floor(uBeats / 32.0);
-  float h = hash12(vec2(shot + 13.0 * uSection, uSeed * 53.0 + 7.0));
-  float h2 = fract(h * 13.7);
-  float calm = slowSong();
-  highp vec4 c = vec4(0.0, 0.0, 1.0, 0.0);
-  if (h < 0.3) {
-    c = vec4(0.0, 0.0, 0.97, 0.0);
-  } else if (h < 0.55) {
-    c = vec4(-0.06, 0.05, 1.1, -0.03);
-  } else if (h < 0.8) {
-    c = vec4(0.16, 0.02, 1.2, 0.025);
-  } else {
-    c = vec4(-0.1, -0.04, 1.06, 0.04);
+// 1 for a cover that is nearly all black, white and grey (Madvillainy),
+// 0 for a colourful one: how much of the cover is neutral, from nine of
+// its points' chroma. Such a cover's rig runs in chrome and white, its
+// one accent kept for one bank, one pillar, every fourth head.
+float monoCache = -1.0;
+float chromaCache = 0.0;
+float coverMono() {
+  if (monoCache >= 0.0) return monoCache;
+  float chroma = 0.0;
+  for (int j = 0; j < 9; j++) {
+    vec2 at = vec2(float(j % 3), float(j / 3)) * 0.32 + 0.18;
+    vec3 c = cover(at);
+    chroma += peakOf3(c) - min(c.r, min(c.g, c.b));
   }
-  c.w *= h2 * 2.0 - 1.0;
-  // A ballad drifts instead of cutting.
-  if (calm > 0.01) {
-    highp float t = uBeats * 0.02;
-    vec2 drift = vec2(sin(t), sin(t * 1.3));
-    c = mix(c, vec4(0.05 * drift.x, 0.02 * drift.y, 1.04 + 0.03 * drift.y, 0.01 * drift.x), calm);
+  chromaCache = chroma / 9.0;
+  monoCache = 1.0 - smoothstep(0.04, 0.1, chromaCache);
+  return monoCache;
+}
+
+// Chrome: plain silver-white (a warm hot would read yellow on a
+// black-and-white cover).
+vec3 chrome() {
+  return vec3(1.0);
+}
+
+// The hot colour for cores and sparks: neutral on a neutral cover.
+vec3 rigHot() {
+  return mix(uColorHot, vec3(peakOf3(uColorHot)), coverMono());
+}
+
+// A rig colour `c` as this cover wants it: a colourful cover's swatches a
+// little deeper (cores add white), a neutral cover's turned to chrome
+// unless `accent`.
+vec3 rigHue(vec3 c, bool accent) {
+  float mono = coverMono();
+  // A colourful cover's swatch deepened toward its strongest channel
+  // (c * c / peak), so a lit beam keeps cobalt, crimson, emerald and does
+  // not drift to sky, pink or mint once it glows.
+  float p = max(peakOf3(c), 0.05);
+  // Only a saturated swatch: a cream deepened would turn yellow.
+  float sat = (p - min(c.r, min(c.g, c.b))) / p;
+  vec3 deep = mix(c, c * c / p, 0.65 * smoothstep(0.3, 0.6, sat) * (1.0 - mono));
+  return accent ? deep : mix(deep, chrome() * peakOf3(c) * 0.62, mono);
+}
+
+// Strict cover-only room haze tint: deep cover shadow mixed with anchor
+// shade, grey for a neutral cover.
+vec3 hazeTint() {
+  vec3 deepBase = mix(uColorDeep, uColorC * 0.42, 0.28);
+  vec3 calmBase = mix(uColorDeep * 1.4, uColorB * 0.42 + uColorD * 0.14, 0.46);
+  vec3 t = mix(deepBase, calmBase, slowSong());
+  // Dark haze in a hue reads muddy (dark gold is khaki, dark crimson
+  // brown): mostly smoke grey, the beams carry the colour.
+  return mix(t, vec3(dot(t, vec3(0.3, 0.5, 0.2))), mix(0.75, 0.85, coverMono()));
+}
+
+// Strict cover-only hue selection across the cover's extracted swatches.
+vec3 coverSwatchRaw(int slot) {
+  int s = slot & 3;
+  if (s == 0) return uColorA;
+  if (s == 1) return uColorD;
+  if (s == 2) return uColorE;
+  return uColorF;
+}
+
+// A swatch for a lit surface: on a colourful cover a pale one (cream)
+// gives way to the next, which lit up would otherwise read pale yellow.
+vec3 coverSwatch(int slot) {
+  vec3 c = coverSwatchRaw(slot);
+  float p = max(peakOf3(c), 0.05);
+  float sat = (p - min(c.r, min(c.g, c.b))) / p;
+  if (sat < 0.5 && coverMono() < 0.5) {
+    for (int k = 1; k < 4; k++) {
+      vec3 n = coverSwatchRaw(slot + k);
+      float pn = max(peakOf3(n), 0.05);
+      if ((pn - min(n.r, min(n.g, n.b))) / pn >= 0.5) return n;
+    }
   }
-  float snap = kickSnap();
-  c.z *= 1.0 + 0.035 * snap * (1.0 - calm) - 0.06 * smoothstep(0.7, 1.0, landing());
-  c.y -= 0.012 * snap * (1.0 - calm);
-  // Through a build, closer and closer on the focus.
-  c.xy = mix(c.xy, focusPoint() * 0.5, uCueBuild * building());
-  c.z *= 1.0 + 0.12 * uCueBuild * building();
   return c;
 }
 
-highp vec2 viewOf(highp vec2 w, highp vec4 c) {
-  return rot(c.w) * ((w - c.xy) * c.z);
-}
-
-highp vec2 toScreen(highp vec2 w) {
-  return viewOf(w, camera());
-}
-
-// The look the moving heads hold: it cuts to a new one on each backbeat
-// (where the snare is), once a bar in music without drums.
+// Desk look & programme clocks.
 highp float lookNumber() {
   highp float bar = floor((uBeats - uBar * 4.0) / 4.0 + 0.5);
   float drumsy = step(0.3, uDrums) * (1.0 - slowSong());
   return drumsy > 0.5 ? bar * 2.0 + step(0.245, uBar) + step(0.745, uBar) : floor(bar / 2.0);
 }
 
-// The desk's chase list: which programme the rig runs, a new one every
-// sixteen beats (four bars), never the same twice running, its order set
-// by the part of the song. 0: looks cut on the backbeat; 1: the fan is
-// the shape of the spectrum about to play; 2: a tunnel, every beam aimed
-// round a turning ring; 3: a wave rolling along the truss, the lasers in
-// sheets.
 int programme() {
   highp float n = floor(uBeats / 16.0);
   float h = hash12(vec2(uSection * 7.0 + 1.0, uSeed * 31.0 + 1.0));
@@ -217,424 +182,811 @@ int programme() {
   return int(mod(n * stride + floor(h * 8.0), 4.0));
 }
 
+struct Cam3D {
+  highp vec3 pos;
+  highp vec3 fwd;
+  highp vec3 right;
+  highp vec3 up;
+  float focal;
+  float whip;
+};
+
+void rigPose(float idx, float side, highp float t, out highp vec3 pos, out highp vec3 tgt, out float focal, out float roll) {
+  int r = int(mod(idx, 5.0));
+  if (r == 0) {
+    // Rig 0: Hero arena wide from the crowd center.
+    pos = vec3(0.26 * sin(t * 0.6), -0.44, 4.65);
+    tgt = vec3(0.0, 0.28, -1.75);
+    focal = 1.04;
+    roll = 0.015 * sin(t * 0.8);
+  } else if (r == 1) {
+    // Rig 1: Low floor-level upward hero camera skimming the wet stage deck.
+    pos = vec3(-0.78 * side, -0.96, 2.55);
+    tgt = vec3(0.16 * side, 0.68, -1.95);
+    focal = 0.94;
+    roll = -0.035 * side;
+  } else if (r == 2) {
+    // Rig 2: Elevated diagonal 3D side-crane sweep.
+    pos = vec3(2.05 * side, 0.86, 3.30);
+    tgt = vec3(-0.22 * side, 0.14, -1.65);
+    focal = 1.12;
+    roll = 0.045 * side;
+  } else if (r == 3) {
+    // Rig 3: High overhead catwalk / laser-cage tunnel looking into the rig.
+    pos = vec3(0.20 * side * sin(t), 1.42, 4.20);
+    tgt = vec3(0.0, -0.10, -1.80);
+    focal = 0.98;
+    roll = 0.0;
+  } else {
+    // Rig 4: Energetic pit close-up with angled Dutch roll.
+    pos = vec3(1.10 * side, -0.56, 3.08);
+    tgt = vec3(-0.12 * side, 0.36, -1.90);
+    focal = 1.16;
+    roll = 0.06 * side;
+  }
+}
+
+Cam3D camera3D() {
+  float calm = slowSong();
+  float rigE = rigEnergy();
+  highp float shotBeats = rigE > 0.68 ? 16.0 : 32.0;
+  highp float shot = floor(uBeats / shotBeats);
+  highp float phase = fract(uBeats / shotBeats);
+  float whip = smoothstep(0.0, 0.28 / (shotBeats / 16.0), phase);
+  float shotSpeed = 1.0 - smoothstep(0.0, 0.28 / (shotBeats / 16.0), phase);
+
+  float idx0 = floor(hash12(vec2(shot - 1.0 + 13.0 * uSection, uSeed * 53.0 + 7.0)) * 5.0);
+  float idx1 = floor(hash12(vec2(shot + 13.0 * uSection, uSeed * 53.0 + 7.0)) * 5.0);
+  // Ensure consecutive shots change rig angle when sections or bars advance.
+  if (abs(idx1 - idx0) < 0.5) idx1 = mod(idx0 + 1.0 + floor(hash12(vec2(shot, uSeed)) * 3.0), 5.0);
+
+  float side0 = hash12(vec2(shot - 1.0, uSeed * 19.0)) > 0.5 ? 1.0 : -1.0;
+  float side1 = hash12(vec2(shot, uSeed * 19.0)) > 0.5 ? 1.0 : -1.0;
+
+  highp float t = uBeats * 0.08;
+  highp vec3 p0, t0, p1, t1;
+  float f0, r0, f1, r1;
+  rigPose(idx0, side0, t, p0, t0, f0, r0);
+  rigPose(idx1, side1, t, p1, t1, f1, r1);
+
+  highp vec3 pos = mix(p0, p1, whip);
+  highp vec3 tgt = mix(t0, t1, whip);
+  float focal = mix(f0, f1, whip);
+  float roll = mix(r0, r1, whip);
+
+  // Calm ballads use a smooth crane glide instead of hard cuts.
+  if (calm > 0.01) {
+    highp float ct = uBeats * 0.045 + uSeed * 6.0;
+    highp vec3 cPos = vec3(1.45 * sin(ct), -0.05 + 0.65 * cos(ct * 0.7), 4.15 + 0.45 * cos(ct));
+    highp vec3 cTgt = vec3(0.0, 0.30, -1.75);
+    pos = mix(pos, cPos, calm);
+    tgt = mix(tgt, cTgt, calm);
+    focal = mix(focal, 1.02, calm);
+    roll = mix(roll, 0.025 * sin(ct * 0.5), calm);
+  }
+
+  // Bass sways the camera laterally & vertically for live 3D parallax.
+  float groove = 1.0 - calm;
+  pos.x += (0.4 * uBass * sin(uBeats * PI * 0.5 + uSeed * 4.0)) * groove * (1.0 - 0.6 * building());
+  pos.y += (0.12 * uBass * cos(uBeats * PI)) * groove * (1.0 - 0.5 * building());
+
+  // Kick punches forward in Z and dips slightly.
+  float snap = kickSnap();
+  highp vec3 dirNow = normalize(tgt - pos);
+  pos += dirNow * (0.34 * snap * groove);
+  pos.y -= 0.04 * snap * groove;
+  focal *= 1.0 + 0.03 * snap * groove;
+
+  // Build: smooth dolly-in & FOV compression onto the 3D vortex apex.
+  float b = building() * uCueBuild;
+  highp vec3 buildPos = vec3(0.18 * sin(uBeats * 0.7), -0.08 + 0.14 * b, mix(pos.z, 2.38, 0.82));
+  highp vec3 buildTgt = focusPoint3D() * vec3(1.0, 1.0, 1.0) + vec3(0.0, 0.0, -1.0);
+  pos = mix(pos, buildPos, b);
+  tgt = mix(tgt, buildTgt, b * 0.85);
+  focal *= 1.0 + 0.16 * b;
+  // The last eight beats: a hard push in on every beat, and a tighter lens.
+  float steps = building() * clamp(8.0 - beatsLeft(), 0.0, 7.0);
+  float stepEase = smoothstep(0.0, 0.18, fract(uBeats));
+  float pushed = max(steps - 1.0 + stepEase, 0.0) * step(0.5, steps);
+  pos += normalize(tgt - pos) * 0.14 * min(pushed, 4.0);
+  focal *= 1.0 + 0.06 * min(pushed, 4.0);
+  roll += 0.045 * sin(uBeats * PI * 0.5) * b;
+  // The last four beats: a hard cut on each beat to a new angle on the
+  // convergence point, swinging side to side, each nearer, lower and
+  // tighter than the last, so every beat of the countdown is its own shot.
+  float left = beatsLeft();
+  float cutWhip = 0.0;
+  if (building() > 0.5 && left <= 4.0) {
+    highp vec3 f = focusPoint3D();
+    highp vec3 cp[2];
+    float cf[2];
+    float cr[2];
+    for (int j = 0; j < 2; j++) {
+      float n = clamp(4.0 - left - float(j), 0.0, 3.0);
+      float sideN = mod(n, 2.0) < 0.5 ? 1.0 : -1.0;
+      highp float ang = sideN * (0.55 + 0.12 * n) + 0.3 * (hash12(vec2(uSection, uSeed)) - 0.5);
+      highp float r = 3.4 - 0.4 * n;
+      cp[j] = f + vec3(sin(ang) * r, -1.0 + 0.1 * n, cos(ang) * r);
+      cf[j] = 0.9 + 0.14 * n;
+      cr[j] = -sideN * (0.05 + 0.03 * n);
+    }
+    // A hard cut on the beat: no swing through the middle.
+    float cut = 1.0;
+    pos = mix(cp[1], cp[0], left > 3.5 ? 1.0 : cut);
+    tgt = f;
+    focal = mix(cf[1], cf[0], left > 3.5 ? 1.0 : cut);
+    roll = mix(cr[1], cr[0], left > 3.5 ? 1.0 : cut);
+    cutWhip = 1.0 - smoothstep(0.0, 0.25, fract(uBeats));
+  }
+
+  // Landing: explosive wide-angle pullback into full 3D cathedral scale.
+  float land = landing();
+  float burst = smoothstep(0.45, 1.0, land);
+  pos.z += 0.65 * burst;
+  pos.y = mix(pos.y, -0.52, 0.5 * burst);
+  focal *= 1.0 - 0.18 * burst;
+
+  Cam3D cam;
+  cam.pos = pos;
+  cam.fwd = normalize(tgt - pos);
+  highp vec3 rBase = normalize(cross(cam.fwd, vec3(0.0, 1.0, 0.0)));
+  highp vec3 uBase = cross(rBase, cam.fwd);
+  float cr = cos(roll), sr = sin(roll);
+  cam.right = rBase * cr + uBase * sr;
+  cam.up = -rBase * sr + uBase * cr;
+  cam.focal = focal;
+  cam.whip = max(shotSpeed * (1.0 - calm), cutWhip);
+  return cam;
+}
+
+highp vec3 project3D(Cam3D c, highp vec3 w) {
+  highp vec3 r = w - c.pos;
+  highp float z = dot(r, c.fwd);
+  highp float invZ = c.focal / max(z, 0.15);
+  return vec3(dot(r, c.right) * invZ, dot(r, c.up) * invZ, z);
+}
+
+bool clipSegmentToNear(Cam3D c, inout highp vec3 a, inout highp vec3 b) {
+  highp float az = dot(a - c.pos, c.fwd);
+  highp float bz = dot(b - c.pos, c.fwd);
+  if (az < NEAR_Z && bz < NEAR_Z) return false;
+  if (az < NEAR_Z) {
+    highp float t = (NEAR_Z - az) / max(bz - az, 1e-5);
+    a = mix(a, b, t);
+  } else if (bz < NEAR_Z) {
+    highp float t = (NEAR_Z - bz) / max(az - bz, 1e-5);
+    b = mix(b, a, t);
+  }
+  return true;
+}
+
 #ifdef LAYER
-// One moving head's state this frame, worked out the same by the beams
-// and the lenses.
-struct Fixture {
-  vec2 lens;
-  // Off straight down, toward +x, in radians.
-  float angle;
-  // How bright its beam is (0: off) and its lens.
+struct Fixture3D {
+  highp vec3 lens;
+  vec3 aimDir;
   float level;
   float lensLevel;
   vec3 color;
-  // How white-hot its core is (the landing).
   float white;
-  // The beam's width far out.
   float width;
 };
 
-Fixture fixture(int i) {
-  Fixture fx;
+Fixture3D fixture3D(int i) {
+  Fixture3D fx;
   float rigE = rigEnergy();
   float calm = slowSong();
-  float build = building() * smoothstep(0.0, 0.5, uCueBuild);
+  float build = building() * smoothstep(0.0, 0.45, uCueBuild);
   float drop = landing();
-  float dark = blackout();
-  highp float x = ((float(i) + 0.5) / float(FIXTURES) * 2.0 - 1.0) * rigHalf();
-  fx.lens = vec2(x, LENS_Y);
-  float xn = x / rigHalf();
-  float side = xn < 0.0 ? -1.0 : 1.0;
-  // Pairs counted from the ends in: 0 outermost, 11 the middle pair.
-  int pair = min(i, FIXTURES - 1 - i);
+  highp vec3 focus = focusPoint3D();
 
-  // How many beams: 6 in quiet parts, 12 (and always in a ballad), 24 at
-  // the drop. A build and any landing light all 24.
-  int every = rigE > 0.7 || drop > 0.05 || build > 0.05 ? 1 : (rigE > 0.42 || calm > 0.5 ? 2 : 4);
+  // 24 fixtures across 3 3D truss zones:
+  // 0..11: front (Z=0.92) & mid (Z=-0.65) staggered overhead arch
+  // 12..17: left catwalk depth truss (X=-3.00, Z=-1.75..1.35)
+  // 18..23: right catwalk depth truss (X=+3.00, Z=-1.75..1.35)
+  float xn;
+  float side;
+  int zone;
+  if (i < 12) {
+    zone = 0;
+    xn = (float(i) + 0.5) / 12.0 * 2.0 - 1.0;
+    side = xn < 0.0 ? -1.0 : 1.0;
+    float archZ = (i % 2 == 0) ? FRONT_ARCH_Z : MID_ARCH_Z;
+    float archY = TRUSS_Y - 0.05 + 0.08 * (1.0 - xn * xn);
+    fx.lens = vec3(xn * 2.75, archY, archZ);
+  } else if (i < 18) {
+    zone = 1;
+    int sIdx = i - 12;
+    float zn = (float(sIdx) + 0.5) / 6.0;
+    xn = -1.0;
+    side = -1.0;
+    fx.lens = vec3(-SIDE_X + 0.06, TRUSS_Y - 0.34, mix(-1.75, 1.35, zn));
+  } else {
+    zone = 2;
+    int sIdx = i - 18;
+    float zn = (float(sIdx) + 0.5) / 6.0;
+    xn = 1.0;
+    side = 1.0;
+    fx.lens = vec3(SIDE_X - 0.06, TRUSS_Y - 0.34, mix(-1.75, 1.35, zn));
+  }
+
+  int pair = i < 12 ? min(i, 11 - i) : (i < 18 ? i - 12 : i - 18);
+  int every = rigE > 0.65 || drop > 0.05 || build > 0.05 ? 1 : (rigE > 0.38 || calm > 0.5 ? 2 : 3);
 #ifndef FILM
-  // The TV draws at most 12 (each brighter): the cones are its cost.
   every = max(every, 2);
 #endif
-  float shown = (pair % every) == (every == 1 ? 0 : 1) ? 1.0 : 0.0;
-  // Its place among the beams shown, for its colour.
-  int k = pair / every;
-  highp float sixteenth = floor(uBeats * 4.0);
+  float shown = (i % every) == 0 ? 1.0 : 0.0;
+  int k = i / every;
 
-  // The look: a fan out, a V in, both sides panned, scissors, straight
-  // down, or the score (each beam lit by the kick or snare coming at it,
-  // the outer ones furthest ahead, so light runs in to the middle pair
-  // and hits as the drum does). It cuts on the backbeat, and any snare
-  // heard flips it while it sounds. Over it, a slow sweep.
+  highp float sixteenth = floor(uBeats * 4.0);
   highp float look = lookNumber() + 0.5 * step(0.35, uSnare);
   float h1 = hash12(vec2(look, uSeed * 91.0));
   float h2 = hash12(vec2(look + 17.0, uSeed * 13.0));
-  float spread = 0.15 + 0.55 * h2;
-  // Each cut lands on a different kind of look from the one before.
   float kind = mod(floor(look) * 2.0 + floor(h1 * 2.0) + 2.0 * step(0.25, fract(look)), 6.0);
+
+  // Target point in 3D space (stays framing around & forward of the wall!).
+  float spread = 0.8 + 1.8 * h2;
+  vec3 tgt;
   float scoreLook = 0.0;
-  float angle;
-  if (kind < 0.5) angle = side * (0.12 + spread * abs(xn));
-  else if (kind < 1.5) angle = -side * (0.1 + 0.5 * spread * (1.0 - abs(xn)));
-  else if (kind < 2.5) angle = (h2 - 0.5) * 1.4 + 0.15 * xn;
-  else if (kind < 3.5) angle = -side * spread + 0.2 * xn;
-  else if (kind < 4.5) angle = 0.08 * xn + side * 0.5 * spread * step(0.5, fract(float(pair) * 0.5));
-  else {
-    scoreLook = hasScore();
-    angle = -side * (0.08 + 0.4 * abs(xn));
-  }
-  highp float period = calm > 0.5 || rigE < 0.35 ? 16.0 : 8.0;
-  highp float ph = uBeats * TAU / period - float(pair) * 0.13;
-  angle += side * (0.08 + 0.2 * rigE) * sin(ph);
-  if (calm > 0.5) {
-    // A ballad: wide, slow, and swaying with the strums.
-    angle = side * (0.15 + 0.35 * abs(xn)) + side * 0.18 * sin(ph);
-    angle += 0.12 * sin(ph * 1.7 + float(pair)) * uBass;
-  }
-  // The melody: the middle pair tilts with its height.
-  if (pair == FIXTURES / 2 - 1) {
-    angle = mix(angle, side * (0.05 + 0.85 * uMelody), clamp(uLead * 1.4, 0.0, 1.0));
+  if (zone == 0) {
+    if (kind < 0.5) {
+      // Wide framing outer cathedral wings (leaves center video wall crisp).
+      tgt = vec3(side * (1.7 + spread * abs(xn)), -1.1 + 0.4 * abs(xn), 0.3 + 0.9 * sin(xn * 2.0));
+    } else if (kind < 1.5) {
+      // Diagonal 3D cathedral X crossing stage forward in Z.
+      tgt = vec3(-side * (1.2 + 1.5 * abs(xn)), -1.15, 1.2 - 1.2 * abs(xn));
+    } else if (kind < 2.5) {
+      // Sweeping forward crowd canopy out over the audience.
+      tgt = vec3(xn * 2.8 + (h2 - 0.5) * 1.6, -0.55 + 0.6 * cos(xn * 2.0), 2.4);
+    } else if (kind < 3.5) {
+      // Alternating high/low pyramid cage.
+      float alt = step(0.5, fract(float(i) * 0.5));
+      tgt = vec3(side * (1.9 - 0.8 * alt), mix(-1.2, 0.8, alt), mix(1.3, -1.0, alt));
+    } else if (kind < 4.5) {
+      // Side slash rake across Z depth.
+      float dir = h2 > 0.5 ? 1.0 : -1.0;
+      tgt = vec3(xn * 1.6 + dir * 2.2, -1.0, 0.8 + dir * 0.9);
+    } else {
+      scoreLook = hasScore();
+      tgt = vec3(-side * (1.0 + 1.4 * abs(xn)), -1.15, 0.7);
+    }
+  } else {
+    // Side-wing depth trusses slash across the stage & forward over the floor!
+    float fz = fx.lens.z;
+    if (kind < 2.0) {
+      tgt = vec3(-side * 1.5, -1.15, fz + 0.8);
+    } else if (kind < 4.0) {
+      tgt = vec3(-side * 0.8, 0.35 + 0.7 * sin(fz), fz + 1.4);
+    } else {
+      tgt = vec3(side * 0.2, -1.15, fz + 1.7);
+    }
   }
 
-  // The programme running (calm songs and builds keep the looks).
+  // Eighth-note pan & strong bass sweep across the whole 3D rig.
+  highp float eighth = floor(uBeats * 2.0);
+  float stepT = smoothstep(0.0, 0.25, fract(uBeats * 2.0));
+  float pan = mix(sin(eighth * 2.3 + uSeed), sin((eighth + 1.0) * 2.3 + uSeed), stepT);
+  tgt.x += 0.75 * pan * (1.0 - calm) * (1.0 - build);
+  tgt.x += side * 0.95 * uBass * sin(uBeats * PI + float(pair) * 0.5) * (1.0 - build);
+  tgt.z += 0.85 * uBass * cos(uBeats * PI + float(pair) * 0.4) * (1.0 - build);
+
+  // Programme overrides (active in grooves outside ballads & builds).
   int prog = calm > 0.5 ? 0 : programme();
   float specLevel = 1.0;
   if (prog == 1) {
-    // The coming spectrum: each beam's spread is its band's level two
-    // beats ahead, lows in the middle, highs out at the ends.
     float sp = futureSpectrum(0.04 + 0.85 * abs(xn), 2.0 * uBeatSeconds);
-    angle = side * (0.06 + 1.1 * sp * abs(xn) + 0.1 * sp);
-    specLevel = 0.35 + 1.5 * sp;
+    tgt = vec3(side * (1.3 + 2.4 * sp), -1.15 + 1.1 * sp, 1.5 - 2.2 * sp);
+    specLevel = 0.45 + 1.4 * sp;
   } else if (prog == 2) {
-    // A tunnel: aimed round a ring about the focus that turns a step on
-    // each beat.
-    highp float turn = (float(i) / float(FIXTURES)) * TAU + beatSteps() * 0.4;
-    vec2 ring = focusPoint() + vec2(cos(turn) * 0.62, sin(turn) * 0.3 - 0.12);
-    vec2 to = ring - fx.lens;
-    angle = atan(to.x, -to.y);
+    // 3D volumetric vortex tunnel rotating around stage depth.
+    highp float turn = (float(i) / float(FIXTURES)) * TAU + beatSteps() * 0.42;
+    vec3 ring = vec3(cos(turn) * (1.7 + 0.6 * uBass), 0.15 + sin(turn) * 1.05, 0.65 + 0.9 * sin(turn * 2.0));
+    tgt = ring;
   } else if (prog == 3) {
-    // A wave rolling along the truss, two beats a crest.
-    angle = 0.6 * sin(xn * 5.0 - uBeats * PI * 0.5) + 0.1 * xn;
+    // Rolling 3D stadium wave across X and Z.
+    float wv = sin(xn * 4.2 + fx.lens.z * 0.7 - uBeats * PI * 0.5);
+    tgt = vec3(fx.lens.x * 0.7 + 1.3 * wv, -0.75 + 0.65 * abs(wv), 1.4 + 0.9 * cos(xn * 3.0 - uBeats * PI * 0.5));
   }
 
-  // Between the kicks: the whole rig pans a step every eighth note, and
-  // the bass sweeps it.
-  highp float eighth = floor(uBeats * 2.0);
-  float stepT = smoothstep(0.0, 0.25, fract(uBeats * 2.0));
-  float pan0 = sin(eighth * 2.3 + uSeed) ;
-  float pan1 = sin((eighth + 1.0) * 2.3 + uSeed);
-  angle += 0.09 * mix(pan0, pan1, stepT) * (1.0 - calm) * (1.0 - build);
-  angle += side * 0.14 * uBass * sin(uBeats * PI + float(pair) * 0.4) * (1.0 - build);
+  // Calm ballad: wide, velvety slow beams framing the stage.
+  if (calm > 0.5) {
+    highp float ph = uBeats * TAU / 16.0 - float(pair) * 0.16;
+    tgt = vec3(side * (1.6 + 1.4 * abs(xn)) + 0.6 * sin(ph), -1.05, 0.4 + 1.1 * cos(ph * 0.7) + 0.4 * uBass);
+  }
 
-  // Every kick re-aims the heads, and they hold there for the beat (gently
-  // in a ballad, but they move).
+  // Kick re-aims heads on the beat and throws beams outward.
   highp float beat = floor(uBeats);
-  float reaim = (hash12(vec2(float(pair) + 3.0 * side, beat + uSeed * 7.0)) - 0.5);
+  float reaim = hash12(vec2(float(pair) + 3.0 * side, beat + uSeed * 7.0)) - 0.5;
   float struck = beatStruck() * (1.0 - fanOutOf(drop));
-  angle += reaim * struck * mix(0.5, 0.16, calm) * (1.0 - build);
-  // ...and throws every beam out and back as it hits.
-  angle += side * (0.04 + 0.26 * rigE) * kickNow() * mix(1.0, 0.35, calm) * (1.0 - 0.6 * build);
+  tgt.x += reaim * struck * mix(1.4, 0.45, calm) * (1.0 - build);
+  tgt.x += side * (0.25 + 0.9 * rigE) * kickNow() * mix(1.0, 0.35, calm) * (1.0 - 0.6 * build);
+  tgt.z += 0.65 * kickNow() * (1.0 - 0.5 * build);
 
-  // The hero: one head follows the voice's pitch, low left to high right,
-  // while a lead sings.
-  float hero = float(i == FIXTURES / 2) * smoothstep(0.15, 0.4, uLead) * (1.0 - calm);
-  angle = mix(angle, (uMelody - 0.5) * 1.5, hero);
+  // Hero heads follow the vocal/lead pitch across the auditorium.
+  float hero = float(i == 5 || i == 6) * smoothstep(0.15, 0.4, uLead) * (1.0 - calm);
+  if (hero > 0.01) {
+    vec3 heroTgt = vec3((uMelody - 0.5) * 4.4, -0.85 + 0.4 * uMelody, 1.35);
+    tgt = mix(tgt, heroTgt, hero);
+  }
 
-  // A build pulls every beam onto the focus, a little tighter each beat:
-  // the beams cross over a span that closes beat by beat.
-  highp vec2 focus = focusPoint();
-  float left = beatsLeft();
-  // The last four beats each a big step tighter.
-  float spanW = left <= 4.0 ? 0.03 + 0.07 * (left - 1.0) : 0.25 + 0.02 * (min(left, 16.0) - 4.0);
-  vec2 target = focus + vec2(xn * spanW, 0.0);
-  vec2 d = target - fx.lens;
-  angle = mix(angle, atan(d.x, -d.y), build);
+  // Build: the heads wind around the 3D vortex apex, tighter each beat;
+  // over the last eight beats they join it a group a beat (three heads),
+  // the rest waiting dim, so each beat of the countdown looks different.
+  float waiting = 0.0;
+  if (build > 0.02) {
+    float left = beatsLeft();
+    float ringR = left <= 4.0 ? 0.04 + 0.1 * (left - 1.0) : 0.5 + 0.06 * (min(left, 16.0) - 4.0);
+    highp float ang = (float(i) / float(FIXTURES)) * TAU + uBeats * 0.45;
+    vec3 bTgt = focus + vec3(cos(ang) * ringR, sin(ang) * ringR * 0.65, 0.25 * sin(ang * 2.0));
+    float joined = left > 8.0 ? 1.0 : step(mod(float(i) * 5.0, 8.0), 8.0 - left);
+    waiting = build * (1.0 - joined);
+    tgt = mix(tgt, bTgt, build * joined);
+  }
 
-  // The landing: all 24 snap out into one full-width fan.
+  // Landing: all 24 detonate wide outward into a 3D starburst cathedral.
   float fanOut = fanOutOf(drop);
-  angle = mix(angle, xn * 1.3, fanOut);
-  fx.angle = angle;
+  if (fanOut > 0.02) {
+    vec3 fanTgt = vec3(side * (2.4 + 1.8 * abs(xn)), -0.9 + 1.3 * abs(sin(float(i) * 1.1)), 1.9 - 1.5 * fract(float(i) * 0.37));
+    tgt = mix(tgt, fanTgt, fanOut);
+  }
 
-  // The last beat of a build: only the middle beam, straight at the focus.
-  float lone = float(i == FIXTURES / 2) * dark;
-  float level = (0.42 + 0.35 * rigE) * (1.0 + 0.25 * uHit);
-  #ifdef FILM
+  fx.aimDir = normalize(tgt - fx.lens);
+
+  // Intensity & beat/hat/score modulation.
+  float level = (0.44 + 0.32 * rigE) * (1.0 + 0.24 * uHit);
+#ifdef FILM
   level *= max(shown, step(0.05, drop));
 #else
   level *= shown;
 #endif
-  // More beams, each dimmer, so a drop fills the room with beams, not white.
-  level *= every == 1 ? 0.45 : (every == 2 ? 0.75 : 1.0);
-  // A build burns brighter toward its landing, a flash on every beat.
-  level *= 1.0 + (0.5 * uCueBuild + 0.6 * onBeat(7.0) * uCueBuild + 0.25 * max(0.0, 5.0 - left)) * building();
-  // The hats: a chase steps along the beams, a sixteenth a step.
+  level *= every == 1 ? 0.44 : (every == 2 ? 0.72 : 1.0);
+  level *= 1.0 + (0.15 * uCueBuild + 0.45 * onBeat(7.0) * uCueBuild + 0.1 * max(0.0, 5.0 - beatsLeft())) * building();
+  // Gathered on one point the beams pile up: each a little dimmer.
+  level *= 1.0 - 0.45 * build;
+  level *= 1.0 - 0.75 * waiting;
+
   float chase = float(int(mod(float(k) + sixteenth, 3.0)) == 0);
-  level *= 1.0 + smoothstep(0.15, 0.6, uHat) * (1.6 * chase - 0.5) * mix(1.0, 0.8, calm);
-  // The score look: lit by the drum coming at it.
+  level *= 1.0 + smoothstep(0.15, 0.6, uHat) * (1.4 * chase - 0.4) * mix(1.0, 0.8, calm);
+
   if (scoreLook > 0.5) {
     highp float ahead = abs(xn) * 1.2 * uBeatSeconds;
     float coming = max(score(SCORE_KICK, ahead), 0.8 * score(SCORE_SNARE, ahead));
-    level *= 0.2 + 2.0 * coming;
+    level *= 0.25 + 1.8 * coming;
   }
   level *= specLevel;
-  level = mix(level, max(level, 0.9), hero * shown) + hero * 0.5 * (1.0 - shown);
-  level *= 1.0 - dark;
-  level = max(level, lone * 1.4);
+  level = mix(level, max(level, 0.85), hero * shown);
   level *= 1.0 - 0.7 * uStop;
+  // White beams read far brighter than coloured ones: a neutral cover's
+  // heads run lower and thinner, so the black between them stays.
+  level *= 1.0 - 0.4 * coverMono();
   fx.level = level;
-  if (lone > 0.5) fx.angle = atan(focus.x - fx.lens.x, fx.lens.y - focus.y);
+  fx.lensLevel = max(level, 0.32 * shown);
 
-  // The lenses glow even when dark; on the hats they sparkle (lasers_lens).
-  fx.lensLevel = max(level, 0.3 * shown * (1.0 - dark) + 0.25 * dark);
-
-  // Colour: each beam shown takes the next hue of the palette, and every
-  // two bars the whole truss takes the next one, rolling across from the
-  // left over a beat. A snare heard swaps every beam to the palette's
-  // other side. A ballad sets warm rose and amber against the palette's
-  // cool, beam by beam, trading places each bar and on the snare.
+  // 100% cover-faithful fixture colors: alternate cleanly between cover swatches,
+  // snapping polarity on snare & chord changes (ZERO hueTurn, ZERO hardcoded colors).
   highp float roll = floor((uBeats + float(FIXTURES - 1 - i) * 0.04) / 8.0);
   float snared = step(0.35, uSnare);
-  // Each part of the song pairs the hues its own way; a chorus comes back as itself.
   float part = hash12(vec2(uSection, 3.7 + uSeed));
-  vec3 hue = pal(float(k) * (0.25 + 0.25 * step(0.5, part)) + roll * 0.25 + part + 0.5 * snared * (1.0 - calm));
-  int barNo = int(floor(uBeats / 4.0)) + int(snared);
+  // One swatch a head, never a blend of two (a blend is a hue the cover lacks).
+  int pick = int(float(k) * (1.0 + step(0.5, part))) + int(roll) + int(part * 4.0) + 2 * int(snared * (1.0 - calm));
+  vec3 hue = coverSwatch(pick);
   if (calm > 0.5) {
+    int barNo = int(floor(uBeats / 4.0)) + int(snared);
     int slot = (k + barNo) % 3;
-    hue = slot == 0 ? vec3(1.0, 0.32, 0.48) : (slot == 1 ? vec3(1.0, 0.62, 0.22) : hue);
-  } else if ((every == 4 || paletteNarrow() > 0.5) && k % 2 == 1) {
-    vec3 turned = max(hueTurn(hue, 0.5), 0.0);
-    hue = turned * peakOf3(hue) / max(peakOf3(turned), 0.05);
+    hue = slot == 0 ? uColorA : (slot == 1 ? uColorD : uColorE);
+  } else if (k % 2 == 1 && snared > 0.5) {
+    hue = uColorE;
   }
-  fx.color = hue;
-  // A chord change rolls a flash of the hot white across the truss.
+  fx.color = rigHue(hue, k % 4 == 0);
+
   float front = 1.0 - uChordChange;
   float flash = step(0.05, uChordChange) * exp(-pow((xn * 0.5 + 0.5) - front, 2.0) * 60.0);
-  // The lone beam is marked by a white over 1.5 (lasers.frag draws it solid).
-  fx.white = max(max(max(smoothstep(0.5, 0.9, drop), landed()), 0.7 * flash), 0.8 * hero) + 2.0 * lone;
-  fx.width = (0.05 + 0.08 * uBass + 0.1 * (1.0 - rigE) + 0.24 * calm) * (every == 1 ? 0.7 : 1.0);
-  // Narrow through a build and at the landing: light in the cores.
-  fx.width *= (1.0 - 0.4 * build) * (1.0 - 0.4 * fanOut) * (1.0 - 0.6 * lone);
+  fx.white = max(max(max(smoothstep(0.45, 0.9, drop), landed()), 0.7 * flash), 0.75 * hero);
+  fx.width = (0.22 + 0.26 * uBass + 0.25 * (1.0 - rigE) + 0.45 * calm) * (every == 1 ? 0.72 : 1.0);
+  fx.width *= (1.0 - 0.6 * build) * (1.0 - 0.35 * fanOut);
+  fx.width *= 1.0 - 0.3 * coverMono();
   return fx;
 }
 #endif
 
 #ifndef LAYER
-// Centered coordinates to the texture's.
 highp vec2 toUv(highp vec2 p) {
   return vec2(p.x * uRes.y / uRes.x, p.y) + 0.5;
 }
 
-void main() {
-  highp vec2 p = centered();
-  // Worked out once: the camera, and where this pixel is in the room.
-  highp vec4 cam = camera();
-  highp vec2 w = rot(-cam.w) * p / cam.z + cam.xy;
-  float rigE = rigEnergy();
-  float land = landing();
-  float dark = blackout();
-  float snap = kickSnap();
-  vec3 tint = hazeTint();
+// Evaluate graded cover color at panel local UV.
+vec3 sampleWallCover(highp vec2 cuv, float meanL) {
+  vec3 c = cover(cuv);
+  const vec3 LUM = vec3(0.299, 0.587, 0.114);
+  float lum = dot(c, LUM);
+  // Gentle shadow lift for dark covers (Levels, Triceratops) without tinting greys.
+  float darkCover = 1.0 - smoothstep(0.14, 0.36, meanL);
+  float lifted = lum + darkCover * 0.16 * lum / (lum + 0.08);
+  // Soft highlight compression so bright covers (Cobra) never clip pale white.
+  float shoulder = lifted / (1.0 + 0.22 * max(lifted - 0.65, 0.0));
+  c *= shoulder / max(lum, 1e-4);
+  // A pale cover (Cobra) gets its contrast back: its darks pulled down by
+  // multiplying, so its sky stays blue, not milk.
+  float bright = smoothstep(0.38, 0.62, meanL);
+  float l2 = dot(c, LUM);
+  c *= mix(1.0, smoothstep(0.08, 0.95, l2) / max(l2, 1e-3) * 0.9, bright);
+  // A cover of few colours (Levels) is graded toward its anchor swatch, so
+  // its stray greens read as its gold, not teal-olive: luminance carried
+  // in the anchor's hue.
+  float grade = 0.4 * (1.0 - smoothstep(0.12, 0.25, chromaCache)) * (1.0 - coverMono());
+  vec3 anchor = uColorA / max(peakOf3(uColorA), 0.05);
+  c = mix(c, anchor * dot(c, LUM) * 1.3, grade);
+  // Crisp LED contrast polish without neon frying (none on a dark cover,
+  // whose greens would turn teal).
+  c = saturate3(c, mix(1.0, 1.15, bright));
+  return clamp(c, 0.0, 0.95);
+}
 
-  // The haze: two slow layers of fbm drifting through the room, thicker
-  // with the bass, in the deep tint: lit only where light is.
-  highp vec2 hq = w * vec2(1.4, 2.6) + vec2(0.045, -0.02) * uDrive * 0.6;
-#ifdef FILM
-  hq += 0.35 * fbmSlope(hq * 0.5 + 3.0);
-#endif
-  vec2 hz = fbm2(hq);
-  float haze = hz.x * 0.75 + hz.y * 0.35;
-  float density = 0.55 + 0.45 * uBass + 0.25 * (1.0 - rigE);
-  float lift = smoothstep(LENS_Y, CROWD_Y, w.y);
-  // Near black, in the cover's strong hue; darker still through a build.
-  float buildDark = building() * smoothstep(0.0, 0.4, uCueBuild);
-  // A ballad's room is a lit indigo haze, not black: it fills the frame.
-  vec3 room = tint * (0.012 + 0.05 * slowSong() + (0.075 + 0.1 * slowSong()) * haze * density) * (0.7 + 0.5 * lift);
-  // A landing keeps its light in the beams' cores: the room drops away.
-  room *= (1.0 - dark) * (1.0 - 0.3 * buildDark) * (1.0 - 0.6 * fanOutOf(land) * (1.0 - 0.6 * slowSong()));
+// Compute the 3D LED video wall + flanking LED spectrum towers at wall plane.
+void evalBackWall(highp vec3 camPos, highp vec3 rd, vec4 cfg, vec3 tint, vec3 spread,
+                  float rigE, float land, float build, out vec3 wallCol, out float wallMask, out float hitDist) {
+  wallCol = vec3(0.0);
+  wallMask = 0.0;
+  hitDist = 1e6;
+  if (rd.z >= -0.02) return;
 
-  // The trails: last frame a touch larger about the focus (more on the
-  // beat), fading back to the room.
-  highp vec2 f = viewOf(focusPoint(), cam);
-  float step60 = uDt * 60.0;
-  float zoom = 1.0 - (0.004 + 0.006 * rigE + 0.01 * snap) * step60;
-  highp vec2 q = f + (p - f) * zoom;
-  vec3 prev = texture(uPrev, toUv(q)).rgb;
-  float keep = 0.4 + 0.1 * rigE - 0.2 * land - 0.3 * dark;
-  keep = mix(keep, 0.85, uStop);
-  keep = pow(max(keep, 0.0), step60);
+  highp float tBase = (WALL_Z - camPos.z) / rd.z;
+  if (tBase < 0.1) return;
+  highp vec3 hitBase = camPos + rd * tBase;
 
-  // The haze scatters what lit it: the beams' light spread wide. On the
-  // kick, the haze flares where beams cross (where it is brightest). A
-  // landing keeps its light in the beams.
-#ifdef FILM
-  vec3 spread = vec3(0.0);
-  for (int k = 0; k < 8; k++) {
-    float a = float(k) * 2.39996 + haze * 3.0;
-    float r = 0.012 + 0.013 * float(k);
-    spread += texture(uPrev, toUv(q + r * vec2(cos(a), sin(a)))).rgb;
-  }
-  spread /= 8.0;
-#else
-  vec3 spread = prev;
-#endif
-  // The whole loop (trails plus scatter) stays well under a gain of one.
-  vec3 glowing = max(spread - room, 0.0);
-  float lum = dot(glowing, vec3(0.3, 0.5, 0.2));
-  float scatter = (0.13 - 0.05 * rigE) * (0.5 + haze) * density * (1.0 - 0.7 * land) * (1.0 - dark);
-  vec3 lit = glowing * scatter;
-  lit += glowing * (lum / (1.0 + 2.0 * lum)) * (0.1 + 0.5 * uHit) * haze * (1.0 - land);
-  vec3 color = room + lit + max(prev - room, 0.0) * keep;
+  vec2 wallCenter = cfg.xy;
+  float wallS = cfg.z;
+  vec2 wq = (hitBase.xy - wallCenter) / wallS;
 
-  // The video wall: the cover at full detail behind the rig, graded to the
-  // palette, cut into 4 x 4 panels with dark seams. The kick pushes the
-  // panels at you (they swell over the seams, out from the middle, each a
-  // little differently); a snare flips half of them edge-on and back,
-  // mirrored, a new half each backbeat. The beams' scattered light falls
-  // on it, so a dark, flat cover still shows where the rig lights it.
-  vec3 wf = wallFrame();
-  vec2 wq = (w - wf.xy) / wf.z;
-  if (max(abs(wq.x), abs(wq.y)) < 1.08) {
+  // Compute cover mean luminance once when near the wall.
+  if (max(abs(wq.x), abs(wq.y)) < 1.18) {
+    const vec3 LUM = vec3(0.299, 0.587, 0.114);
+    float meanL = 0.2 * dot(
+      cover(vec2(0.5)) + cover(vec2(0.25)) + cover(vec2(0.75)) +
+      cover(vec2(0.25, 0.75)) + cover(vec2(0.75, 0.25)), LUM);
+
     const float PANELS = 3.0;
     vec2 g = (wq * 0.5 + 0.5) * PANELS;
     vec2 panel = clamp(floor(g), 0.0, PANELS - 1.0);
-    highp vec2 local = g - panel - 0.5;
     float h = hash12(panel + 17.0 * uSeed);
-    float push = (smoothstep(0.25, 0.9, max(uHit, 0.8 * uKick)) + 0.35 * uBass) * (0.6 + 0.4 * h) * (1.0 - dark);
-    vec2 outward = (panel + 0.5) / PANELS - 0.5;
-    local = (local - outward * 0.2 * push) / (0.94 + 0.1 * push);
-    float flips = step(0.5, hash12(panel + vec2(lookNumber(), 3.0)));
-    float squash = mix(1.0, abs(cos(smoothstep(0.0, 1.0, uSnare) * 1.5)), flips * (1.0 - slowSong()));
-    local.x /= max(squash, 0.05);
-    float inPanel = step(abs(local.x), 0.5) * step(abs(local.y), 0.5) * step(abs(wq.x), 1.0 + 0.1 * push) * step(abs(wq.y), 1.0 + 0.1 * push);
-    highp vec2 cuv = (panel + 0.5 + clamp(local, -0.5, 0.5)) / PANELS;
-    vec3 c = cover(cuv);
-    // Graded: its light stretched about the cover's own average (five
-    // samples), so a dark cover's shapes come up; mapped through the
-    // palette (violet darks, the anchor, hot highlights) where it is grey,
-    // its own colour made vivid where it has some.
-    const vec3 LUM = vec3(0.3, 0.5, 0.2);
-    float mean = 0.2 * dot(cover(vec2(0.5)) + cover(vec2(0.25)) + cover(vec2(0.75)) + cover(vec2(0.25, 0.75)) + cover(vec2(0.75, 0.25)), LUM);
-    float l = smoothstep(0.3 * mean, min(2.4 * mean + 0.1, 1.0), dot(c, LUM));
-    float chroma = peakOf3(c) - min(min(c.r, c.g), c.b);
-    vec3 anchor = uColorA / max(peakOf3(uColorA), 0.05);
-    vec3 ramp = l < 0.5 ? mix(tint * 0.06, tint * 0.75, l * l * 4.0) : mix(mix(tint * 0.75, anchor, smoothstep(0.5, 0.7, l)), uColorHot * 0.8, smoothstep(0.9, 1.0, l));
-    vec3 own = saturate3(c / max(peakOf3(c), 0.05), 1.7) * (0.15 + 0.95 * l);
-    c = mix(ramp, own, smoothstep(0.06, 0.25, chroma) * smoothstep(0.15, 0.4, l));
-    float scan = exp(-abs(cuv.y - (1.0 - uBar)) * 30.0);
-    float level = (0.4 + 0.08 * push + 0.15 * scan * rigE) * (1.0 - 0.35 * fanOutOf(land));
-    level *= (1.0 - dark) * (1.0 - 0.3 * buildDark);
-    // A panel's edge: a hairline seam, and a rim when it is pushed out.
-    float edge = smoothstep(0.5, 0.485, max(abs(local.x), abs(local.y)));
-    // The rig's light on it counts most where the cover is dark.
-    // A dark cover is lifted.
-    level *= mix(1.5, 1.0, smoothstep(0.08, 0.3, mean));
-    vec3 led = c * (level + min(1.6 * dot(spread, vec3(0.33)), 0.3) * (1.0 - 0.6 * l)) * edge * inPanel;
-    // On the kick the gaps between the pushed panels go dark.
-    color *= mix(1.0, 1.0 - 0.6 * push, step(max(abs(wq.x), abs(wq.y)), 1.0) * (1.0 - inPanel));
-    color = color * mix(1.0, 0.35, inPanel) + led;
-  }
+    float push = (smoothstep(0.25, 0.9, max(uHit, 0.8 * uKick)) + 0.35 * uBass) * (0.55 + 0.45 * h);
 
-  // The truss: two chords and a zigzag of struts, dark metal lit from
-  // below by the lenses and catching the haze's light.
-  highp float trussHalf = rigHalf() + 0.04;
-  float ty = w.y - TRUSS_Y;
-  float inTruss = step(abs(ty), 0.026) * step(abs(w.x), trussHalf);
-  float chords = smoothstep(0.0045, 0.002, abs(abs(ty) - 0.021));
-  highp float cell = w.x / 0.042;
-  float zig = abs(fract(cell) - 0.5) * 2.0;
-  float strut = smoothstep(0.006, 0.0025, abs(ty / 0.021 - (zig * 2.0 - 1.0)) * 0.021);
-  float metal = max(chords, strut * 0.8) * inTruss;
-  vec3 steel = tint * 0.03 + spread * 0.5 + uColorHot * 0.04 * smoothstep(0.0, -0.02, ty);
-  color = mix(color, steel * (1.0 - 0.8 * dark), metal);
+    // True 3D Z-parallax displacement for kicked panels!
+    float dZ = 0.26 * push;
+    highp float tPanel = (WALL_Z + dZ - camPos.z) / rd.z;
+    highp vec3 hitP = camPos + rd * tPanel;
+    vec2 wp = (hitP.xy - wallCenter) / wallS;
+    vec2 gp = (wp * 0.5 + 0.5) * PANELS;
+    vec2 panelP = clamp(floor(gp), 0.0, PANELS - 1.0);
+    highp vec2 local = gp - panelP - 0.5;
 
-  // The stage's lip: an LED strip. Its top rows carry the spectrum; its
-  // bottom row is the score: each coming kick (and snare, in the second
-  // colour) rides in from both ends and meets in the middle as it is
-  // heard, two seconds ahead at the ends. On the hats, a chase runs along.
-  float lipY = w.y - FLOOR_Y;
-  if (lipY > -LIP && lipY <= 0.0) {
-    highp float aspectHalf = uRes.x / uRes.y * 0.5;
-    float sx = abs(w.x) / aspectHalf;
-    highp vec2 led = vec2(w.x / 0.011, lipY / 0.0085);
-    vec2 ledCell = fract(led) - 0.5;
-    float row = floor(-lipY / 0.0085);
-    float bulb = smoothstep(0.5, 0.3, max(abs(ledCell.x), abs(ledCell.y)));
-    vec3 ledColor;
-    if (row < 2.5) {
-      float level = spectrum(0.04 + sx * 0.8) * (0.7 + 0.6 * uHit);
-      float on = step(row * 0.33, level * 1.2);
-      // Through a build's last eight beats it fills in from both ends, a
-      // step a beat, all of it lit on the last.
-      float fill = building() * clamp(1.0 - (beatsLeft() - 1.0) / 16.0, 0.0, 1.0);
-      float filled = step(1.0 - fill, sx);
-      on = mix(on, filled, building());
-      ledColor = pal(sx * 0.9 + uBeats * 0.03) * (0.15 * (1.0 - 0.8 * building()) + (1.4 + 1.2 * fill) * on);
-      // Its edge: a white-hot cell where the fill has reached.
-      ledColor += uColorHot * 2.5 * building() * step(0.02, fill) * step(abs(sx - (1.0 - fill)), 0.03);
-      // The hat chase: a block of light running across, a sixteenth a step.
-      highp float n16 = floor(uBeats * 4.0);
-      float at = mod(floor(led.x) - n16 * 3.0, 24.0);
-      ledColor += uColorHot * step(at, 2.5) * (0.2 + 1.5 * uHat) * rigE;
-    } else {
-      highp float ahead = sx * 2.0;
-      float kick = score(SCORE_KICK, ahead);
-      float snare = score(SCORE_SNARE, ahead);
-      float now = exp(-sx * 30.0);
-      ledColor = mix(uColorE, uColorHot, 0.4) * kick * 1.8 + mix(uColorF, uColorHot, 0.4) * snare * 1.8;
-      ledColor += uColorHot * now * (0.3 + 1.5 * uHit);
-      ledColor += tint * 0.04;
+    // Gentle 3D snare tilt (never hides panels below 72%).
+    float flips = step(0.5, hash12(panelP + vec2(lookNumber(), 3.0)));
+    float snareFlip = smoothstep(0.0, 0.85, uSnare) * flips * (1.0 - slowSong());
+    float tiltScale = mix(1.0, 0.74, snareFlip);
+    local.x /= tiltScale;
+
+    float inPanel = step(abs(local.x), 0.475) * step(abs(local.y), 0.475)
+                  * step(abs(wp.x), 1.02) * step(abs(wp.y), 1.02);
+
+    if (inPanel > 0.5) {
+      highp vec2 cuv = (panelP + 0.5 + local) / PANELS;
+      vec3 c = sampleWallCover(cuv, meanL);
+      float scan = exp(-abs(cuv.y - (1.0 - uBar)) * 28.0);
+      float darkLift = mix(1.22, 0.96, smoothstep(0.10, 0.35, meanL)) * mix(1.0, 1.1, smoothstep(0.42, 0.7, meanL));
+      float level = (0.58 + 0.10 * push + 0.16 * scan * rigE) * (1.0 - 0.18 * fanOutOf(land)) * darkLift;
+      level *= 1.0 - 0.15 * build;
+
+      // Crisp panel bevel highlight + snare edge accent.
+      float border = smoothstep(0.42, 0.475, max(abs(local.x), abs(local.y)));
+      vec3 rimCol = mix(uColorD, uColorA, flips) * (0.25 * push + 0.55 * snareFlip) * border;
+      float seamFade = smoothstep(0.475, 0.455, max(abs(local.x), abs(local.y)));
+
+      // Subtle micro-LED grid pitch attenuated with distance to prevent shimmer.
+      float pxFade = exp(-tPanel * 0.12);
+      float ledDot = 1.0 - 0.12 * pxFade * (0.5 - 0.5 * cos(gp.x * 48.0 * PI) * cos(gp.y * 48.0 * PI));
+
+      wallCol = (c * level + rimCol + min(spread * 0.1, vec3(0.06))) * seamFade * ledDot;
+      wallMask = 1.0;
+      hitDist = tPanel;
+      return;
+    } else if (max(abs(wq.x), abs(wq.y)) < 1.05) {
+      // Recessed dark steel frame & panel gaps behind pushed panels.
+      wallCol = uColorDeep * (0.08 + 0.08 * (1.0 - push)) + spread * 0.12;
+      wallMask = 1.0;
+      hitDist = tBase;
+      return;
     }
-    color = ledColor * bulb * (1.0 - 0.8 * dark) + tint * 0.01;
   }
 
-  // The floor: wet, so it mirrors the room above the lip, rippled, deeper
-  // in colour and fading as it comes toward you. The kick sends a ring of
-  // light out across it from the middle.
-  float below = FLOOR_Y - LIP - w.y;
-  if (below > 0.0) {
-    highp vec2 rw = vec2(w.x, FLOOR_Y - LIP + below);
-#ifdef FILM
-    float ripple = fbm(vec2(w.x * 3.0, below * 26.0 - uTime * 0.6)) - 0.5;
-#else
-    float ripple = 0.3 * sin(w.x * 17.0 + below * 90.0 - uTime * 3.0) * sin(w.x * 5.0 - below * 40.0);
-#endif
-    rw.x += ripple * (0.012 + 0.08 * below) * (1.0 + 2.0 * snap);
-    vec3 mirrored = texture(uPrev, toUv(viewOf(rw, cam))).rgb;
-    vec3 tint = mix(vec3(1.0), uColorB / max(peakOf3(uColorB), 0.05), 0.45);
-    float fade = (0.55 + 0.35 * land * (1.0 - 0.7 * slowSong()) + 0.3 * snap) * exp(-below * 4.0);
-    color = tint * (0.012 + 0.02 * slowSong() + 0.03 * haze) * (1.0 - dark) + mirrored * tint * fade;
-    float ring = length(vec2(w.x - focusPoint().x, below * 5.0));
-    color += mix(uColorD, uColorHot, 0.3) * exp(-abs(ring - (1.0 - uHit) * 0.9) * 40.0) * uHit * 0.5;
-#ifdef FILM
-    color += lit * 0.4 * smoothstep(0.55, 0.8, fbm(vec2(w.x * 1.2, below * 40.0)));
-#else
-    color += lit * 0.4 * smoothstep(0.1, 0.3, ripple);
-#endif
+  // Flanking 3D LED Equalizer Wing Pillars beside the main wall.
+  float pillarDist = abs(abs(hitBase.x - wallCenter.x) - (wallS + 0.46));
+  if (pillarDist < 0.24 && abs(hitBase.y - wallCenter.y) < wallS * 0.95) {
+    float py = (hitBase.y - (wallCenter.y - wallS * 0.95)) / (wallS * 1.9);
+    float px = (abs(hitBase.x - wallCenter.x) - (wallS + 0.46 - 0.24)) / 0.48;
+    float barIdx = floor(py * 24.0);
+    float cell = smoothstep(0.46, 0.34, abs(fract(py * 24.0) - 0.5)) * smoothstep(0.46, 0.34, abs(px - 0.5));
+    float spec = spectrum(0.05 + py * 0.78) * (0.75 + 0.55 * uHit);
+    float fut = futureSpectrum(0.05 + py * 0.78, 1.5 * uBeatSeconds);
+    float litBar = step(abs(px - 0.5) * 2.0, 0.3 + 0.7 * max(spec, 0.7 * fut));
+    // During builds, both pillars fill upward with uCueBuild!
+    float buildFill = step(py, uCueBuild);
+    litBar = mix(litBar, buildFill, build);
+    // One cover swatch a pillar, swapped by the snare, burning hot at the top.
+    float leftSide = step(hitBase.x, wallCenter.x);
+    vec3 barHue = rigHue(coverSwatch(int(lookNumber()) + int(leftSide) * 2 + int(step(0.35, uSnare))), leftSide > 0.5);
+    barHue *= 1.0 + 0.8 * smoothstep(0.6, 1.0, py);
+    wallCol = uColorDeep * 0.15 + barHue * (0.18 + 1.15 * litBar) * cell;
+    wallCol += rigHot() * 0.9 * build * step(abs(py - uCueBuild), 0.04) * cell;
+    wallMask = 1.0;
+    hitDist = tBase;
+    return;
   }
 
-  // The crowd, in front of you: heads and shoulders against the light,
-  // jumping on the kick, hands up through a drop. Rim-lit by the room.
-  if (p.y < CROWD_Y + 0.16) {
-    highp float cx = p.x * 11.0 + uSeed * 17.0;
+  // Vertical rear steel support columns behind the wall wings.
+  float colX = abs(abs(hitBase.x - wallCenter.x) - (wallS + 0.85));
+  if (colX < 0.09 && hitBase.y > STAGE_Y && hitBase.y < TRUSS_Y) {
+    float lattice = smoothstep(0.06, 0.02, abs(fract(hitBase.y * 2.6) - 0.5));
+    float edge = smoothstep(0.09, 0.03, colX);
+    wallCol = uColorDeep * 0.25 + (spread * 0.45 + uColorD * 0.08) * max(edge * 0.45, lattice);
+    wallMask = edge;
+    hitDist = tBase;
+  }
+}
+
+// Compute 3D overhead truss canopy + left/right vertical side truss towers.
+void evalTrusses(highp vec3 camPos, highp vec3 rd, vec3 tint, vec3 spread,
+                 float maxDist, out vec3 trussCol, out float trussMask) {
+  trussCol = vec3(0.0);
+  trussMask = 0.0;
+  float bestT = maxDist;
+
+  // 1. Overhead ceiling truss grid plane at Y = TRUSS_Y.
+  if (rd.y > 0.01) {
+    highp float tc = (TRUSS_Y - camPos.y) / rd.y;
+    if (tc > 0.2 && tc < bestT) {
+      highp vec3 hc = camPos + rd * tc;
+      if (abs(hc.x) < SIDE_X + 0.18 && hc.z > -2.55 && hc.z < 2.2) {
+        float px = clamp(tc * 0.004, 0.012, 0.06);
+        float zFront = smoothstep(0.11 + px, 0.04, abs(hc.z - FRONT_ARCH_Z));
+        float zMid = smoothstep(0.11 + px, 0.04, abs(hc.z - MID_ARCH_Z));
+        float zBack = smoothstep(0.11 + px, 0.04, abs(hc.z - BACK_ARCH_Z));
+        float bridge = max(zFront, max(zMid, zBack));
+        float rail = smoothstep(0.12 + px, 0.04, abs(abs(hc.x) - SIDE_X));
+        // Cross lattice struts along the bridges and side rails.
+        float zigB = smoothstep(0.04 + px, 0.015, abs(abs(fract(hc.x * 2.2) - 0.5) * 0.16 - 0.08));
+        float zigR = smoothstep(0.04 + px, 0.015, abs(abs(fract(hc.z * 2.2) - 0.5) * 0.16 - 0.08));
+        float metal = max(bridge * (0.55 + 0.45 * zigB), rail * (0.55 + 0.45 * zigR));
+        if (metal > 0.05) {
+          float fog = exp(-tc * 0.07);
+          vec3 steel = uColorDeep * 0.35 + spread * 0.65 + uColorD * 0.10 + rigHot() * 0.08 * metal;
+          trussCol = mix(tint * 0.1, steel, fog);
+          trussMask = metal * fog;
+          bestT = tc;
+        }
+      }
+    }
+  }
+
+  // 2. Left & right side vertical truss towers at X = +-SIDE_X.
+  if (abs(rd.x) > 0.01) {
+    float sgn = rd.x > 0.0 ? 1.0 : -1.0;
+    highp float ts = (sgn * SIDE_X - camPos.x) / rd.x;
+    if (ts > 0.2 && ts < bestT) {
+      highp vec3 hs = camPos + rd * ts;
+      if (hs.y > STAGE_Y && hs.y < TRUSS_Y + 0.08 && hs.z > -2.4 && hs.z < 1.6) {
+        float px = clamp(ts * 0.004, 0.012, 0.06);
+        float c0 = smoothstep(0.10 + px, 0.04, abs(hs.z - FRONT_ARCH_Z));
+        float c1 = smoothstep(0.10 + px, 0.04, abs(hs.z - MID_ARCH_Z));
+        float c2 = smoothstep(0.10 + px, 0.04, abs(hs.z - BACK_ARCH_Z));
+        float topBar = smoothstep(0.10 + px, 0.04, abs(hs.y - (TRUSS_Y - 0.25)));
+        float post = max(max(c0, c1), max(c2, topBar));
+        float brace = smoothstep(0.05 + px, 0.015, abs(fract(hs.y * 2.4) - 0.5));
+        float metal = post * (0.55 + 0.45 * brace);
+        if (metal > 0.05) {
+          float fog = exp(-ts * 0.07);
+          vec3 steel = uColorDeep * 0.35 + spread * 0.65 + uColorD * 0.10 + rigHot() * 0.07 * metal;
+          trussCol = mix(tint * 0.1, steel, fog);
+          trussMask = metal * fog;
+        }
+      }
+    }
+  }
+}
+
+void main() {
+  highp vec2 p = centered();
+  Cam3D cam = camera3D();
+  highp vec3 rd = normalize(cam.fwd * cam.focal + cam.right * p.x + cam.up * p.y);
+
+  float rigE = rigEnergy();
+  float land = landing();
+  float calm = slowSong();
+  float snap = kickSnap();
+  float build = building() * smoothstep(0.0, 0.4, uCueBuild);
+  vec3 tint = hazeTint();
+  // Smoke lit enough to read: a dark cover's haze lifted by multiplying.
+  tint *= max(1.0, 0.2 / max(peakOf3(tint), 0.02));
+  vec4 cfg = stageConfig();
+
+  // Atmospheric 3D volumetric haze projected along the view ray.
+  highp vec2 rayAng = rd.xy / (0.45 + abs(rd.z));
+  highp vec2 hq = rayAng * vec2(1.45, 2.2) + vec2(0.04, -0.02) * uDrive * 0.55;
+#ifdef FILM
+  hq += 0.32 * fbmSlope(hq * 0.5 + 3.0);
+#endif
+  vec2 hz = fbm2(hq);
+  float haze = 0.3 + 0.45 * (hz.x * 0.72 + hz.y * 0.35);
+  float density = 0.62 + 0.42 * uBass + 0.22 * (1.0 - rigE);
+  float lift = smoothstep(0.65, -0.45, rd.y);
+  // Keep chorus/drop atmosphere luminous so zero >35% dead-black traps occur.
+  vec3 room = tint * (0.09 + 0.06 * calm + 0.12 * rigE + 0.1 * fanOutOf(land) + (0.14 + 0.10 * calm) * haze * density) * (0.75 + 0.55 * lift);
+  // Subtle stage cyclorama uplight behind the center rig.
+  float stageGlow = exp(-dot(rayAng - vec2(0.0, 0.05), rayAng - vec2(0.0, 0.05)) * 2.2);
+  room += rigHue(uColorC, false) * (0.06 + 0.09 * rigE + 0.08 * land) * stageGlow;
+
+  // Temporal haze trails & scatter from uPrev around the projected 3D focus.
+  highp vec3 fProj = project3D(cam, focusPoint3D());
+  highp vec2 fUv = fProj.xy;
+  float step60 = uDt * 60.0;
+  float zoom = 1.0 - (0.004 + 0.006 * rigE + 0.01 * snap) * step60;
+  highp vec2 q = fUv + (p - fUv) * zoom;
+  vec3 prev = texture(uPrev, toUv(q)).rgb;
+  float keep = (0.38 + 0.10 * rigE - 0.18 * land) * (1.0 - 0.65 * cam.whip);
+  keep = mix(keep, 0.82, uStop);
+  keep = pow(max(keep, 0.0), step60);
+
+#ifdef FILM
+  vec3 spread = vec3(0.0);
+  for (int k = 0; k < 6; k++) {
+    float a = float(k) * 2.39996 + haze * 3.0;
+    float r = 0.014 + 0.015 * float(k);
+    spread += texture(uPrev, toUv(q + r * vec2(cos(a), sin(a)))).rgb;
+  }
+  spread /= 6.0;
+#else
+  vec3 spread = prev;
+#endif
+  vec3 glowing = max(spread - room, 0.0);
+  float lum = dot(glowing, vec3(0.3, 0.5, 0.2));
+  float scatter = (0.16 - 0.04 * rigE) * (0.55 + haze) * density * (1.0 - 0.55 * land);
+  vec3 lit = glowing * scatter + glowing * (lum / (1.0 + 2.2 * lum)) * (0.06 + 0.16 * uHit) * haze * (1.0 - 0.7 * land);
+  // The haze never piles up into fog: what it scatters stays under the beams.
+  lit /= 1.0 + 2.0 * dot(lit, vec3(0.3, 0.5, 0.2));
+  vec3 color = room + lit + max(prev - room, 0.0) * keep;
+
+  // Rear 3D video wall & flanking spectrum pillars.
+  vec3 wallCol;
+  float wallMask;
+  float wallDist;
+  evalBackWall(cam.pos, rd, cfg, tint, spread, rigE, land, build, wallCol, wallMask, wallDist);
+  if (wallMask > 0.001) {
+    color = mix(color, wallCol, wallMask);
+  }
+
+  // 3D overhead trusses & vertical side towers.
+  vec3 trussCol;
+  float trussMask;
+  evalTrusses(cam.pos, rd, tint, spread, wallDist, trussCol, trussMask);
+  if (trussMask > 0.001) {
+    color = mix(color, trussCol, trussMask);
+  }
+
+  // 3D wet reflective stage & arena floor at Y = STAGE_Y.
+  if (rd.y < -0.005) {
+    highp float tf = (STAGE_Y - cam.pos.y) / rd.y;
+    if (tf > 0.1 && tf < wallDist && tf < 24.0) {
+      highp vec3 fh = cam.pos + rd * tf;
+      float fog = exp(-tf * 0.065);
+
+      // Perspective stage floor ripple.
+#ifdef FILM
+      float ripple = fbm(vec2(fh.x * 1.15, fh.z * 1.45 - uTime * 0.45)) - 0.5;
+#else
+      float ripple = 0.28 * sin(fh.x * 6.5 + fh.z * 9.0 - uTime * 2.5) * sin(fh.x * 2.8 - fh.z * 5.0);
+#endif
+      // Reprojected reflection from uPrev + direct analytic reflection of the 3D wall!
+      highp vec3 refRd = normalize(vec3(rd.x + ripple * 0.035 * (1.0 + 1.5 * snap), -rd.y, rd.z));
+      highp vec3 refPt = fh + refRd * 3.5;
+      highp vec3 refProj = project3D(cam, refPt);
+      vec3 prevRef = refProj.z > NEAR_Z ? texture(uPrev, toUv(refProj.xy)).rgb : vec3(0.0);
+
+      vec3 wallRefCol;
+      float wallRefMask;
+      float wallRefDist;
+      evalBackWall(fh + vec3(0.0, 0.01, 0.0), refRd, cfg, tint, spread, rigE, land, build, wallRefCol, wallRefMask, wallRefDist);
+
+      vec3 refCombined = max(prevRef * 0.72, wallRefCol * wallRefMask * 0.75);
+      float fresnel = 0.35 + 0.65 * pow(1.0 - clamp(-rd.y, 0.0, 1.0), 2.2);
+      // A black wet floor: its reflections keep the colours they reflect.
+      vec3 floorTint = vec3(1.0);
+
+      // Subtle architectural stage deck grid lines for strong 3D horizon cues.
+      float grid = max(
+        smoothstep(0.035, 0.01, abs(fract(fh.x * 0.8) - 0.5)),
+        smoothstep(0.035, 0.01, abs(fract(fh.z * 0.8) - 0.5))
+      ) * exp(-tf * 0.14);
+
+      vec3 floorCol = tint * (0.1 + 0.05 * calm + 0.08 * haze + 0.1 * fanOutOf(land))
+                    + refCombined * floorTint * (0.48 + 0.35 * land + 0.25 * snap) * fresnel
+                    + uColorD * grid * (0.08 + 0.10 * rigE);
+
+      // Expanding 3D radial kick shockwave across (fh.x, fh.z).
+      float ringR = length(fh.xz - vec2(0.0, -0.35));
+      float ringWave = exp(-abs(ringR - (1.0 - uHit) * 3.6) * 6.0) * uHit * 0.65;
+      floorCol += uColorA * 1.5 * ringWave;
+
+      // 3D Curved Stage Front LED Score Lip along zEdge = 1.08 - 0.065 * x^2.
+      float zEdge = 1.08 - 0.065 * fh.x * fh.x;
+      float lipDist = abs(fh.z - zEdge);
+      if (lipDist < 0.13 && abs(fh.x) < 3.45) {
+        float sx = abs(fh.x) / 3.45;
+        float row = clamp((fh.z - (zEdge - 0.13)) / 0.26 * 4.0, 0.0, 3.99);
+        float bulb = smoothstep(0.48, 0.28, abs(fract(fh.x * 9.0) - 0.5))
+                   * smoothstep(0.48, 0.28, abs(fract(row) - 0.5));
+        vec3 ledColor;
+        if (row < 2.5) {
+          float lv = spectrum(0.04 + sx * 0.8) * (0.75 + 0.6 * uHit);
+          float on = step((2.5 - row) * 0.33, lv * 1.2);
+          float fill = building() * clamp(1.0 - (beatsLeft() - 1.0) / 16.0, 0.0, 1.0);
+          on = mix(on, step(1.0 - fill, sx), building());
+          ledColor = rigHue(mix(uColorA, uColorD, step(0.5, fract(floor(fh.x * 9.0) * 0.25 + floor(uBeats / 4.0) * 0.5))), true) * (0.20 + (1.35 + 1.1 * fill) * on);
+          ledColor += rigHot() * 2.2 * building() * step(0.02, fill) * step(abs(sx - (1.0 - fill)), 0.035);
+          highp float n16 = floor(uBeats * 4.0);
+          float at = mod(floor(fh.x * 9.0) - n16 * 3.0, 24.0);
+          ledColor += rigHot() * step(at, 2.5) * (0.25 + 1.5 * uHat) * rigE;
+        } else {
+          highp float ahead = sx * 2.0;
+          float kScore = score(SCORE_KICK, ahead);
+          float sScore = score(SCORE_SNARE, ahead);
+          float nowPulse = exp(-sx * 24.0);
+          ledColor = uColorE * kScore * 2.4 + uColorF * sScore * 2.4;
+          ledColor += rigHot() * nowPulse * (0.35 + 1.5 * uHit);
+        }
+        floorCol = mix(floorCol, ledColor * bulb + tint * 0.04, 0.92);
+      }
+
+      // 3D Receding Runway Score Rails at X = +-2.45 (perspective speed lines into stage!).
+      float railDist = abs(abs(fh.x) - 2.45);
+      if (railDist < 0.095 && fh.z > -2.35 && fh.z < 3.6) {
+        float tz = (fh.z + 2.35) / 5.95;
+        highp float ahead = tz * 2.2;
+        float kRun = score(SCORE_KICK, ahead);
+        float sRun = score(SCORE_SNARE, ahead);
+        float dash = smoothstep(0.46, 0.24, abs(fract(fh.z * 5.0) - 0.5)) * smoothstep(0.095, 0.04, railDist);
+        vec3 runCol = uColorA * (0.25 + 2.2 * kRun) + uColorD * 2.0 * sRun * (1.0 - kRun);
+        floorCol += runCol * dash;
+      }
+
+      color = mix(room, floorCol, fog);
+    }
+  }
+
+  // Crowd silhouettes only when camera is near audience height, framing bottom edge.
+  float showCrowd = smoothstep(0.35, -0.30, cam.pos.y) * (1.0 - calm * 0.5);
+  if (showCrowd > 0.05 && p.y < -0.34) {
+    highp float cx = p.x * 13.0 + uSeed * 17.0;
     float headCell = floor(cx);
-    // Across the cell, in the picture's units (a cell is 1/11 across).
-    float dx = (fract(cx) - 0.5 - 0.3 * (hash12(vec2(headCell, 5.0)) - 0.5)) / 11.0;
-    float jump = 0.012 * uHit * step(0.4, hash12(vec2(headCell, floor(uBeats))));
-    float headH = 0.05 + 0.04 * hash12(vec2(headCell, 3.0));
-    float r = 0.022;
+    float dx = (fract(cx) - 0.5 - 0.25 * (hash12(vec2(headCell, 5.0)) - 0.5)) / 13.0;
+    float jump = 0.011 * uHit * step(0.4, hash12(vec2(headCell, floor(uBeats))));
+    float headH = 0.036 + 0.03 * hash12(vec2(headCell, 3.0));
+    float r = 0.019;
     float head = headH + jump - r + sqrt(max(r * r - dx * dx, 0.0)) - step(r, abs(dx));
-    float shoulders = headH + jump - 0.045 - 0.25 * max(abs(dx) - 0.03, 0.0);
-    highp float hx = dx * 11.0;
-    float up = 0.05 + 0.5 * land + 0.25 * rigE * clamp(uDrums * 2.0, 0.0, 1.0) * (1.0 - slowSong());
+    float shoulders = headH + jump - 0.040 - 0.22 * max(abs(dx) - 0.025, 0.0);
+    float up = 0.05 + 0.5 * land + 0.25 * rigE * clamp(uDrums * 2.0, 0.0, 1.0);
     float hand = step(hash12(vec2(headCell, 7.0)), up);
-    float armX = hx - (hash12(vec2(headCell, 9.0)) - 0.5) * 0.5;
-    float arm = hand * smoothstep(0.1, 0.06, abs(armX)) * (0.13 + 0.03 * uHit);
-    float top = CROWD_Y + max(max(head, shoulders), arm) + 0.004 * sin(p.x * 190.0);
-    float crowd = smoothstep(top + 0.002, top - 0.002, p.y);
-    vec3 rim = (lit + spread * 0.5) * 1.3 * exp(-max(top - p.y, 0.0) * 70.0);
-    color = mix(color, tint * 0.008 + rim, crowd);
+    float armX = dx * 13.0 - (hash12(vec2(headCell, 9.0)) - 0.5) * 0.5;
+    float arm = hand * smoothstep(0.11, 0.06, abs(armX)) * (0.10 + 0.025 * uHit);
+    float top = -0.46 + max(max(head, shoulders), arm) + 0.003 * sin(p.x * 180.0);
+    float crowd = smoothstep(top + 0.002, top - 0.002, p.y) * showCrowd;
+    vec3 rim = (lit + spread * 0.55) * 1.4 * exp(-max(top - p.y, 0.0) * 80.0);
+    color = mix(color, uColorDeep * 0.06 + rim, crowd);
   }
 
-  // A little noise, so the haze's slow gradients don't band.
+  // A soft shoulder, so piled-up light rolls off instead of going to cream.
+  float L = dot(color, vec3(0.3, 0.5, 0.2));
+  color *= L > 0.8 ? (0.8 + (L - 0.8) / (1.0 + 1.5 * (L - 0.8))) / L : 1.0;
+
+  // Subtle dither against dark gradient banding.
   color += (hash12(gl_FragCoord.xy + fract(uTime) * 91.0) - 0.5) / 128.0;
   fragColor = vec4(max(color, 0.0), 1.0);
 }

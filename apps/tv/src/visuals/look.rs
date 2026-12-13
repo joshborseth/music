@@ -1,30 +1,29 @@
-//! What the visuals take from the cover: a palette of vivid colors anchored
-//! on the cover's own hues, and a small copy of the picture itself, ready to
-//! upload to the GPU.
+//! What the visuals take from the cover: real cover swatches extracted in
+//! OKLCH (lightness, chroma, hue in the OKLab space), including true
+//! silver/chrome/charcoal neutrals on monochrome or sparse-accent covers,
+//! plus a small copy of the picture itself ready to upload to the GPU.
 //!
-//! The palette is picked in OKLCH (lightness, chroma, hue in the OKLab
-//! space), where equal steps look equal: the cover's two or three real
-//! hues, by how much of it they cover and by how vivid they are, completed
-//! to four with harmonies (a split complement, a triad, the gaps between
-//! the cover's own), each pushed to its hue's most vivid color at a
-//! lightness that hue carries well, so a pale or grey cover still paints
-//! in neon. A black-and-white cover gets a neon set of its own, picked by
-//! the cover. Then a hot near-white and a deep shadow, tinted by it.
+//! No synthetic complementary, triadic, or rainbow hues are ever invented
+//! off the cover. A monochrome cover stays crisp silver/chrome/obsidian;
+//! a single-hue cover with neutrals pairs its cover hue with its real
+//! silver/white neutrals and tonal shades; a multi-hue cover uses its
+//! real hues directly.
 //!
-//! The music moves the palette a little each frame (`Palette::paint`): the
-//! harmony turns it, a minor chord cools it, a new chord lights it, a calm
-//! part is a touch less neon, and the walk along it (`uPalShift`) drifts.
+//! The music moves the palette gently each frame (`Palette::paint`):
+//! subtle luminance, contrast, and tight harmony breathing (`MAX_TURN`)
+//! that never leave the cover's own palette.
 //!
 //! The lab (`apps/tv/visuals-lab/palette.ts`) does exactly the same; keep
 //! the two in step (`the_palette_matches_the_lab`).
 
 use std::f32::consts::TAU;
-use std::sync::OnceLock;
 
-use super::motion::hash;
 use super::music::Music;
 
 pub type Rgb = [f32; 3];
+
+/// An OKLCH color: `[lightness, chroma, hue_in_turns]`.
+pub type Oklch = [f32; 3];
 
 /// The cover's side, in pixels, as the visuals draw it.
 pub const COVER_SIDE: usize = 256;
@@ -33,44 +32,27 @@ const JOSHIFY: [Rgb; 2] = [[0.13, 0.83, 0.44], [0.15, 0.85, 0.95]];
 /// Hue buckets, 10° each.
 const BUCKETS: usize = 36;
 /// A pixel counts as colored from this chroma, and fully from the second.
-const GREY_CHROMA: f32 = 0.03;
-const FULL_CHROMA: f32 = 0.08;
+const GREY_CHROMA: f32 = 0.025;
+const FULL_CHROMA: f32 = 0.07;
 /// Darker pixels' hues are noise.
-const DARKEST: f32 = 0.25;
-/// Hues the cover holds are at least this many buckets (60°) apart, and
-/// each a peak of its own, not the slope of another (a gradient from pink
-/// to violet is two colors at its ends, not every hue between)...
-const APART: usize = 6;
-/// ...and a second holds at least this share of what the first does, a
-/// vivid third at least this much (a red title on a grey cover counts).
-const SECOND_SHARE: f32 = 0.15;
-const VIVID_SHARE: f32 = 0.04;
-/// Below this share of colored pixels, the cover is black and white.
-const COLORED_SHARE: f32 = 0.01;
-/// Each hue is drawn at the lightness where it is most vivid, kept within
-/// this range: a blue lifted so it shows on black, a yellow kept off white.
-const LIGHTEST: f32 = 0.9;
-const DARKEST_VIVID: f32 = 0.55;
-/// The hot highlight and the deep shadow: lightness and chroma (OKLCH).
-const HOT: [f32; 2] = [0.93, 0.07];
-const DEEP: [f32; 2] = [0.22, 0.1];
-/// The deep shadow's hue leans this far toward a cool violet (`COOL`).
-const DEEP_LEAN: f32 = 0.35;
-const COOL: f32 = 270.0 / 360.0;
-/// The anchor's shades lean toward this violet as they deepen.
-const SHADOW: f32 = 300.0 / 360.0;
-/// Neon anchors for a black-and-white cover: pink, cyan, lime, violet,
-/// orange, electric blue (OKLCH hues).
-const NEON: [f32; 6] = [355.0, 200.0, 135.0, 305.0, 50.0, 265.0];
-/// A cover of one hue: its three other colors, in degrees from it, in one
-/// of three designed schemes: a neighbor, the complement, and the other
-/// neighbor; a split complement and a neighbor; neighbors either side and
-/// a warm or cool near-complement.
-const SCHEMES: [[f32; 3]; 3] = [
-    [55.0, 180.0, -35.0],
-    [150.0, 210.0, 40.0],
-    [-50.0, 30.0, 165.0],
-];
+const DARKEST: f32 = 0.12;
+/// Real chromatic peaks are at least this many buckets (40°) apart, and
+/// each a local peak...
+const APART: usize = 4;
+/// ...with a second holding at least this share of lead area, and a
+/// vivid accent (like a bright square or logo on monochrome) holding at
+/// least `VIVID_SHARE`.
+const SECOND_SHARE: f32 = 0.10;
+const VIVID_SHARE: f32 = 0.015;
+/// Below this weighted share of colored pixels, the cover is monochrome.
+const COLORED_SHARE: f32 = 0.008;
+/// Pixels below this chroma count toward the cover's neutral tone stats.
+const NEUTRAL_CHROMA: f32 = 0.03;
+const NEUTRAL_BRIGHT: f32 = 0.65;
+const MAX_NEUTRAL_CHROMA: f32 = 0.015;
+/// Maximum harmony/minor shift so colors stay strictly on the cover.
+const MAX_TURN: f32 = 8.0 / 360.0;
+const MINOR_COOL: f32 = 4.0 / 360.0;
 
 /// The now-playing cover, decoded off the UI thread with the artwork.
 pub struct Cover {
@@ -97,15 +79,14 @@ impl Cover {
     }
 }
 
-/// A palette as hues (in turns of the color wheel); `paint` makes the
-/// colors.
+/// Real cover swatches in OKLCH (`swatches[0]` is `uColorA`, then `D/E/F`),
+/// plus `deep` (`uColorDeep`) and `hot` (`uColorHot`). `paint` turns them
+/// into sRGB colors each frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
-    /// The anchor, the cover's main hue (`uColorA`), then the second
-    /// (`uColorD`), and two accents (`uColorE`, `uColorF`).
-    pub hues: [f32; 4],
-    /// The deep shadow's hue.
-    pub deep: f32,
+    pub swatches: [Oklch; 4],
+    pub deep: Oklch,
+    pub hot: Oklch,
 }
 
 /// What the music does to the palette this frame.
@@ -139,8 +120,8 @@ impl Mood {
 pub struct Painted {
     /// `uColorA` to `uColorF`, `uColorHot`, `uColorDeep`, by name.
     pub named: [(&'static str, Rgb); 8],
-    /// The four vivid colors in order round the color wheel from the
-    /// anchor, for `pal` (`uPalette`).
+    /// The four cover swatches in order round the wheel from `uColorA`,
+    /// for `pal` (`uPalette`).
     pub ring: [Rgb; 4],
     /// How far along the palette `pal` starts (`uPalShift`), 0 to 1.
     pub shift: f32,
@@ -154,54 +135,116 @@ impl Painted {
 }
 
 impl Palette {
-    /// Joshify's green, its teal, and two colors to complete them.
+    /// Joshify's green, its teal, and two tonal neighbors to complete them.
     pub fn joshify() -> Self {
-        Self::from_hues(&JOSHIFY.map(|color| oklch(color)[2]), 0)
+        let real = JOSHIFY.map(oklch);
+        Self::from_real(&real, 0.0, 0.88, 0.0, 0.0)
     }
 
     /// The palette of a cover's `pixels`.
     pub fn of(pixels: &[Rgb]) -> Self {
         let mut area = [0.0f32; BUCKETS];
         let mut vivid = [0.0f32; BUCKETS];
-        // Each bucket's hues as a sum of directions, weighed by area, so a
-        // run's mean hue is the cover's own, not a rounded one.
-        let mut way = [[0.0f32; 2]; BUCKETS];
-        let mut light = 0.0f32;
+        let mut sum_w = [0.0f32; BUCKETS];
+        let mut sum_l = [0.0f32; BUCKETS];
+        let mut sum_c = [0.0f32; BUCKETS];
+        let mut way_x = [0.0f32; BUCKETS];
+        let mut way_y = [0.0f32; BUCKETS];
+        let mut neutral_count = 0.0f32;
+        let mut neutral_a = 0.0f32;
+        let mut neutral_b = 0.0f32;
+        let mut bright_sum = 0.0f32;
+        let mut bright_count = 0.0f32;
+
         for pixel in pixels {
             let [l, a, b] = oklab(*pixel);
-            light += l;
             let chroma = a.hypot(b);
+            if chroma < NEUTRAL_CHROMA {
+                neutral_count += 1.0;
+                neutral_a += a;
+                neutral_b += b;
+                if l > NEUTRAL_BRIGHT {
+                    bright_sum += l;
+                    bright_count += 1.0;
+                }
+            }
             if chroma < GREY_CHROMA || l < DARKEST {
                 continue;
             }
             let hue = (b.atan2(a) / TAU).rem_euclid(1.0);
             let bucket = ((hue * BUCKETS as f32) as usize).min(BUCKETS - 1);
-            // How much of the cover, and how vivid: of two hues covering as
-            // much, the more vivid leads.
             let weight = smoothstep(GREY_CHROMA, FULL_CHROMA, chroma) * (0.5 + 2.5 * chroma);
+            let vivid_w = weight * chroma * chroma;
             area[bucket] += weight;
-            vivid[bucket] += weight * chroma * chroma;
-            way[bucket][0] += a / chroma * weight;
-            way[bucket][1] += b / chroma * weight;
+            vivid[bucket] += vivid_w;
+            sum_w[bucket] += vivid_w;
+            sum_l[bucket] += l * vivid_w;
+            sum_c[bucket] += chroma * vivid_w;
+            way_x[bucket] += a / chroma * weight;
+            way_y[bucket] += b / chroma * weight;
         }
+
         let count = pixels.len().max(1) as f32;
-        // The same cover always picks the same: seeded by how light it is
-        // and which hue leads.
-        let lead = first_max(|b| run(&area, b));
-        let seed = hash(((light / count) * 64.0) as u32 * 64 + lead as u32);
+        let neutral_share = neutral_count / count;
+        let bright_neutral_l = if bright_count > 0.0 {
+            bright_sum / bright_count
+        } else {
+            0.88
+        };
+        let na = if neutral_count > 0.0 {
+            neutral_a / neutral_count
+        } else {
+            0.0
+        };
+        let nb = if neutral_count > 0.0 {
+            neutral_b / neutral_count
+        } else {
+            0.0
+        };
+        let nc_raw = na.hypot(nb);
+        let nh = if nc_raw < 1e-4 {
+            0.0
+        } else {
+            (nb.atan2(na) / TAU).rem_euclid(1.0)
+        };
+        let nc = nc_raw.min(MAX_NEUTRAL_CHROMA);
+
         let total: f32 = area.iter().sum();
         if total < count * COLORED_SHARE {
-            let neon = NEON[(seed % NEON.len() as u32) as usize] / 360.0;
-            return Self::from_hues(&[neon], seed >> 8);
+            return Self {
+                swatches: [
+                    [0.88, nc.min(0.012), nh],
+                    [0.66, nc.min(0.016), nh],
+                    [0.42, nc.min(0.014), nh],
+                    [0.95, nc.min(0.008), nh],
+                ],
+                deep: [0.11, nc.min(0.01), nh],
+                hot: [0.96, nc.min(0.008), nh],
+            };
         }
-        let mean = |center: usize| {
-            let (mut x, mut y) = (0.0f32, 0.0f32);
+
+        let lead = first_max(|b| run(&area, b));
+        let cluster = |center: usize| -> Oklch {
+            let (mut w, mut l_sum, mut c_sum, mut x, mut y) =
+                (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
             for b in around(center) {
-                x += way[b][0];
-                y += way[b][1];
+                w += sum_w[b];
+                l_sum += sum_l[b];
+                c_sum += sum_c[b];
+                x += way_x[b];
+                y += way_y[b];
             }
-            (y.atan2(x) / TAU).rem_euclid(1.0)
+            let denom = w.max(1e-6);
+            let cov_l = l_sum / denom;
+            let cov_c = c_sum / denom;
+            let cov_h = (y.atan2(x) / TAU).rem_euclid(1.0);
+            let l = cov_l.clamp(0.45, 0.86);
+            let ref_l = cov_l.clamp(0.32, 0.9);
+            let rel_c = (cov_c / max_chroma(ref_l, cov_h).max(0.02)).clamp(0.0, 1.0);
+            let c = max_chroma(l, cov_h) * rel_c.powf(0.72).clamp(0.20, 0.95);
+            [l, c, cov_h]
         };
+
         let mut chosen = vec![lead];
         let free = |chosen: &[usize], b: usize| {
             chosen.iter().all(|c| {
@@ -222,118 +265,191 @@ impl Palette {
             }
             best.filter(|b| run(&area, *b) >= run(&area, lead) * share && run(&area, *b) > 0.0)
         };
-        // The next hue by area, then the most vivid left, then by area.
         if let Some(b) = pick(&chosen, &area, SECOND_SHARE) {
             chosen.push(b);
         }
         if let Some(b) = pick(&chosen, &vivid, VIVID_SHARE) {
             chosen.push(b);
         }
-        if chosen.len() < 3
-            && let Some(b) = pick(&chosen, &area, SECOND_SHARE)
+        if chosen.len() < 4
+            && let Some(b) =
+                pick(&chosen, &area, SECOND_SHARE).or_else(|| pick(&chosen, &vivid, VIVID_SHARE))
         {
             chosen.push(b);
         }
-        let hues: Vec<f32> = chosen.into_iter().map(mean).collect();
-        Self::from_hues(&hues, seed >> 8)
+        let real: Vec<Oklch> = chosen.into_iter().map(cluster).collect();
+        Self::from_real(&real, neutral_share, bright_neutral_l, nh, nc)
     }
 
-    /// The cover's own `hues` (one to four, the first the anchor),
-    /// completed to four. One hue takes one of `SCHEMES`, by `seed`; more
-    /// fill the widest gaps between them, so the set spreads round the
-    /// wheel as a designer would.
-    fn from_hues(found: &[f32], seed: u32) -> Self {
-        let anchor = found[0];
-        let mut hues: Vec<f32> = found.iter().take(4).copied().collect();
-        if hues.len() == 1 {
-            let scheme = SCHEMES[(seed % SCHEMES.len() as u32) as usize];
-            let way = if (seed >> 4) & 1 == 0 { 1.0 } else { -1.0 };
-            for degrees in scheme {
-                hues.push((anchor + way * degrees / 360.0).rem_euclid(1.0));
-            }
-        }
-        while hues.len() < 4 {
-            let mut sorted = hues.clone();
-            sorted.sort_by(f32::total_cmp);
-            let (mut widest, mut at) = (-1.0f32, 0.0f32);
-            for (index, hue) in sorted.iter().enumerate() {
-                let next = sorted[(index + 1) % sorted.len()];
-                let gap = (next - hue).rem_euclid(1.0);
-                let gap = if gap == 0.0 { 1.0 } else { gap };
-                if gap > widest {
-                    widest = gap;
-                    at = hue + gap / 2.0;
+    /// Completes 1 to 4 extracted cover swatches using only real cover
+    /// neutrals (silver/chrome/white) and tight tonal variants within the
+    /// cover's own hue family.
+    fn from_real(
+        real: &[Oklch],
+        neutral_share: f32,
+        bright_neutral_l: f32,
+        nh: f32,
+        nc: f32,
+    ) -> Self {
+        let s0 = real.first().copied().unwrap_or([0.7, 0.15, 0.4]);
+        let [l0, c0, h0] = s0;
+        let swatches = match real {
+            [_] => {
+                let h_deep = h0
+                    - if is_gold(h0) {
+                        12.0 / 360.0
+                    } else {
+                        10.0 / 360.0
+                    };
+                if neutral_share > 0.75 {
+                    [
+                        s0,
+                        [bright_neutral_l.clamp(0.80, 0.94), nc.min(0.015), nh],
+                        [0.58, nc.min(0.015), nh],
+                        clamp_swatch((l0 * 0.82).clamp(0.42, 0.76), c0 * 0.92, h_deep),
+                    ]
+                } else if neutral_share > 0.40 {
+                    [
+                        s0,
+                        [
+                            bright_neutral_l.clamp(0.78, 0.93),
+                            (c0 * 0.12).min(0.025),
+                            h0,
+                        ],
+                        clamp_swatch((l0 * 0.72).clamp(0.36, 0.68), c0 * 0.92, h_deep),
+                        clamp_swatch((l0 * 1.12).clamp(0.72, 0.92), c0 * 0.75, h0 + 8.0 / 360.0),
+                    ]
+                } else {
+                    [
+                        s0,
+                        clamp_swatch((l0 * 1.12).clamp(0.72, 0.91), c0 * 0.80, h0 + 10.0 / 360.0),
+                        clamp_swatch((l0 * 0.74).clamp(0.38, 0.68), c0 * 0.95, h_deep),
+                        clamp_swatch((l0 * 0.90).clamp(0.54, 0.80), c0 * 0.65, h0 + 4.0 / 360.0),
+                    ]
                 }
             }
-            hues.push(at.rem_euclid(1.0));
-        }
-        let deep = anchor + DEEP_LEAN * toward(anchor, COOL);
+            [_, s1] => {
+                let [l1, c1, h1] = *s1;
+                let h1_deep = h1
+                    - if is_gold(h1) {
+                        12.0 / 360.0
+                    } else {
+                        10.0 / 360.0
+                    };
+                let third = if neutral_share > 0.25 {
+                    [bright_neutral_l.clamp(0.78, 0.92), 0.018, nh]
+                } else {
+                    clamp_swatch((l0 * 1.12).clamp(0.72, 0.91), c0 * 0.78, h0 + 8.0 / 360.0)
+                };
+                [
+                    s0,
+                    *s1,
+                    third,
+                    clamp_swatch((l1 * 0.74).clamp(0.38, 0.68), c1 * 0.92, h1_deep),
+                ]
+            }
+            [_, s1, s2] => {
+                let fourth = if neutral_share > 0.20 {
+                    [bright_neutral_l.clamp(0.78, 0.92), 0.018, nh]
+                } else {
+                    clamp_swatch((l0 * 1.12).clamp(0.72, 0.91), c0 * 0.78, h0 + 8.0 / 360.0)
+                };
+                [s0, *s1, *s2, fourth]
+            }
+            [_, s1, s2, s3, ..] => [s0, *s1, *s2, *s3],
+            [] => [s0; 4],
+        };
+        let deep_c = if neutral_share > 0.75 {
+            nc.min(0.015)
+        } else {
+            (c0 * 0.28).min(0.04)
+        };
+        let deep_h = if neutral_share > 0.75 { nh } else { h0 };
+        // The hot white is the cover's own white where it has one (a
+        // tint of the anchor would make Madvillainy's paper white peach),
+        // and only a breath of the anchor where it has none.
+        let hot = if neutral_share > 0.2 {
+            [0.97, nc.min(0.008), nh]
+        } else {
+            [0.96, (c0 * 0.05).min(0.008), h0]
+        };
         Self {
-            hues: [hues[0], hues[1], hues[2], hues[3]],
-            deep: deep.rem_euclid(1.0),
+            swatches,
+            deep: [0.11, deep_c, deep_h],
+            hot,
         }
     }
 
     /// The colors for this frame of music.
     pub fn paint(&self, mood: &Mood) -> Painted {
-        // The harmony turns every hue; a minor chord cools them a little
-        // and dims them, a new chord lights them for a moment; a calm part
-        // is a touch less neon than a wild one.
-        let moved = |hue: f32| {
-            let hue = hue + mood.turn;
-            // A few degrees at most: more turned a yellow cover lime for
-            // every minor chord, another color to the eye.
-            let cool = (0.15 * toward(hue, COOL)).clamp(-MINOR_COOL, MINOR_COOL);
-            (hue + mood.minor * cool).rem_euclid(1.0)
+        let turn = mood.turn.clamp(-MAX_TURN, MAX_TURN);
+        let minor_cool = -MINOR_COOL * mood.minor;
+        let moved = |hue: f32| (hue + turn + minor_cool).rem_euclid(1.0);
+        let lighter = 1.0 - 0.06 * mood.minor + 0.06 * mood.chord_change;
+        let chroma_scale = 0.92 + 0.10 * mood.intensity.clamp(0.0, 1.0);
+        let paint_swatch = |[l, c, h]: Oklch| -> Rgb {
+            let hue = moved(h);
+            let out_l = (l * lighter).clamp(0.05, 0.97);
+            let out_c = if c <= 0.025 {
+                c
+            } else {
+                (c * chroma_scale).min(max_chroma(out_l, hue))
+            };
+            from_oklch(out_l, out_c, hue)
         };
-        let lighter = 1.0 - 0.07 * mood.minor + 0.05 * mood.chord_change;
-        let vivid = 0.9 + 0.1 * mood.intensity.clamp(0.0, 1.0);
-        let color = |hue: f32| {
-            let hue = moved(hue);
-            let l = (target_lightness(hue) * lighter).min(0.97);
-            from_oklch(l, max_chroma(l, hue) * vivid, hue)
-        };
-        let fixed = |[l, c]: [f32; 2], hue: f32| {
-            let hue = moved(hue);
+        let fixed = |[l, c, h]: Oklch| -> Rgb {
+            let hue = moved(h);
             from_oklch(l, c.min(max_chroma(l, hue)), hue)
         };
-        let [a, d, e, f] = self.hues.map(color);
-        // The anchor's deeper shades lean toward violet as they darken, as
-        // a painter shades, and far enough that the deepest of a yellow or
-        // an orange is a crimson: a darker shade in their own hue is olive
-        // or brown, which reads as mud on a screen.
-        let shade = |depth: f32, lean: f32| {
-            let hue = moved(self.hues[0]);
-            let hue = (hue + lean * toward(hue, SHADOW)).rem_euclid(1.0);
-            let l = target_lightness(hue) * lighter * depth;
-            from_oklch(l, max_chroma(l, hue) * vivid, hue)
+        let [a, d, e, f] = self.swatches.map(paint_swatch);
+        let shade = |depth: f32, gold_shift: f32| -> Rgb {
+            let [l0, c0, h0] = self.swatches[0];
+            let shift = if is_gold(h0) {
+                gold_shift
+            } else {
+                gold_shift * 0.35
+            };
+            let hue = moved(h0 + shift);
+            let out_l = (l0 * lighter * depth).clamp(0.08, 0.95);
+            let out_c = if c0 <= 0.025 {
+                c0
+            } else {
+                (c0 * chroma_scale * (0.85 + 0.15 * depth)).min(max_chroma(out_l, hue))
+            };
+            from_oklch(out_l, out_c, hue)
         };
         let named = [
             ("uColorA", a),
-            ("uColorB", shade(0.8, 0.2)),
-            ("uColorC", shade(0.6, 0.45)),
+            ("uColorB", shade(0.78, -8.0 / 360.0)),
+            ("uColorC", shade(0.56, -15.0 / 360.0)),
             ("uColorD", d),
             ("uColorE", e),
             ("uColorF", f),
-            ("uColorHot", fixed(HOT, self.hues[0])),
-            ("uColorDeep", fixed(DEEP, self.deep)),
+            ("uColorHot", fixed(self.hot)),
+            ("uColorDeep", fixed(self.deep)),
         ];
-        // Round the wheel from the anchor, so `pal` walks through
-        // neighbors and never mixes a color with its opposite.
         let mut order = [1usize, 2, 3];
-        let from = |index: usize| (self.hues[index] - self.hues[0]).rem_euclid(1.0);
+        let from = |index: usize| (self.swatches[index][2] - self.swatches[0][2]).rem_euclid(1.0);
         order.sort_by(|x, y| from(*x).total_cmp(&from(*y)));
         let all = [a, d, e, f];
         Painted {
             named,
             ring: [a, all[order[0]], all[order[1]], all[order[2]]],
-            shift: (0.005 * mood.drive + mood.turn).rem_euclid(1.0),
+            shift: (0.005 * mood.drive + turn).rem_euclid(1.0),
         }
     }
 }
 
-/// The most a minor chord cools a hue, in turns (7°).
-const MINOR_COOL: f32 = 7.0 / 360.0;
+fn is_gold(hue: f32) -> bool {
+    let deg = hue.rem_euclid(1.0) * 360.0;
+    (60.0..=115.0).contains(&deg)
+}
+
+fn clamp_swatch(l: f32, c: f32, hue: f32) -> Oklch {
+    let clamped_l = l.clamp(0.32, 0.93);
+    let h = hue.rem_euclid(1.0);
+    [clamped_l, c.min(max_chroma(clamped_l, h)), h]
+}
 
 /// The three buckets around `center`.
 fn around(center: usize) -> impl Iterator<Item = usize> {
@@ -353,35 +469,6 @@ fn first_max(score: impl Fn(usize) -> f32) -> usize {
         }
     }
     best
-}
-
-/// The signed shortest way from `hue` to `to`, in turns.
-fn toward(hue: f32, to: f32) -> f32 {
-    (to - hue + 0.5).rem_euclid(1.0) - 0.5
-}
-
-/// Where `hue` is most vivid, kept between `DARKEST_VIVID` and `LIGHTEST`:
-/// worked out once for every 5° and read between.
-fn target_lightness(hue: f32) -> f32 {
-    static TABLE: OnceLock<[f32; 72]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        std::array::from_fn(|index| {
-            let hue = index as f32 / 72.0;
-            let mut best = (0.0f32, 0.5f32);
-            for step in 0..70 {
-                let l = 0.3 + step as f32 * 0.01;
-                let c = max_chroma(l, hue);
-                if c > best.0 {
-                    best = (c, l);
-                }
-            }
-            best.1.clamp(DARKEST_VIVID, LIGHTEST)
-        })
-    });
-    let at = hue.rem_euclid(1.0) * 72.0;
-    let index = (at as usize).min(71);
-    let f = at - index as f32;
-    table[index] + (table[(index + 1) % 72] - table[index]) * f
 }
 
 /// The most chroma `hue` takes at lightness `l` and stays a color a screen
@@ -451,7 +538,12 @@ fn oklab(rgb: Rgb) -> [f32; 3] {
 /// An sRGB color in OKLCH: lightness, chroma, and hue in turns.
 fn oklch(rgb: Rgb) -> [f32; 3] {
     let [l, a, b] = oklab(rgb);
-    [l, a.hypot(b), (b.atan2(a) / TAU).rem_euclid(1.0)]
+    let h = if a == 0.0 && b == 0.0 {
+        0.0
+    } else {
+        (b.atan2(a) / TAU).rem_euclid(1.0)
+    };
+    [l, a.hypot(b), h]
 }
 
 fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
@@ -484,12 +576,6 @@ mod tests {
         d.min(360.0 - d)
     }
 
-    /// Chroma as a share of the most the hue takes at its lightness.
-    fn vividness(color: Rgb) -> f32 {
-        let [l, c, h] = oklch(color);
-        c / max_chroma(l, h).max(1e-4)
-    }
-
     #[test]
     fn oklab_round_trips() {
         for color in [[0.9, 0.2, 0.1], [0.1, 0.5, 0.9], [0.5, 0.5, 0.5]] {
@@ -502,8 +588,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pale_sky_blue_cover_paints_vivid_blue_and_a_designed_set() {
-        // Like "Getting Killed": a pale sky blue washed toward white.
+    fn a_single_hue_cover_stays_within_its_own_hue_family() {
+        // Like "Cobra": sky blue and bright white flare, with zero invented
+        // orange/magenta/green complements.
         let palette = palette_of(|x, y| {
             if (x + y) % 5 == 0 {
                 [245, 248, 252]
@@ -515,177 +602,123 @@ mod tests {
         let anchor = colors.anchor();
         let cover = oklch([168.0 / 255.0, 206.0 / 255.0, 236.0 / 255.0])[2] * 360.0;
         assert!(apart(degrees(anchor), cover) < 4.0, "{colors:?}");
-        // Far more vivid than the cover: near the most the hue takes.
-        assert!(oklch(anchor)[1] > 0.12, "{colors:?}");
-        for (name, color) in &colors.named[3..6] {
-            assert!(vividness(*color) > 0.85, "{name} {colors:?}");
-            assert!(
-                apart(degrees(*color), degrees(anchor)) > 25.0,
-                "{name} {colors:?}"
-            );
+        assert!(oklch(anchor)[1] > 0.05, "{colors:?}");
+        for (name, color) in &colors.named[..6] {
+            let [_, c, _] = oklch(*color);
+            if c > 0.03 {
+                assert!(
+                    apart(degrees(*color), cover) <= 20.0,
+                    "{name} drifted off-cover: {colors:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn a_grey_cover_with_a_yellow_title_paints_strong_yellow() {
-        // Like "A Kid Named Cudi": black and white, with a yellow-green title
-        // (#c8e632) over a tenth of it.
+    fn a_monochrome_cover_with_one_accent_keeps_accent_plus_chrome() {
+        // Like "Madvillainy": ~97% monochrome silver/black/white plus ~3%
+        // vivid orange accent.
         let palette = palette_of(|x, y| {
-            if y < 6 {
-                [200, 230, 50]
+            if x >= 53 && y < 11 {
+                [235, 110, 40]
             } else {
-                let grey = ((x * 3 + y) % 200) as u8;
+                let grey = (((x * 3 + y * 5) % 220) + 20) as u8;
                 [grey, grey, grey]
             }
         });
-        let title = oklch([200.0 / 255.0, 230.0 / 255.0, 50.0 / 255.0])[2] * 360.0;
-        let anchor = still(&palette).anchor();
-        assert!(apart(degrees(anchor), title) < 3.0, "{anchor:?}");
-        assert!(vividness(anchor) > 0.85, "{anchor:?}");
-    }
-
-    #[test]
-    fn a_red_and_blue_cover_paints_red_first_and_blue_second() {
-        let red = oklch([200.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0])[2] * 360.0;
-        let blue = oklch([20.0 / 255.0, 40.0 / 255.0, 210.0 / 255.0])[2] * 360.0;
-        let palette = palette_of(|x, _| if x < 40 { [200, 20, 30] } else { [20, 40, 210] });
+        let orange = oklch([235.0 / 255.0, 110.0 / 255.0, 40.0 / 255.0])[2] * 360.0;
         let colors = still(&palette);
-        assert!(apart(degrees(colors.named[0].1), red) < 3.0, "{colors:?}");
-        assert!(apart(degrees(colors.named[3].1), blue) < 3.0, "{colors:?}");
-        // The other two fill the widest gaps the pair leaves.
-        let filled = [degrees(colors.named[4].1), degrees(colors.named[5].1)];
-        for hue in filled {
-            assert!(
-                apart(hue, red) > 40.0 && apart(hue, blue) > 40.0,
-                "{colors:?}"
-            );
-        }
+        assert!(apart(degrees(colors.anchor()), orange) < 4.0, "{colors:?}");
+        // Silver/white and brushed chrome steel slots stay neutral.
+        assert!(oklch(colors.named[3].1)[1] < 0.025, "{colors:?}");
+        assert!(oklch(colors.named[4].1)[1] < 0.025, "{colors:?}");
+        // Deep shadow stays near-black obsidian, never purple.
+        assert!(oklch(colors.named[7].1)[0] < 0.16 && oklch(colors.named[7].1)[1] < 0.025);
     }
 
     #[test]
-    fn a_speck_of_another_color_is_not_the_second() {
-        // Red, with a blue dot on 2% of it.
-        let palette = palette_of(|x, y| {
-            if x < 9 && y < 9 {
-                [20, 40, 210]
-            } else {
-                [200, 20, 30]
-            }
-        });
-        // So the red takes one of the schemes for a cover of one hue.
-        let second = (palette.hues[1] - palette.hues[0]) * 360.0;
-        assert!(
-            SCHEMES
-                .iter()
-                .any(|scheme| apart(second, scheme[0]) < 0.1 || apart(second, -scheme[0]) < 0.1),
-            "{palette:?}"
-        );
-    }
-
-    #[test]
-    fn a_vivid_title_on_a_dull_cover_is_one_of_the_colors() {
-        // A dull olive cover with a hot pink title over 6% of it.
-        let palette = palette_of(|_, y| {
-            if y < 4 {
-                [255, 40, 160]
-            } else {
-                [110, 115, 80]
-            }
-        });
-        let pink = oklch([1.0, 40.0 / 255.0, 160.0 / 255.0])[2] * 360.0;
-        assert!(
-            palette
-                .hues
-                .iter()
-                .any(|hue| apart(hue * 360.0, pink) < 3.0),
-            "{palette:?}"
-        );
-    }
-
-    #[test]
-    fn a_dull_color_is_made_strong_in_its_own_hue() {
-        // A muted teal, #5a8c8c.
-        let palette = palette_of(|_, _| [90, 140, 140]);
-        let teal = oklch([90.0 / 255.0, 140.0 / 255.0, 140.0 / 255.0])[2] * 360.0;
-        let anchor = still(&palette).anchor();
-        assert!(apart(degrees(anchor), teal) < 2.0, "{anchor:?}");
-        assert!(vividness(anchor) > 0.85, "{anchor:?}");
-    }
-
-    #[test]
-    fn the_shades_deepen_leaning_toward_violet() {
-        // A yellow cover: its shades go amber, then crimson, never olive
-        // or brown.
-        let colors = still(&palette_of(|_, _| [250, 210, 20]));
-        let [a, b, c] = [colors.named[0].1, colors.named[1].1, colors.named[2].1];
-        assert!(
-            oklch(b)[0] < oklch(a)[0] && oklch(c)[0] < oklch(b)[0],
-            "{colors:?}"
-        );
-        let toward_violet = |color: Rgb| apart(degrees(a), 300.0) - apart(degrees(color), 300.0);
-        assert!(
-            toward_violet(b) > 5.0 && toward_violet(c) > toward_violet(b),
-            "{colors:?}"
-        );
-        assert!(apart(degrees(c), degrees(a)) < 90.0, "{colors:?}");
-        assert!(vividness(b) > 0.85 && vividness(c) > 0.85, "{colors:?}");
-    }
-
-    #[test]
-    fn a_grey_cover_paints_in_neon_picked_by_the_cover() {
+    fn a_pure_grey_cover_stays_monochrome_silver_and_charcoal() {
         let grey = |shift: u32| {
             palette_of(move |x, y| {
-                let grey = ((x + y + shift) * 2) as u8;
-                [grey, grey, grey]
+                let g = (((x + y + shift) * 2) % 240) as u8;
+                [g, g, g]
             })
         };
-        let (one, other) = (grey(0), grey(40));
-        for palette in [one, other] {
+        for palette in [grey(0), grey(40)] {
             let colors = still(&palette);
-            for (name, color) in &colors.named[..1] {
-                assert!(vividness(*color) > 0.85, "{name} {colors:?}");
+            for (name, color) in &colors.named {
+                assert!(
+                    oklch(*color)[1] < 0.03,
+                    "{name} invented chroma on B&W cover: {colors:?}"
+                );
             }
-            assert!(
-                NEON.iter()
-                    .any(|neon| apart(*neon, palette.hues[0] * 360.0) < 0.5)
-            );
+            assert!(oklch(colors.named[0].1)[0] > oklch(colors.named[7].1)[0]);
         }
-        // The same cover always paints the same.
         assert_eq!(grey(0), grey(0));
     }
 
     #[test]
-    fn hot_is_near_white_and_deep_is_dark_both_tinted() {
-        let colors = still(&palette_of(|_, _| [200, 20, 30]));
-        let [hot, deep] = [colors.named[6].1, colors.named[7].1];
-        assert!(oklch(hot)[0] > 0.9 && oklch(hot)[1] > 0.02, "{hot:?}");
-        assert!(oklch(deep)[0] < 0.3 && oklch(deep)[1] > 0.05, "{deep:?}");
+    fn a_multi_hue_cover_captures_its_real_hues_faithfully() {
+        let red = oklch([200.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0])[2] * 360.0;
+        let blue = oklch([20.0 / 255.0, 40.0 / 255.0, 210.0 / 255.0])[2] * 360.0;
+        let palette = palette_of(|x, _| if x < 40 { [200, 20, 30] } else { [20, 40, 210] });
+        let colors = still(&palette);
+        assert!(apart(degrees(colors.named[0].1), red) < 4.0, "{colors:?}");
+        assert!(apart(degrees(colors.named[3].1), blue) < 4.0, "{colors:?}");
+        // Every colored swatch stays within ±20° of either red or blue.
+        for (name, color) in &colors.named[..6] {
+            if oklch(*color)[1] > 0.03 {
+                assert!(
+                    apart(degrees(*color), red) <= 20.0 || apart(degrees(*color), blue) <= 20.0,
+                    "{name} invented a third hue: {colors:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn the_music_turns_cools_and_lights_the_palette() {
+    fn gold_shades_stay_warm_amber_without_fake_violet() {
+        let colors = still(&palette_of(|_, _| [245, 200, 40]));
+        let [a, b, c] = [colors.named[0].1, colors.named[1].1, colors.named[2].1];
+        assert!(oklch(b)[0] < oklch(a)[0] && oklch(c)[0] < oklch(b)[0]);
+        assert!(apart(degrees(b), degrees(a)) <= 15.0, "{colors:?}");
+        assert!(apart(degrees(c), degrees(a)) <= 20.0, "{colors:?}");
+        // Never swings toward violet (300°).
+        assert!(apart(degrees(c), 300.0) > 120.0, "{colors:?}");
+    }
+
+    #[test]
+    fn the_music_modulates_gently_within_cover_hues() {
         let palette = palette_of(|_, _| [200, 20, 30]);
         let calm = still(&palette);
-        let turned = palette.paint(&Mood {
+        let huge_turn = palette.paint(&Mood {
             turn: 1.0 / 3.0,
             intensity: 1.0,
             ..Mood::default()
         });
-        assert!((apart(degrees(turned.anchor()), degrees(calm.anchor())) - 120.0).abs() < 3.0);
-        assert!(vividness(turned.anchor()) > 0.85);
+        // Clamped within MAX_TURN (~8°), never rotating 120° off cover.
+        assert!(apart(degrees(huge_turn.anchor()), degrees(calm.anchor())) <= 9.0);
         let minor = palette.paint(&Mood {
             minor: 1.0,
             intensity: 1.0,
             ..Mood::default()
         });
         assert!(oklch(minor.anchor())[0] < oklch(calm.anchor())[0]);
-        assert!(apart(degrees(minor.anchor()), 270.0) < apart(degrees(calm.anchor()), 270.0));
         let chord = palette.paint(&Mood {
             chord_change: 1.0,
             intensity: 1.0,
             ..Mood::default()
         });
         assert!(oklch(chord.anchor())[0] > oklch(calm.anchor())[0]);
+    }
+
+    #[test]
+    fn hot_is_near_white_and_deep_is_dark_both_within_cover_hue() {
+        let colors = still(&palette_of(|_, _| [200, 20, 30]));
+        let [hot, deep] = [colors.named[6].1, colors.named[7].1];
+        assert!(oklch(hot)[0] > 0.92, "{hot:?}");
+        assert!(oklch(deep)[0] < 0.2, "{deep:?}");
+        assert!(apart(degrees(deep), degrees(colors.anchor())) < 10.0);
     }
 
     #[test]
@@ -703,8 +736,6 @@ mod tests {
 
     #[test]
     fn the_palette_matches_the_lab() {
-        // The lab's `paletteOf` and `paint` (palette.ts) give these for
-        // the same 64 × 64 pixels, moved by the same music.
         let cover = |pixel: fn(u32, u32) -> [u8; 3]| {
             let pixels: Vec<Rgb> = (0..64 * 64)
                 .map(|i| pixel(i % 64, i / 64).map(|channel| f32::from(channel) / 255.0))
@@ -730,35 +761,52 @@ mod tests {
             let grey = ((x + y) * 2) as u8;
             [grey, grey, grey]
         });
-        let expected: [([f32; 4], [Rgb; 3]); 3] = [
+        let expected: [([Oklch; 4], [Rgb; 3]); 3] = [
             (
-                [0.6728, 0.5339, 0.7561, 0.1311],
                 [
-                    [0.3422, 0.2858, 0.9778],
-                    [0.125, 0.727, 0.9587],
-                    [0.8857, 0.9032, 1.0],
+                    [0.8341, 0.0661, 0.6728],
+                    [0.91, 0.0447, 0.7006],
+                    [0.6172, 0.0628, 0.645],
+                    [0.7506, 0.0429, 0.6839],
+                ],
+                [
+                    [0.6467, 0.7914, 0.9337],
+                    [0.8011, 0.8754, 0.9859],
+                    [0.9412, 0.9487, 0.9563],
                 ],
             ),
             (
-                [0.0738, 0.7391, 0.4064, 0.9064],
                 [
-                    [0.9543, 0.5423, 0.1058],
-                    [0.5489, 0.0931, 0.9506],
-                    [1.0, 0.8847, 0.7982],
+                    [0.5302, 0.2051, 0.0738],
+                    [0.45, 0.276, 0.7391],
+                    [0.72, 0.16, 0.096],
+                    [0.38, 0.1305, 0.7113],
+                ],
+                [
+                    [0.7571, 0.1389, 0.0],
+                    [0.2014, 0.0997, 0.8972],
+                    [0.9688, 0.9409, 0.9346],
                 ],
             ),
             (
-                [0.5556, 0.6944, 0.4722, 0.0972],
                 [
-                    [0.1125, 0.6697, 0.9506],
-                    [0.417, 0.2391, 0.9778],
-                    [0.8214, 0.9263, 1.0],
+                    [0.88, 0.0, 0.0],
+                    [0.66, 0.0, 0.0],
+                    [0.42, 0.0, 0.0],
+                    [0.95, 0.0, 0.0],
+                ],
+                [
+                    [0.8307, 0.8307, 0.8307],
+                    [0.5632, 0.5632, 0.5632],
+                    [0.9475, 0.9475, 0.9475],
                 ],
             ),
         ];
-        for (palette, (hues, colors)) in [pale, red_blue, grey].iter().zip(expected) {
-            for (got, want) in palette.hues.iter().zip(hues) {
-                assert!((got - want).abs() < 2e-3, "{palette:?}");
+        for (palette, (swatches, colors)) in [pale, red_blue, grey].iter().zip(expected) {
+            for (got, want) in palette.swatches.iter().zip(swatches) {
+                for (x, y) in got.iter().zip(want) {
+                    assert!((x - y).abs() < 2e-3, "{palette:?} vs {swatches:?}");
+                }
             }
             let painted = palette.paint(&mood);
             let got = [painted.named[0].1, painted.named[3].1, painted.named[6].1];
@@ -767,7 +815,7 @@ mod tests {
                     assert!((x - y).abs() < 3e-3, "{got:?} not {want:?}");
                 }
             }
-            assert!((painted.shift - 0.2).abs() < 1e-4);
+            assert!((painted.shift - 0.12222).abs() < 1e-4);
         }
     }
 

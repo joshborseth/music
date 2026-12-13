@@ -38,6 +38,9 @@ pub const STATE2_UNIT: u32 = 12;
 /// The particle texture's size: one particle a texel, 32 768 in all. The
 /// lab's bench chose it: as many as cost no more than Tunnel on its own.
 pub const SIDE: (i32, i32) = (256, 128);
+/// In a film, drawn ahead on a desktop GPU: 262 144, eight times as many,
+/// each dimmer, so a flock reads as a fine cloud rather than dots.
+pub const FILM_SIDE: (i32, i32) = (512, 512);
 
 /// A fragment shader that writes integer state (a formation, an update
 /// step): it declares its own `out uvec4` and reads `uState`/`uState2`.
@@ -143,8 +146,8 @@ pub struct Forces {
     /// noise swirls, how fast motion dies away, and the step in seconds
     /// (`uSwarmForce`).
     pub force: [f32; 4],
-    /// A blast: from (x, y), how hard, and how hot it leaves particles
-    /// (`uSwarmBlast`).
+    /// A blast: from (x, y, z), and how hard (`uSwarmBlast`); a landing's
+    /// (past 12) puts every particle straight onto its place in the burst.
     pub blast: [f32; 4],
     /// The stream: where along its path, its lift, strength, and reach
     /// (`uSwarmStream`).
@@ -167,8 +170,10 @@ pub struct Particles {
 }
 
 impl Particles {
-    /// Compile the engine and make its textures, `side` particles. `None`
-    /// when either fails: the scene using it is then left out.
+    /// Compile the engine and make its textures, `side` particles, or
+    /// `film_side` in a film (the update shader declares `uSwarmFilm` only
+    /// under `FILM`, which is how the engine tells). `None` when either
+    /// fails: the scene using it is then left out.
     ///
     /// # Safety
     /// Needs the GL context current, with its state saved (`Saved`).
@@ -176,6 +181,7 @@ impl Particles {
         gl: &Gl,
         compile: &mut dyn FnMut(&str, &str, &str) -> Option<Program>,
         side: (i32, i32),
+        film_side: (i32, i32),
     ) -> Option<Self> {
         unsafe {
             let vertex = format!("#version 300 es\n{FULLSCREEN}");
@@ -198,6 +204,14 @@ impl Particles {
             let Some(draw) = draw else {
                 gl.delete_program(update.program);
                 return None;
+            };
+            let side = if gl
+                .get_uniform_location(update.program, "uSwarmFilm")
+                .is_some()
+            {
+                film_side
+            } else {
+                side
             };
             let made = [
                 State::new(gl, side.0, side.1, glow::RGBA32UI),
@@ -342,6 +356,10 @@ mod tests {
         assert!(wide.count_ones() == 1 && tall.count_ones() == 1);
         assert!(wide <= 2048 && tall <= 2048);
         assert!((16_384..=65_536).contains(&(wide * tall)));
+        // A film's, on a desktop GPU, as many again as eight TVs'.
+        let (wide, tall) = FILM_SIDE;
+        assert!(wide.count_ones() == 1 && tall.count_ones() == 1);
+        assert!(wide * tall <= 8 * 65_536);
     }
 
     #[test]

@@ -103,7 +103,7 @@ const LAST_BARS: f32 = 8.0;
 const LIVE_MIN: f32 = 14.0;
 const LIVE_MAX: f32 = 40.0;
 /// How long a new song's scene takes to melt in over the last song's.
-const NEW_SONG_SECONDS: f32 = 1.6;
+const NEW_SONG_SECONDS: f32 = 0.75;
 /// The song's clock going back to the section before changes the scene
 /// only this many bars after the last change...
 const SHORTEST_BARS: f32 = 4.0;
@@ -116,9 +116,9 @@ const STOP_HOLD_BARS: f32 = 8.0;
 /// change the scene at once: the song's first scene was only a guess.
 const EARLY_ANALYSIS: f32 = 3.0;
 /// The shortest and longest a change of scene lasts, however fast or slow
-/// the beat.
-const SHORTEST_CHANGE: f32 = 0.35;
-const LONGEST_CHANGE: f32 = 4.0;
+/// the beat: snappy and immediate.
+const SHORTEST_CHANGE: f32 = 0.22;
+const LONGEST_CHANGE: f32 = 1.25;
 /// The climax may show a scene this much wilder than the song's ceiling,
 /// and no more: a ballad's climax stays calm.
 const CLIMAX_REACH: f32 = 0.1;
@@ -198,12 +198,13 @@ pub struct Change {
     pub reason: Reason,
 }
 
-/// The beats each kind of change takes when nothing says otherwise.
+/// The beats each kind of change takes when nothing says otherwise: snappy
+/// and in-your-face.
 fn usual_beats(kind: TransitionKind) -> f32 {
     match kind {
         TransitionKind::Cut => 0.0,
-        TransitionKind::Shatter | TransitionKind::ZoomThrough => 2.0,
-        TransitionKind::Melt | TransitionKind::Datamosh | TransitionKind::Wipe => 4.0,
+        TransitionKind::Shatter | TransitionKind::ZoomThrough | TransitionKind::Wipe => 1.0,
+        TransitionKind::Melt | TransitionKind::Datamosh => 1.5,
     }
 }
 
@@ -453,11 +454,16 @@ impl Director {
         (beat_seconds * 4.0 * SHORTEST_BARS).clamp(least, most)
     }
 
-    /// How a scene that has shown a while moves on: a slow wipe in calm
-    /// music, a datamosh in busy music.
-    fn moving_on(target: f32) -> TransitionKind {
-        if target >= 0.6 {
-            TransitionKind::Datamosh
+    /// How a scene that has shown a while moves on: bold, snappy slam cuts
+    /// in high-energy music, or a crisp wipe when calm.
+    fn moving_on(target: f32, bars: u32) -> TransitionKind {
+        if target >= 0.55 {
+            match (bars / PHRASE_BARS.max(1)).rem_euclid(4) {
+                0 => TransitionKind::Shatter,
+                1 => TransitionKind::ZoomThrough,
+                2 => TransitionKind::Datamosh,
+                _ => TransitionKind::Wipe,
+            }
         } else {
             TransitionKind::Wipe
         }
@@ -516,7 +522,7 @@ impl Director {
             TransitionKind::Wipe
         };
         let calm = kind == TransitionKind::Wipe && aim < 0.4;
-        (kind, if calm { 8.0 } else { usual_beats(kind) })
+        (kind, if calm { 2.0 } else { usual_beats(kind) })
     }
 
     /// Decide this frame's shot.
@@ -705,7 +711,7 @@ impl Director {
             self.owed = None;
             if section.left > bar_seconds * SHORTEST_BARS {
                 let chosen = self.for_moment(music, section, aim);
-                let kind = Self::moving_on(aim);
+                let kind = Self::moving_on(aim, self.bars_on_scene);
                 self.change_by(chosen, kind, usual_beats(kind), beat, reason);
             }
         } else if let Some(section) = music.section
@@ -727,7 +733,7 @@ impl Director {
                 && self.bars_on_scene.is_multiple_of(phrase)
                 && section.left > bar_seconds * LAST_BARS
             {
-                let kind = Self::moving_on(aim);
+                let kind = Self::moving_on(aim, self.bars_on_scene);
                 self.move_on(section.group, aim, kind, music, Reason::Phrase);
             }
         } else if music.section.is_none() && !self.sectioned {
@@ -955,8 +961,8 @@ mod tests {
         while director.direct(&after, Some("song")).next.is_some() {
             frames += 1;
         }
-        // Two beats of half a second, at 60 frames a second.
-        assert!((59..=61).contains(&frames), "{frames} frames");
+        // One beat of half a second, at 60 frames a second.
+        assert!((29..=31).contains(&frames), "{frames} frames");
     }
 
     #[test]
@@ -969,7 +975,7 @@ mod tests {
         );
         let mut chorus = music(section(1, SectionKind::Chorus, 1, 0.9));
         chorus.parts.cue = Cues {
-            transition: Some((TransitionKind::Datamosh, 4.0)),
+            transition: Some((TransitionKind::Datamosh, 1.5)),
             ..Cues::default()
         };
         let shot = director.direct(&chorus, Some("song"));
@@ -978,7 +984,7 @@ mod tests {
             + (0..400)
                 .take_while(|_| director.direct(&chorus, Some("song")).next.is_some())
                 .count();
-        assert!((119..=121).contains(&frames), "{frames} frames");
+        assert!((44..=46).contains(&frames), "{frames} frames");
         // Without a plan: falling quieter melts, rising rushes through.
         let shot = director.direct(
             &music(section(2, SectionKind::Breakdown, 2, 0.2)),

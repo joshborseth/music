@@ -1,514 +1,549 @@
-// MANDALA: an endlessly blooming kaleidoscope spun from the cover and the
-// song's own waveform by feedback. Each frame the last one is read back
-// through an N-fold mirror, drawn a little larger and turned a hair, and
-// re-tinted a step along the palette, so what is drawn near the middle
-// flows outward and repeats itself into lace, each ring out one colour
-// further on.
+// MANDALA: standing under a carved dome, looking up into it. The dome is
+// the mandala built as architecture: tiers of pointed niches (muqarnas)
+// stepping up to an open oculus, each tier a ring of N-fold cells turning
+// against its neighbours like the rings of a combination lock, lit from
+// the oculus above, where the cover hangs in the sky like a medallion.
+// The niches hold the cover too, a piece of it mirrored in every cell, as
+// stained mosaic; the lips and cornices are metal in the cover's colours.
 //
-// New light each frame: the cover itself folded through the mirrors into
-// the medallion at the middle, the waveform bent into a ring around it,
-// spectrum ticks, and an outer ring the kicks still to come (from the
-// score) arrive from, closing in on the middle as each is heard. Sparks
-// ride the rings and the petal tips (`mandala_sparks.vert`).
+// Every colour comes from the cover: its palette (`uPalette`, `uColor*`)
+// and the cover itself. A surface is lit by multiplying its one swatch
+// (more light, never a mix toward white or toward another hue), so a red
+// stays red at any brightness; only star glints and specular cores reach
+// toward `uColorHot`.
 //
-// The kick sends a shock ring out through the whole lace and pushes the
-// outer tips out hardest; the snare snaps the mirrors half a petal round
-// and doubles the petals; the hats strike sparks on the tips; the bass
-// thickens the ring and wobbles the warp; the melody turns the mandala; a
-// chord change sends a new colour out from the middle. A build steps the
-// petals up a fold count a bar, spins faster, pulls the rings in on each
-// beat of its last bar and heats toward the cover's hot colour; only the
-// last beat goes dark. The landing throws lace to the frame's edges on a
-// hot ground in the cover's colour. A stop freezes it.
+// The kick pumps each tier in, a ripple running up the dome (the score's
+// kick a little in the past for each tier up), and lifts the camera; the
+// kicks still to come (from the score) come down from the oculus as lit
+// cornices and reach the dome's foot as they play. The snare twists the
+// tiers half a cell against each other and trades their colours; the hats
+// strike glints on the niche tips and motes in the light (sparks,
+// `mandala_sparks.vert`); the bass swells the cornices and deepens the
+// niches; the lead melody swings a beam of light from the oculus across
+// the dome. A new section carves different niches and folds; every four
+// bars the camera whips to another place under the dome.
 //
-// The gain is held three ways, so it neither whites out nor dies: faint
-// haze and broad lit fields fade faster than lines, a colour past white
-// is scaled back by its brightest channel, and each ring is re-tinted
-// toward its palette colour rather than added to; dim lace sinks toward
-// the deep violet shadow, never brown. A film also sharpens the lace
-// every frame, which keeps it crisp.
+// A build lifts the camera toward the oculus, zooms in, spins the tiers
+// faster, doubles the cells for its last two bars, sinks the dome dark
+// around the lit oculus, and in its last bar steps the camera in and burns
+// only the innermost tier, brighter each beat. The landing blows the
+// dome apart: the tiers fly outward from each other and light floods in
+// between them, the lens punches wide, and the niches burn hot over deep
+// shadow, closing back up over the next two bars.
 //
-// The alpha channel is the scene's own memory: the palette step each
-// pixel's lace has reached, and in the corner pixels, the chord and snare
-// counts.
+// A film marches each ray through the carved shell (real occlusion and
+// soft shadow in the niches); the TV hits a smooth dome and shades it with
+// the same carving's slopes.
 
+// Where the oculus sits on the screen (centred coordinates).
 const highp vec2 MANDALA_CENTRE = vec2(0.08, 0.015);
+// The dome's elevation at the oculus' rim (radians) and its tiers.
+const float MANDALA_OCULUS = 1.16;
+const float MANDALA_TIERS = 5.0;
+// How high the cover hangs above the oculus.
+const float MANDALA_SKY = 1.22;
 
-// A build under way: 0 until eight seconds out, 1 at the landing.
-float mandalaPull() {
-  return smoothstep(8.0, 0.5, uCueIn) * step(uCueIn, 98.0);
+highp float mandalaBeatSeconds() {
+  return max(uBeatSeconds, 0.2);
 }
 
-// A landing just now, by its size: 1 on its frame, gone in a second.
-float mandalaBurst() {
-  return uCueLanded * smoothstep(1.0, 0.0, uCueSince);
+// Beats until the build under way lands (99 when none is).
+highp float mandalaCueBeats() {
+  return uCueIn < 90.0 ? uCueIn / mandalaBeatSeconds() : 99.0;
 }
 
-// 6, 8 or 12 petals by the seed. A build doubles them in each of its
-// last three bars (6, 12, 24); a landing adds half again for two bars.
-// (The snare doubles only the corona's, `main`.)
+// Beats since the latest landing (99 before any).
+highp float mandalaLandBeats() {
+  return uCueSince < 90.0 ? uCueSince / mandalaBeatSeconds() : 99.0;
+}
+
+// How wound up a build is, 0 to 1.
+float mandalaBuild() {
+  float cue = uCueIn < 90.0 ? max(uCueBuild, 1.0 - float(mandalaCueBeats()) / 16.0) : 0.0;
+  return clamp(max(cue, 0.6 * uTension), 0.0, 1.0);
+}
+
+// The landing: x, how open the dome is (snaps open on the landing's frame,
+// closes over two bars); y, the blast, a quick throw that eases off.
+vec2 mandalaLanding() {
+  float b = float(mandalaLandBeats());
+  float big = max(smoothstep(0.05, 0.35, uCueLanded), 0.8 * smoothstep(0.3, 0.9, uDrop));
+  float open = big * step(0.0, b) * (1.0 - smoothstep(2.0, 8.0, b));
+  float dropOnly = smoothstep(0.5, 1.0, uDrop) * (1.0 - step(b, 8.0));
+  open = max(open, dropOnly * 0.8);
+  float blast = big * exp(-max(b, 0.0) * 0.9) * step(0.0, b);
+  return vec2(open, max(blast, dropOnly * 0.5 * uDrop));
+}
+
+// A number of the cover's own (from its colours), so each cover gets its
+// own architecture.
+float mandalaCoverKey() {
+  return floor(dot(uColorA + 0.5 * uColorD, vec3(31.0, 57.0, 13.0)));
+}
+
+// The folds: how many cells the top tier has, by section and showing.
 float mandalaFolds() {
-  float pick = fract(uSeed * 7.31);
-  float n = pick < 0.34 ? 6.0 : (pick < 0.67 ? 8.0 : 12.0);
-  float barsLeft = uCueIn / (4.0 * uBeatSeconds);
-  float steps = step(uCueIn, 98.0) * clamp(4.0 - ceil(barsLeft), 0.0, 2.0);
-  n *= exp2(steps);
-  n += floor(n * 0.5) * uCueLanded * step(uCueSince, 8.0 * uBeatSeconds);
-  return n;
+  float h = hash12(vec2(uSection * 1.37 + 0.5, floor(uSeed * 8.0) + mandalaCoverKey()));
+  float n = 6.0 + 2.0 * floor(h * 4.0);
+  // The build's last two bars double them.
+  return n * (mandalaCueBeats() < 8.0 ? 2.0 : 1.0);
 }
 
-// The snares counted so far (eighths, kept in a corner pixel): each turns
-// the mirrors half a petal.
-float mandalaSnares() {
-  return texelFetch(uPrev, ivec2(2, 0), 0).a;
+// The niche's shape for this section: 0 pointed arch, 1 round, 2 diamond,
+// 3 lobed petal.
+float mandalaStyle() {
+  return floor(hash12(vec2(uSection * 2.11 + 3.0, floor(uSeed * 8.0) + 1.0 + mandalaCoverKey())) * 4.0);
 }
 
-// How far the mandala is turned: slowly with time, with the melody's
-// height, and half a petal for every snare.
-highp float mandalaTurn(float n, float snares) {
-  return uSeed * 9.0 + uSceneTime * 0.015 + uMelody * uLead * 0.9 + floor(snares * 8.0 + 0.5) * PI / n;
+// What every point of the frame shares, worked out once a frame
+// (`mandalaSetup`) rather than at every step of every ray.
+float mdBuild;
+vec2 mdLand;
+float mdFold;
+float mdStyle;
+vec4 mdPumps;
+float mdPumpTop;
+// The snares so far (0 to 15, from the corner pixel of the last frame),
+// and the twist: the count, eased in over the snare's first moment.
+float mdSnares;
+float mdTwist;
+float mdSnareWas;
+
+// The kick heard at tier `k`: the score's kick a little in the past for
+// each tier up, so a ripple climbs the dome.
+float mandalaPumpAt(float k) {
+  float past = score(SCORE_KICK, -0.035 * k);
+  float hit = max(uHit, 0.8 * uKick);
+  return mix(hit, max(past, 0.6 * hit), hasScore());
 }
 
-// `p` folded into the first half-petal (mirrored), keeping its turn;
-// `across` says where across the half-petal it was, 0 at a mirror to 1
-// at the next.
-highp vec2 kaleido(highp vec2 p, float n, highp float turn, out float across) {
-  highp float a = atan(p.y, p.x) + turn;
-  highp float w = TAU / n;
-  a = mod(a, w);
-  a = min(a, w - a);
-  across = a / (0.5 * w);
-  a -= turn;
-  return length(p) * vec2(cos(a), sin(a));
+void mandalaSetup() {
+  mdBuild = mandalaBuild();
+  mdLand = mandalaLanding();
+  mdFold = mandalaFolds();
+  mdStyle = mandalaStyle();
+  mdPumps = vec4(mandalaPumpAt(0.0), mandalaPumpAt(1.0), mandalaPumpAt(2.0), mandalaPumpAt(3.0));
+  mdPumpTop = mandalaPumpAt(4.0);
+  vec4 state = texelFetch(uPrev, ivec2(0, 0), 0);
+  mdSnares = floor(state.r * 255.0 / 16.0);
+  mdSnareWas = state.g;
+  if (uSnare > 0.6 && mdSnareWas < 0.45) mdSnares = mod(mdSnares + 1.0, 16.0);
+  mdTwist = mdSnares - smoothstep(0.45, 0.95, uSnare);
 }
 
-// The seed ring's radius: larger with the bass and the energy.
-float mandalaRing() {
-  return 0.12 + 0.02 * uBass + 0.015 * uEnergy;
+// The camera, under the dome: where it is, where it looks, its focal
+// length. Every four bars it whips to another place (a third of a beat).
+void mandalaCamera(out highp vec3 ro, out highp vec3 fw, out highp vec3 rt, out highp vec3 up, out float focal) {
+  highp float phrase = floor(uBeats / 16.0);
+  float into = float(uBeats - phrase * 16.0);
+  float whip = smoothstep(0.0, 0.35, into);
+  float sec = uSection * 3.1 + uSeed * 13.0;
+  float aNow = hash12(vec2(phrase * 1.7 + sec, 2.0));
+  float aWas = hash12(vec2((phrase - 1.0) * 1.7 + sec, 2.0));
+  float vNow = hash12(vec2(phrase * 1.3 + sec, 5.0));
+  float vWas = hash12(vec2((phrase - 1.0) * 1.3 + sec, 5.0));
+  float build = mdBuild;
+  vec2 land = mdLand;
+
+  highp float az = mix(aWas, aNow, whip) * TAU + float(uSceneTime) * 0.1 + 0.2 * sin(float(uBeats) * 0.0625 * TAU);
+  float vant = mix(vWas, vNow, whip);
+  float rc = mix(0.35, 0.65, vant) * (1.0 - 0.5 * build) + 0.1 * land.y;
+  // The last bar of a build steps in a beat at a time.
+  float cueB = float(mandalaCueBeats());
+  float step4 = cueB < 4.0 ? floor(4.0 - cueB) : 0.0;
+  float yc = mix(-0.75, -0.42, fract(vant * 3.7)) + 0.15 * build * build + 0.03 * step4 + 0.1 * land.y + 0.2 * max(uHit, 0.8 * uKick);
+  ro = vec3(rc * cos(az), yc, rc * sin(az));
+  // The last bar closes in hard, a step a beat.
+  focal = 0.6 * (1.0 + 0.12 * build + 0.12 * step4) * (1.0 - 0.3 * land.y) * (1.0 + 0.14 * uHit);
+  // Aimed so the oculus sits right of centre, clear of the edge: the
+  // camera's place off the axis tilts the dome, not where it looks.
+  highp vec3 d0 = normalize(vec3(0.0, 0.93, 0.0) - ro);
+  highp float roll = float(uSceneTime) * 0.04 + aNow * TAU + 0.35 * uMelody * uLead + 0.14 * uHit + 0.12 * step4;
+  highp vec3 rollTo = vec3(cos(roll), 0.0, sin(roll));
+  highp vec3 rt0 = normalize(cross(d0, rollTo));
+  highp vec3 up0 = cross(rt0, d0);
+  vec2 offset = vec2(mix(0.05, 0.14, fract(vant * 7.3)), mix(-0.03, 0.06, fract(vant * 5.1)));
+  fw = normalize(d0 * focal - rt0 * offset.x - up0 * offset.y);
+  rt = normalize(cross(fw, rollTo));
+  up = cross(rt, fw);
 }
 
-// Where the kick's shock ring is: out from the seed ring as the hit fades.
-float mandalaShock() {
-  return mandalaRing() + 1.1 * (1.0 - uHit);
+// A tier's turn, in turns of the dome: each tier the other way from its
+// neighbours, faster through a build; the snare twists them half a cell.
+highp float mandalaTierTurn(float k, float cells) {
+  float dir = mod(k, 2.0) < 0.5 ? 1.0 : -1.0;
+  float build = mdBuild;
+  highp float spin = uDrive * 0.012 * (1.0 + 0.3 * k) * (1.0 + 1.5 * build);
+  float snap = mdTwist * 0.5 / cells;
+  float throw_ = mdLand.y * 0.06 * (1.0 + k);
+  // On each beat the tiers ratchet a third of a cell, snapping on the
+  // kick, so the dome visibly clicks round with the groove.
+  highp float ratchet = (floor(uBeats) + smoothstep(0.0, 0.18, fract(uBeats))) * 0.34 / cells;
+  return dir * (spin + snap + throw_ + ratchet) + 0.5 * mod(k, 2.0) / cells;
 }
 
-// THE CORONA's rings: each a growth of this much out from the last,
-// starting at this radius.
-const float CORONA_GROWTH = 1.75;
-const float CORONA_START = 0.13;
+// How many cells tier `k` has.
+float mandalaCells(float k) {
+  float mid = (k + 0.5) / MANDALA_TIERS * MANDALA_OCULUS;
+  return mdFold * max(1.0, floor(2.2 * cos(mid) + 0.5));
+}
 
-// The corona's flow outward, in rings (0 to 6, kept in two corner pixels
-// at sixteen bits, so it moves exactly as the lace does).
-float mandalaFlow() {
-  return 6.0 * (texelFetch(uPrev, ivec2(4, 0), 0).a + texelFetch(uPrev, ivec2(5, 0), 0).a / 255.0);
+// The kick heard at tier `k` this frame.
+float mandalaPump(float k) {
+  return k < 1.5 ? (k < 0.5 ? mdPumps.x : mdPumps.y) : (k < 2.5 ? mdPumps.z : (k < 3.5 ? mdPumps.w : mdPumpTop));
+}
+
+// The carved shell around a point: x, the distance to it (positive in the
+// open), and the cell the point is in.
+struct MandalaCell {
+  float tier;  // 0 at the foot; -1 the drum below; 99 the sky
+  float x;     // across the cell, -1 to 1
+  float v;     // up the tier, 0 to 1
+  float id;    // which cell round the tier
+  float niche; // how far into a niche, 0 to 1
+  float rib;   // on a cornice, 0 to 1
+};
+
+highp float mandalaShell(highp vec3 p, out MandalaCell c) {
+  highp float rxz = length(p.xz);
+  highp float theta = atan(p.z, p.x);
+  highp float rr = length(p);
+  vec2 land = mdLand;
+  float bass = uBass;
+  c.niche = 0.0;
+  c.rib = 0.0;
+
+  if (p.y < 0.0) {
+    // The drum: a ring of tall arched windows under the dome.
+    float cells = mdFold * 2.0;
+    highp float u = fract(theta / TAU * cells + 0.25);
+    float x = float(u) * 2.0 - 1.0;
+    float a = abs(x);
+    float y = float(-p.y);
+    float top = 0.18 + 0.3 * a * a;
+    float win = max(a - 0.62, max(top - y, y - 1.0));
+    float inWin = smoothstep(0.03, -0.03, win);
+    c.tier = -1.0;
+    c.x = x;
+    c.v = clamp(1.0 - y, 0.0, 1.0);
+    c.id = floor(float(theta / TAU * cells + 0.25));
+    c.niche = inWin;
+    float r = 1.0 + 0.1 * inWin;
+    return min((r - float(rxz)) * 0.8, float(p.y) + 1.25);
+  }
+
+  highp float phi = atan(p.y, rxz);
+  highp float s = phi / MANDALA_OCULUS * MANDALA_TIERS;
+  c.x = 0.0;
+  c.v = 0.0;
+  c.id = 0.0;
+  if (s >= MANDALA_TIERS) {
+    // The oculus: open as far as its rim.
+    c.tier = 99.0;
+    return max(float(rr) * (float(phi) - MANDALA_OCULUS) * 0.9, 0.0) + 0.004;
+  }
+  float k = floor(float(s));
+  float v = float(s) - k;
+  float cells = mandalaCells(k);
+  highp float cu = (theta / TAU + mandalaTierTurn(k, cells)) * cells;
+  float u = float(fract(cu));
+  float x = u * 2.0 - 1.0;
+  float a = abs(x);
+  c.tier = k;
+  c.x = x;
+  c.v = v;
+  c.id = float(mod(floor(cu), 64.0));
+
+  // The landing opens the dome between its tiers.
+  float gap = land.x * 0.28 + land.y * 0.14;
+  if (v < gap || v > 1.0 - gap * 0.5) {
+    c.tier = 99.0;
+    float toEdge = min(v < gap ? gap - v : v - (1.0 - gap * 0.5), v < gap ? v + gap * 0.5 : 1.0 - v + gap);
+    return float(rr) * toEdge * (MANDALA_OCULUS / MANDALA_TIERS) * 0.9 + 0.004;
+  }
+
+  // The niche: its outline in this section's shape (negative inside).
+  float style = mdStyle;
+  float d;
+  if (style < 0.5) {
+    float top = 0.9 - 0.22 * a - 0.42 * a * a;
+    d = max(a - 0.8, max(0.12 - v, v - top)) * 0.8;
+  } else if (style < 1.5) {
+    d = length(vec2(a * 1.05, v - 0.5)) - 0.4;
+  } else if (style < 2.5) {
+    d = (a * 0.85 + abs(v - 0.52) * 1.3) * 0.7 - 0.5;
+  } else {
+    float lobe = 0.05 * cos(atan(v - 0.48, a) * 3.0);
+    d = length(vec2(a * 0.95, (v - 0.48) * 0.8)) - 0.38 - lobe;
+  }
+  float inside = smoothstep(0.0, -0.09, d);
+  float bowl = sqrt(clamp(-d / 0.38, 0.0, 1.0));
+  c.niche = inside * (0.7 + 0.3 * bowl);
+
+  // The cornice under each tier, and the mullions between cells.
+  float rib = max(smoothstep(0.12, 0.02, v), smoothstep(0.93, 0.99, v));
+  float mull = smoothstep(0.9, 1.0, a) * 0.5 * (1.0 - rib);
+  c.rib = rib;
+
+  float pump = mandalaPump(k);
+  float f = (k + 1.0) / MANDALA_TIERS;
+  float tierOut = 1.0 + land.x * (0.04 + 0.14 * f) + land.y * (0.1 + 0.5 * f);
+  float r = tierOut * (1.0 - 0.16 * pump)
+    + c.niche * (0.07 + 0.08 * bass)
+    - rib * (0.04 + 0.04 * bass)
+    - mull * 0.02;
+  // Inside the stone, no deeper than the tier's edge: the tiers are
+  // solid rings, so a ray in a gap stops on a ring's face, not past it.
+  float edge = min(v - gap, 1.0 - gap * 0.5 - v) * (MANDALA_OCULUS / MANDALA_TIERS) * float(rr);
+  return max((r - float(rr)) * 0.7, -edge);
 }
 
 #ifndef LAYER
 
-highp vec2 toUv(highp vec2 q) {
-  return (q + MANDALA_CENTRE) * uRes.y / uRes + 0.5;
+// The sky beyond the oculus and the gaps: the cover hanging above the
+// dome, upright and turning slowly, its rim burning, and light beyond.
+vec3 mandalaSky(highp vec3 ro, highp vec3 rd) {
+  vec2 land = mdLand;
+  vec3 hot = uColorA * 2.2;
+  vec3 sky = uColorDeep * (1.0 - 0.4 * land.x) + uColorA * 0.22 * land.x;
+  if (rd.y > 0.02) {
+    highp float t = (MANDALA_SKY - ro.y) / rd.y;
+    highp vec2 q = (ro.xz + rd.xz * t) * rot(float(uSceneTime) * 0.03);
+    float rim = cos(MANDALA_OCULUS) * 1.3;
+    highp vec2 uv = q / (2.0 * rim) + 0.5;
+    float r = float(length(q)) / rim;
+    vec3 art = cover(uv);
+    // Kept off white through a build, so the landing has light to spend.
+    art = smoothstep(vec3(0.04), vec3(1.0), art) * (0.78 - 0.25 * mdBuild + 0.3 * land.x);
+    float disc = 1.0 - smoothstep(0.92, 0.96, r);
+    float ring = smoothstep(0.88, 0.95, r) * (1.0 - smoothstep(0.98, 1.06, r));
+    vec3 medal = mix(art, uColorA * peakOf3(art) + art * 0.3, 0.25 * (1.0 - uHasCover));
+    sky = mix(sky, medal, disc);
+    sky += uColorA * 0.6 * ring * (0.5 + 0.6 * uHit + 0.8 * land.y);
+    // Rays from beyond the medallion.
+    float ray = 0.5 + 0.5 * sin(atan(q.y, q.x) * 12.0 + float(uBeats) * 0.5);
+    ray *= ray;
+    sky += hot * land.x * smoothstep(0.9, 1.4, r) * (0.05 + 0.9 * ray * ray * ray) / (1.0 + 0.3 * r);
+  }
+  return sky;
+}
+
+highp float mandalaShellOnly(highp vec3 p) {
+  MandalaCell c;
+  return mandalaShell(p, c);
+}
+
+highp vec3 mandalaNormal(highp vec3 p) {
+#ifdef FILM
+  const highp vec2 e = vec2(0.0025, -0.0025);
+  return normalize(
+    e.xyy * mandalaShellOnly(p + e.xyy) + e.yyx * mandalaShellOnly(p + e.yyx)
+    + e.yxy * mandalaShellOnly(p + e.yxy) + e.xxx * mandalaShellOnly(p + e.xxx)
+  );
+#else
+  const highp float e = 0.004;
+  highp float d0 = mandalaShellOnly(p);
+  return normalize(vec3(
+    mandalaShellOnly(p + vec3(e, 0.0, 0.0)) - d0,
+    mandalaShellOnly(p + vec3(0.0, e, 0.0)) - d0,
+    mandalaShellOnly(p + vec3(0.0, 0.0, e)) - d0
+  ));
+#endif
+}
+
+// Where the ray from inside leaves a sphere of radius `r` about the
+// middle (or the drum's cylinder below it).
+highp float mandalaExit(highp vec3 ro, highp vec3 rd, highp float r) {
+  highp float b = dot(ro, rd);
+  highp float c = dot(ro, ro) - r * r;
+  highp float t = -b + sqrt(max(b * b - c, 0.0));
+  if (ro.y + rd.y * t < 0.0) {
+    highp float a2 = dot(rd.xz, rd.xz);
+    highp float b2 = dot(ro.xz, rd.xz);
+    highp float c2 = dot(ro.xz, ro.xz) - r * r;
+    t = (-b2 + sqrt(max(b2 * b2 - a2 * c2, 0.0))) / max(a2, 1e-4);
+  }
+  return t;
+}
+
+// A tier's swatch: the cover's colours by tier, moving on every four
+// bars and with the section; the snare trades neighbours.
+vec3 mandalaSwatch(float k) {
+  highp float phrase = floor(uBeats / 16.0);
+  float i = mod(k + float(mod(phrase, 4.0)) + uSection + floor(uSeed * 4.0) + mod(mdSnares, 2.0) * mod(k, 2.0), 4.0);
+  vec3 c = uPalette[int(i)];
+  // A swatch only a little off the anchor's hue is the anchor's hue: a
+  // near miss reads as drift (an orange beside a brick red).
+  vec3 cg = c - vec3(dot(c, vec3(0.3, 0.55, 0.15)));
+  vec3 ag = uColorA - vec3(dot(uColorA, vec3(0.3, 0.55, 0.15)));
+  float near = dot(cg, ag) / max(length(cg) * length(ag), 1e-4);
+  if (near > 0.8 && near < 0.995 && length(cg) > 0.08) c = uColorA * (peakOf3(c) / max(peakOf3(uColorA), 1e-3));
+  // A pale swatch keeps to its steel: a hint of hue, not a pastel.
+  float hi = peakOf3(c), lo = min(c.r, min(c.g, c.b));
+  float sat = (hi - lo) / max(hi, 1e-3);
+  float grey = dot(c, vec3(0.3, 0.55, 0.15));
+  // A pale warm swatch (a gold) is lit at its own chroma rather than
+  // greyed, which would read khaki.
+  float warm = step(c.b * 1.15, c.r);
+  float keep = mix(mix(0.45, 1.0, smoothstep(0.25, 0.5, sat)), 1.0, warm * step(0.15, sat));
+  c = mix(vec3(grey), c, keep);
+  // A pale gold is lit as amber: its chroma held up, its lightness down,
+  // so it reads neither lemon nor khaki.
+  if (warm > 0.5 && sat > 0.15 && sat < 0.4) c = vec3(grey) + (c - vec3(grey)) * (0.4 / sat);
+  // A coloured swatch keeps below full brightness, so a cobalt stays
+  // cobalt and a crimson crimson rather than going cyan or pink.
+  if (sat > 0.3) c *= min(1.0, 0.8 / max(peakOf3(c), 1e-3));
+  return max(c, 0.0);
 }
 
 void main() {
+  mandalaSetup();
   highp vec2 p = centered() - MANDALA_CENTRE;
-  float r = length(p);
-  float fresh = step(uSceneTime, 0.05);
-  float frames = clamp(uDt * 60.0, 0.5, 3.0);
-  float pull = mandalaPull();
-  float burst = mandalaBurst();
-  // The engine closes an iris over a build's last beat: the scene stays
-  // rich and wound up under it, never drained.
-  float lastBeat = 0.0;
-  float lastBar = step(uCueIn, 4.0 * uBeatSeconds) * pull;
-  float calm = 1.0 - clamp(uIntensity * 0.6 + uEnergy * 0.5, 0.0, 1.0);
+  highp vec3 ro, fw, rt, up;
+  float focal;
+  mandalaCamera(ro, fw, rt, up, focal);
+  highp vec3 rd = normalize(fw * focal + rt * p.x + up * p.y);
+  vec2 land = mdLand;
+  float build = mdBuild;
+  float cueBeats = float(mandalaCueBeats());
 
-  // The counts kept in the bottom-left pixels' alpha: chords, then the
-  // last frame's chord change, snares, the last frame's snare.
-  float chords = texelFetch(uPrev, ivec2(0, 0), 0).a * (1.0 - fresh);
-  float lastChord = texelFetch(uPrev, ivec2(1, 0), 0).a;
-  float snares = mandalaSnares() * (1.0 - fresh);
-  float lastSnare = texelFetch(uPrev, ivec2(3, 0), 0).a;
-  float chordOnset = step(0.6, uChordChange) * step(lastChord, 0.5);
-  float snareOnset = step(0.45, uSnare) * step(lastSnare, 0.3);
-  float seedPhase = fract((floor(chords * 4.0 + 0.5) + chordOnset) / 4.0);
-  snares = fract((floor(snares * 8.0 + 0.5) + snareOnset) / 8.0);
-
-  float n = mandalaFolds();
-  highp float turn = mandalaTurn(n, snares);
-
-  // THE READ: the last frame through the fold, drawn a little larger (so
-  // the lace flows out, the outer tips hardest on the kick), turned, and
-  // wobbled with the bass.
-  float x;
-  highp vec2 q = kaleido(p, n, turn, x);
-  // Quiet songs flow on the voice and the melody, not only the drums.
-  float sing = max(uEnergy, 0.55 * uLead + 0.35 * uBright);
-  float growBase = 0.004 + 0.016 * sing * sing + 0.06 * burst + 0.02 * uDrop;
-  float growKick = 0.05 * uHit * uHit * (0.3 + 1.4 * uIntensity * uIntensity);
-  // Through a build, the lace is pulled back in instead, faster near the
-  // end, and in a step on each beat of the last bar.
-  float growPull = -0.004 - 0.015 * pull * pull - 0.05 * lastBar * onBeat(8.0);
-  float grow = mix(growBase + growKick * (0.3 + 1.2 * r), growPull, pull);
-  // The corona flows with the lace, by its zoom at a middle radius.
-  float growMid = mix(growBase + growKick * 0.72, growPull, pull);
-  float flow = mod(mandalaFlow() * (1.0 - fresh)
-    + log(1.0 + growMid * frames) / log(CORONA_GROWTH) * (1.0 - uStop), 6.0);
-  highp float spin = (0.0015 + 0.009 * uEnergy * uEnergy) * (1.0 - 2.0 * step(0.01, pull)) * (1.0 + 4.0 * pull * pull + 2.0 * uDrop)
-    + 0.025 * uSnare * uSnare * (1.0 - pull);
-  float wob = 1.0 + (0.003 + 0.012 * uBass) * sin(r * 45.0 - uDrive * 3.0 + x * 4.0);
-  q = rot(spin * frames * (1.0 - uStop)) * q;
+  MandalaCell c;
+  highp float t = mandalaExit(ro, rd, 0.86);
+  highp vec3 pos = ro + rd * t;
+  highp float d = mandalaShell(pos, c);
 #ifdef FILM
-  // Petals grown, not stamped: the fold itself drifts on slow noise.
-  q += (fbm2(q * 5.0 + vec2(uDrive * 0.05, uSeed * 13.0)) - 0.5) * 0.004 * (1.0 + 2.0 * uBass) * (1.0 - uStop);
-#endif
-  q *= mix(wob / (1.0 + grow * frames), 1.0, uStop);
-  highp vec2 uv = toUv(q);
-  vec3 prev = texture(uPrev, uv).rgb;
-#ifdef FILM
-  // Sharpen against the pixels around: lines stay lines instead of
-  // blurring into fields. Three pixels out, so the lines it keeps are a
-  // few pixels wide and don't shimmer.
-  highp vec2 t = 3.0 / uRes;
-  vec3 around = 0.25 * (texture(uPrev, uv + vec2(t.x, 0.0)).rgb + texture(uPrev, uv - vec2(t.x, 0.0)).rgb
-    + texture(uPrev, uv + vec2(0.0, t.y)).rgb + texture(uPrev, uv - vec2(0.0, t.y)).rgb);
-  float sharp = peakOf3(prev);
-  prev *= max(sharp + 0.5 * (1.0 - uStop) * (sharp - peakOf3(around)), 0.0) / max(sharp, 1e-3);
-  // How lit the lace is around here, wider: a field, not a filament.
-  highp vec2 w8 = 7.0 / uRes;
-  float spread = 0.5 * (peakOf3(texture(uPrev, uv + w8).rgb) + peakOf3(texture(uPrev, uv - w8).rgb));
+  for (int i = 0; i < 44; i++) {
+    if (abs(d) < 0.0012 * t || t > 4.0) break;
+    if (c.tier > 90.0 && dot(pos, pos) > 1.3) break;
+    t += d;
+    pos = ro + rd * t;
+    d = mandalaShell(pos, c);
+  }
 #else
-  // The TV sharpens against one pixel, two along the diagonal.
-  highp vec2 t = 2.0 / uRes;
-  float sharp = peakOf3(prev);
-  float spread = peakOf3(texture(uPrev, uv + t).rgb);
-  prev *= max(sharp + 0.5 * (1.0 - uStop) * (sharp - spread), 0.0) / max(sharp, 1e-3);
+  // The TV: the smooth dome, shaded with the carving's slopes.
+  t = mandalaExit(ro, rd, 1.0);
+  pos = ro + rd * t;
+  d = mandalaShell(pos, c);
 #endif
-  float phase = texelFetch(uPrev, ivec2(clamp(uv, 0.0, 1.0) * (uRes - 1.0)), 0).a;
-  prev *= 1.0 - fresh;
 
-  // RE-TINT: toward the palette colour this ring has reached, at its own
-  // brightness; dim lace sinks toward the deep violet shadow instead of a
-  // dark (brown, olive) shade of its hue. A build heats it toward the
-  // cover's hot colour.
-  float level = peakOf3(prev);
-  // A palette step per generation out: by how far the lace moved, so
-  // the rings out are other colours however fast it flows.
-  float step_ = (0.004 + 1.8 * abs(grow) + 0.02 * pull) * frames;
-  float at = fract(phase + step_ * (1.0 - uStop));
-  vec3 hue = pal(at);
+  vec3 color;
+  if (c.tier > 90.0) {
+    color = mandalaSky(ro, rd);
+    t = 4.0;
+  } else {
+    highp vec3 n = mandalaNormal(pos);
+    vec3 sw = mandalaSwatch(c.tier < 0.0 ? c.id : c.tier);
+    // The hottest light: the swatch run to white, never a tint off the
+    // cover.
+    vec3 hotN = mix(vec3(peakOf3(uColorHot)), uColorHot, 0.35);
+
+    // The key light falls from the oculus; a little from the camera fills.
+    highp vec3 lp = vec3(0.0, 1.05, 0.0);
+    highp vec3 lv = lp - pos;
+    float ld = float(length(lv));
+    vec3 l = vec3(lv / ld);
+    vec3 nn = vec3(n);
+    vec3 vv = vec3(-rd);
+    float diff = max(dot(nn, l), 0.0);
+    float fill = max(dot(nn, vv), 0.0);
+    float att = 1.6 / (1.0 + 1.1 * ld * ld);
+    vec3 h = normalize(l + vv);
+    float spec = pow(max(dot(nn, h), 0.0), 36.0);
+    float rim = pow(1.0 - fill, 3.0);
+
+    // The occlusion: deep in a niche, under a cornice.
+    float ao = 1.0 - 0.45 * c.niche * (1.0 - c.niche);
+
+    // The music on the stone.
+    float ahead = (c.tier + c.v) / MANDALA_TIERS * 3.0;
+    float coming = c.tier >= 0.0 ? score(SCORE_KICK, ahead) * hasScore() : uKick;
+    float pump = c.tier >= 0.0 ? mandalaPump(c.tier) : uKick;
+    // From two bars out the dome sinks to a quarter of its light; through
+    // the last bar only the innermost tier burns, brighter each beat.
+    float beatIn = cueBeats < 4.0 ? floor(4.0 - cueBeats) : -1.0;
+    float rung = beatIn >= 0.0 && c.tier > MANDALA_TIERS - 1.5 ? 0.5 + 0.25 * beatIn : 0.0;
+    float sink = mix(1.0, 0.25, smoothstep(9.0, 4.0, cueBeats)) * (cueBeats < 90.0 ? 1.0 : 0.0) + (cueBeats < 90.0 ? 0.0 : 1.0);
+    float tierLight = max(sink, rung);
+    float lit = (0.48 + 0.3 * uEnergy + 0.25 * uHit) * (1.0 - 0.45 * land.y) * (1.0 - 0.2 * build);
+
+    // The lead's beam: a pool of light swinging round the dome.
+    // Its place round the dome follows the melody's height.
+    highp float tm = uBeats * 0.0625 * TAU / 4.0 + uSeed * 9.0 + uMelody * 2.2;
+    vec3 beamDir = normalize(vec3(cos(float(tm)), 0.2 + 0.5 * uMelody, sin(float(tm))));
+    float pool = smoothstep(0.78, 0.95, dot(normalize(vec3(pos)), beamDir)) * uLead;
+
+    // Metal: the lips, cornices and mullions.
+    float light = 0.06 + 1.5 * diff * att * lit + 0.12 * fill + 0.9 * pool;
+    float m = min(light, 1.0);
+    m = mix(m, m * m * (3.0 - 2.0 * m), 0.6);
+    float near = smoothstep(2.6, 1.3, float(t));
+    vec3 metal = sw * (0.04 + 0.96 * m) * min(max(light, 1.0), 1.3)
+      + (sw * 1.6 + hotN * 0.25) * spec * (0.9 + 1.5 * uHat) * near
+      + sw * rim * 0.25;
+    // The cornices carry the kicks to come and the countdown.
+    float ribHeat = c.rib * (0.6 * coming + 0.8 * pump + 2.0 * rung);
+    metal += sw * 1.1 * ribHeat;
+    // A lit body stays near its swatch's own lightness, so a cobalt never
+    // reads sky-cyan nor an emerald mint; light past that is spent as size.
+    metal *= min(1.0, 1.05 * peakOf3(sw) / max(peakOf3(metal), 1e-3));
+
+    // The niche: a mirrored piece of the cover, stained mosaic, lit from
+    // behind; a hot core on the landing.
+    highp float phrase = floor(uBeats / 16.0);
+    float span = 0.42;
+    vec2 win = vec2(hash12(vec2(c.tier + 1.3, float(phrase) * 0.37 + uSection)), hash12(vec2(c.tier * 2.7, float(phrase) * 0.71 + uSeed * 5.0))) * (1.0 - span);
+    highp vec2 auv = win + vec2(abs(c.x) * 0.5, c.v) * span;
 #ifdef FILM
-  // Iridescent where the lace is bright: oil on water along the threads.
-  hue = mix(hue, film(at * 3.0 + level), 0.3 * smoothstep(0.3, 0.9, level));
-#endif
-  // (toward the cover's colour at full saturation, never a pale tint)
-  vec3 coverHue = (uColorA - min(uColorA.r, min(uColorA.g, uColorA.b))) / max(peakOf3(uColorA) - min(uColorA.r, min(uColorA.g, uColorA.b)), 0.05);
-  hue = mix(hue, coverHue, 0.6 * pull * pull);
-  // Low light is violet whatever the cover (a cover's deep colour can be
-  // olive), leaning a little toward it.
-  vec3 violet = mix(vec3(0.55, 0.15, 1.0), uColorDeep / max(peakOf3(uColorDeep), 0.02), 0.2);
-  vec3 tinted = mixVivid(violet, hue, smoothstep(0.12, 0.55, level)) * min(level, 1.0);
-  vec3 color = mix(prev, tinted, min(0.25 * frames, 1.0) * (1.0 - uStop));
-  // The decay: long, deep lace when wild, short when calm; drained on a
-  // build's last beat.
-  float keep = mix(0.93, 0.965, uIntensity);
-  // Out where the lace has spread thin, it lasts longer.
-  // Out past the rings, trails die sooner: deep shadow, not hatching.
-  keep = mix(keep, 0.92, smoothstep(0.5, 0.85, r));
-  keep = mix(keep, 0.8, lastBeat);
-  // Faint haze dies faster than the filaments, so the cracks stay deep,
-  keep *= mix(0.95 + 0.03 * calm, 1.0, smoothstep(0.02, 0.25, level));
-  // and a broad lit field fades faster than a line with dark around it:
-  // the gain held by the local brightness, so it never washes out.
-  keep *= 1.0 - 0.18 * smoothstep(0.1, 0.4, min(spread, level));
-  // A stop holds the frame whole.
-  color *= mix(pow(keep / (1.0 + 0.25 * level * level), frames), 1.0, uStop);
-  // A step down as well: in eight bits, a slow fade alone stalls on the
-  // low values and leaves a flat haze.
-  color = max(color - (1.0 - uStop) * 0.6 / 255.0, 0.0);
-
-  // THE KICK'S SHOCK: a ring running out through the whole lace as the
-  // hit fades, lighting what it crosses.
-  float ds = (r - mandalaShock()) / (0.012 + 0.025 * r);
-  float shock = exp(-ds * ds) * smoothstep(0.02, 0.3, uHit) * (1.0 - uStop);
-  color *= 1.0 + (0.4 + 0.8 * uEnergy * uEnergy) * shock;
-
-  // NEW LIGHT, in the seed's colour, white-hot at its core.
-  vec3 seed = pal(seedPhase);
-  float px = 1.0 / uRes.y;
-  float ringR = mandalaRing();
-  float wave_ = wave(x * 0.5 + 0.25);
-  float d = abs(r - ringR - 0.03 * wave_ * (0.5 + uEnergy));
-  float thick = px * (3.0 + 4.0 * uBass);
-  float ring = exp(-d * d / (thick * thick));
-  highp float sixteenth = fract(uBeats * 4.0);
-  // (A quiet song's voice keeps the seed ring lit: its thin hot point.)
-  float pulse = exp(-sixteenth * 10.0) * (0.35 + 0.65 * uHat) + uHit + 0.6 * calm * sing;
-  // Spectrum ticks just outside it: spokes that the spin bends into
-  // spirals, which the mirrors cross into a lattice. The snare throws
-  // them far out.
-  float tickR = ringR + 0.04;
-  float band = spectrum(x);
-  float spokes = 3.0 + floor(fract(uSeed * 3.7) * 3.0);
-  float tick = smoothstep(0.14, 0.0, abs(fract(x * spokes) - 0.5)) * step(tickR, r) * step(r, tickR + 0.01 + 0.08 * band + 0.3 * uSnare);
-  // The kicks to come, from the score, arriving from the outer ring: each
-  // closes in on the seed ring and reaches it as it is heard. Without a
-  // score, the outer ring pulses on the beat.
-  float outerR = 0.48 + 0.04 * wave_;
-  float coming = 0.0;
-  float kickRows = hasScore() * step(0.3, uDrums);
-#ifdef FILM
-  const int KICKS = 3;
+    // Four taps: the cover's grain, blown up in a near niche, speckles.
+    vec3 art = 0.25 * (cover(auv + vec2(0.006, 0.002)) + cover(auv - vec2(0.006, 0.002)) + cover(auv + vec2(-0.002, 0.006)) + cover(auv - vec2(-0.002, 0.006)));
 #else
-  const int KICKS = 1;
+    vec3 art = cover(auv);
 #endif
-  float speed = (outerR - ringR) / (float(KICKS) * uBeatSeconds);
-  for (int i = 0; i < KICKS; i++) {
-    if (kickRows < 0.5 || r > outerR + 0.02) break;
-    float ahead = (float(i) + 1.0 - fract(uBeats)) * uBeatSeconds;
-    float kick = smoothstep(0.3, 0.9, score(SCORE_KICK, ahead));
-    float dk = abs(r - ringR - ahead * speed - 0.01 * wave_) / (thick * 1.2);
-    coming += kick * exp(-dk * dk) * (0.6 + 0.6 * uEnergy);
-  }
-  float dout = abs(r - outerR) / thick;
-  float outer = exp(-dout * dout) * (0.25 + 0.5 * mix(onBeat(6.0), pulse, kickRows)) * (0.2 + 0.9 * uEnergy * uEnergy);
-  // THE COUNTDOWN: from four bars out, one bright ring enters from the
-  // frame's edge on each beat and reaches the medallion two beats later,
-  // white-hot and thick, brighter as the landing nears.
-  float edge = 0.0;
-  float beatsLeft = uCueIn / uBeatSeconds;
-  if (beatsLeft < 16.0 && uCueIn < 98.0) {
-    for (int i = 0; i < 2; i++) {
-      float ahead = fract(beatsLeft) + float(i);
-      float rr = ringR + (1.0 - ringR) * ahead / 2.0;
-      float de = abs(r - rr - 0.01 * wave_) / (px * 7.0);
-      edge += exp(-de * de) * (1.0 - 0.4 * ahead / 2.0) * (0.9 + 1.2 * smoothstep(16.0, 0.0, beatsLeft));
-    }
-    edge *= 1.0 - lastBeat * 0.6;
-    // and the rings that arrived in the last bar stack round the
-    // medallion, one more each beat: the count down, in any one frame.
-    float arrived = clamp(4.0 - ceil(beatsLeft), 0.0, 3.0);
-    float stackD = r - ringR - 0.012;
-    float slotI = floor(stackD / 0.018);
-    float slotU = fract(stackD / 0.018);
-    edge += step(0.0, stackD) * step(slotI, arrived - 1.0) * smoothstep(0.15, 0.3, slotU) * smoothstep(0.85, 0.7, slotU) * 1.2;
-  }
-  float light = ring * pulse + tick * (0.3 + 0.6 * band) + coming + outer + edge;
-  light *= 1.0 - 0.7 * uStop * (1.0 - smoothstep(ringR - 0.02, ringR, r) * smoothstep(ringR + 0.03, ringR, r));
-  color += seed * light + uColorHot * max(light - 0.6, 0.0) + seed * shock * (0.1 + 0.5 * uEnergy * uEnergy)
-    + uColorHot * edge * 0.8;
+    float artHi = peakOf3(art), artLo = min(art.r, min(art.g, art.b));
+    float artGrey = dot(art, vec3(0.3, 0.55, 0.15));
+    art = mix(vec3(artGrey), art, smoothstep(0.25, 0.5, (artHi - artLo) / max(artHi, 1e-3)));
+    art = mix(sw * 0.8, art, uHasCover);
+    art = smoothstep(vec3(0.03), vec3(0.92), art);
+    float core = smoothstep(0.55, 1.0, c.niche);
+    vec3 glass = art * (0.4 + 0.6 * diff * att + 0.35 * pump + 0.15 * land.x) * (c.tier < 0.0 ? 0.6 : 1.0);
+    glass = mix(glass, art * 1.9, core * (0.6 * land.y + 0.35 * land.x + 0.3 * rung));
+    glass += sw * spec * 0.4;
+    // The niche's walls go deep before the glass shows.
+    vec3 wall = sw * 0.5 * (0.15 + 0.85 * diff * att);
+    vec3 niche = mix(wall, glass, smoothstep(0.45, 0.65, c.niche));
 
-  // THE CORONA: the cover again in every ring out from the medallion,
-  // each folded once more than the one inside it (n, half again, twice),
-  // each a different window on the artwork and turned its own way with
-  // the melody, flowing outward exactly as the lace does (inward through
-  // a build). Its darks stay black and its lights keep the cover's own
-  // colours, graded vivid (a grey cover is lit in the palette), so the
-  // lace is visibly the cover, and two covers make two mandalas. Each
-  // ring is lit by its own band of the spectrum, so a song without drums
-  // still fills the frame and moves with the voice.
-  highp float lr = log(max(r, 1e-3) / CORONA_START) / log(CORONA_GROWTH) - flow;
-  float k = floor(lr);
-  float u = fract(lr);
-  float k6 = mod(k, 6.0);
-  float nk = n * (1.0 + 0.5 * mod(k, 3.0)) * (1.0 + step(0.3, uSnare));
-  // Never so many that a petal is under 30 pixels across at the ring's
-  // inner edge: past that, mirrors only alias into a flat colour.
-  highp float rIn = CORONA_START * pow(CORONA_GROWTH, k + flow);
-  nk = min(nk, max(2.0 * floor(rIn * uRes.y * PI / 60.0), 4.0));
-  // Each part of the song pairs its own hues and windows on the cover, so
-  // a chorus comes back as itself and doesn't look like the verse.
-  float part = hash12(vec2(uSection, 3.7));
-  // Each snare shears the rings: odd ones a half-petal one way, even
-  // ones the other, in one frame.
-  float side = 2.0 * mod(k, 2.0) - 1.0;
-  highp float tk = turn + side * (0.5 * uMelody * uLead + 0.02 * uSceneTime + floor(snares * 8.0 + 0.5) * PI / nk) + k6 * 0.9;
-  float across;
-  kaleido(p, nk, tk, across);
-  // Inner rings show a small piece of the artwork, large and bold; the
-  // outer ones more of it, finer, out at the tips.
-  highp float ringW = r * (1.0 - 1.0 / CORONA_GROWTH) * uRes.y;
-  float span = clamp(ringW / 500.0, 0.18, 0.6);
-  // and every four bars the rings move on to another part of the artwork,
-  // so a long groove keeps changing.
-  float phrase = floor(uBeats / 16.0);
-  highp vec2 window = vec2(fract(k6 * 0.37 + uSeed + part + phrase * 0.29), fract(k6 * 0.61 + uSeed * 2.3 + phrase * 0.17)) * (1.0 - span);
-  highp vec2 cc = window + vec2(across, u) * span;
-  vec3 raw = cover(cc);
-  float lum = dot(raw, vec3(0.3, 0.55, 0.15));
-  float chroma = peakOf3(raw) - min(raw.r, min(raw.g, raw.b));
-  vec3 ringHue = pal(seedPhase + k6 * 0.17 + part);
-#ifdef FILM
-  vec3 art = mix(glowIn(clamp(lum * 1.3, 0.0, 1.0), ringHue),
-    saturate3(raw, 1.8) / max(peakOf3(raw), 0.2), smoothstep(0.06, 0.25, chroma));
-#else
-  // The TV grades it in one step: a grey cover's light in the ring's hue.
-  vec3 art = mix(ringHue * min(lum * 1.3, 1.0), (raw * 1.8 - 0.8 * lum) / max(peakOf3(raw), 0.2), smoothstep(0.06, 0.25, chroma));
-#endif
-  // Lace with holes: what stands out from the artwork around it stays
-  // (its lines, letters and edges), its darks and the flat between drop
-  // to black, so even a pale, flat cover gives lace rather than a band.
-  highp vec2 dn = vec2(0.06 * span, 0.0);
-#ifdef FILM
-  vec3 near4 = cover(cc + dn.xy) + cover(cc - dn.xy) + cover(cc + dn.yx) + cover(cc - dn.yx);
-  float artAround = 0.25 * dot(near4, vec3(0.3, 0.55, 0.15));
-  // A film smooths the artwork first, so a grainy photo gives smooth
-  // lace, not noise.
-  art = art * (0.25 * dot(near4, vec3(0.3, 0.55, 0.15)) + 0.02) / (lum + 0.02);
-#else
-  // The TV keeps no second look: it holds the artwork's lights, by a
-  // threshold on their brightness alone.
-  float artAround = 0.45;
-#endif
-  // Grain under the threshold is dropped; the inner rings, large and
-  // bold, keep their flat areas too.
-  float detail = smoothstep(0.06, 0.18, abs(lum - artAround) + 0.03 + 0.06 * smoothstep(0.4, 0.18, span));
-  art *= detail * smoothstep(0.08, 0.35, lum + chroma * 0.5);
-  // A landing: the corona in one saturated colour of the cover.
-  // (Fully saturated: a cover's anchor can be cream.)
-  vec3 one = (uColorA - min(uColorA.r, min(uColorA.g, uColorA.b))) / max(peakOf3(uColorA) - min(uColorA.r, min(uColorA.g, uColorA.b)), 0.05);
-  art = mix(art, one * max(peakOf3(art), 0.55), smoothstep(0.0, 0.6, burst));
-  // Deep navy between the rings: a dark band an eighth of the ring wide.
-  float seamU = min(u, 1.0 - u) * ringW;
-  art *= smoothstep(2.0, 2.0 + (0.12 + 0.15 * calm) * ringW, seamU);
-  float ringBand = spectrum(0.08 + 0.13 * k6);
-  // Every other ring is a solid band of light, scalloped into hard
-  // petals, a place for the eye to rest among the lace; every other band
-  // in the complement of its hue. On a snare the band's outer half slips
-  // half a petal against its inner half: bricks, in that one frame.
-  if (mod(k, 2.0) == 1.0) {
-    float slip = step(0.3, uSnare) * step(0.55, u);
-    float acrossS = mix(across, 1.0 - across, slip);
-    float petal = 0.5 + 0.5 * cos(acrossS * PI);
-    float bandU = smoothstep(0.12 + 0.3 * petal, 0.18 + 0.3 * petal, u) * smoothstep(0.92, 0.86, u);
-    vec3 bandHue = mod(k, 4.0) == 3.0 ? hueTurn(ringHue, 0.5) : ringHue;
-    vec3 solid = max(bandHue - min(bandHue.r, min(bandHue.g, bandHue.b)) * 0.7, 0.0) / max(peakOf3(bandHue), 0.2);
-    art = max(art, solid * bandU * (0.7 + 0.3 * petal));
-  }
-  float lit = (0.35 + 0.75 * ringBand) * (0.5 + 0.5 * sing) * (1.0 + 0.6 * pull * (1.0 - lastBeat));
-  // A kick lights the ring it crosses.
-  lit *= (1.0 + 0.8 * shock) * (1.0 - 0.35 * burst);
-  art = mix(art, art * mix(uColorA, uColorHot, 0.4) / max(peakOf3(uColorA), 0.2), 0.5 * pull * pull);
-  float corona = step(ringR, r) * (1.0 - uStop) * (1.0 - fresh);
-  color = max(color, art * lit * corona);
-  // A landing stuns: hot white-gold cores down every mirror seam and the
-  // seams between rings, in one saturated colour of the cover, while the
-  // shadows stay black.
-  float seamGlow = 0.0;
-  if (burst > 0.0 || uHit > 0.05) {
-    highp float seamPx = min(across, 1.0 - across) * PI * r / nk * uRes.y;
-    float seams = exp(-seamPx * seamPx / 4.0) + exp(-seamU * seamU / 4.0);
-    seamGlow = seams * corona;
-    vec3 stun = mix(one, uColorHot, 0.6);
-    color += stun * seams * corona * (1.5 * burst + 0.35 * uHit * uHit);
-
+    color = mix(metal, niche, smoothstep(0.05, 0.35, c.niche) * (1.0 - c.rib));
+    color *= ao * tierLight;
+    // Darks sink to obsidian, not to a dark olive of the gold.
+    float lum = dot(color, vec3(0.3, 0.55, 0.15));
+    color = mix(vec3(lum), color, smoothstep(0.02, 0.2, lum));
+    // Glints on the niche tips: the hats.
+    // A star: a hot point with a cross of light.
+    vec2 tq = vec2(c.x * 1.4, (c.v - 0.86) * 2.0);
+    float tip = smoothstep(0.12, 0.0, length(tq)) + 0.5 * smoothstep(0.03, 0.0, min(abs(tq.x), abs(tq.y))) * smoothstep(0.35, 0.0, length(tq));
+    float spark = step(hash12(vec2(c.id, c.tier + floor(uBeats * 4.0))), 0.45 * uHat + 0.04);
+    color += hotN * tip * spark * (0.4 + 1.2 * uHat) * near;
+    // The far side fades toward the deep, a little.
+    color *= 1.0 - clamp((float(t) - 1.2) * 0.25, 0.0, 0.35);
   }
 
-  // THE MEDALLION: the cover itself, upright and whole, about a quarter of
-  // the screen's height, turning slowly with the melody, graded vivid; a
-  // drab one lit in the seed's colour. The kick blooms it.
-  float inside = smoothstep(ringR, ringR - 0.01, r);
-  if (inside > 0.0) {
-    highp vec2 c = rot(0.04 * uSceneTime + 0.4 * uMelody * uLead) * p * (0.5 / ringR) * (1.0 - 0.2 * uHit) + 0.5;
-    vec3 m = cover(c);
-    float mLum = dot(m, vec3(0.3, 0.55, 0.15));
-    float mChroma = peakOf3(m) - min(m.r, min(m.g, m.b));
-    // A smooth grade, no bands: a grey cover's light in the seed's colour.
-    vec3 seedN = seed / max(peakOf3(seed), 0.2);
-    vec3 med = mix(mix(vec3(mLum) * 1.05, seedN * mLum * 1.3, 0.15), saturate3(m, 1.5) * 1.1, smoothstep(0.02, 0.2, mChroma));
-    // A warm glowing core, always; the kick fires it.
-    float hot = exp(-r / 0.025) * (0.3 + 0.6 * uHit);
-    color = mix(color, med * (0.85 + 0.4 * uHit) + mix(uColorHot, vec3(1.0, 0.55, 0.2), 0.5) * hot, inside * (1.0 - 0.7 * lastBeat));
-  }
+  // The shaft of light under the oculus, and the lead's beam in the air.
+  highp vec3 w = ro;
+  highp float along = max(-dot(w.xz, rd.xz) / max(dot(rd.xz, rd.xz), 1e-4), 0.0);
+  along = min(along, t);
+  highp vec3 q = ro + rd * along;
+  float axis = float(length(q.xz));
+  float shaft = exp(-axis * axis / 0.05) * smoothstep(-0.8, 0.9, float(q.y));
+  color += uColorHot * shaft * (0.08 + 0.1 * uEnergy + 0.2 * land.x) * (1.0 - 0.7 * mdBuild);
 
-  // The ground: deep violet shadow in the cracks, never flat or grey.
-  vec3 shadow = vec3(0.13, 0.03, 0.24) * mix(1.0, 0.4, smoothstep(0.0, 1.0, burst));
-#ifdef FILM
-  vec3 ground = shadow * (0.4 + 0.6 * fbm(p * 3.0 + vec2(0.0, uDrive * 0.02)));
-#else
-  // The TV's shadow shades by the ring instead of by noise.
-  vec3 ground = shadow * (0.55 + 0.35 * u);
-#endif
-  color = max(color, ground);
-  // No mud: nothing below the highlights is let under 0.6 saturation; a
-  // greyish dim colour (olive, khaki, brown) sinks toward violet instead
-  // of greying, and a greyish mid tone is pushed out from its grey.
-  float cPeak = peakOf3(color);
-  float cMin = min(color.r, min(color.g, color.b));
-  float sat = (cPeak - cMin) / max(cPeak, 1e-3);
-  float below = 1.0 - smoothstep(0.85, 1.0, sat * 0.0 + cPeak) * smoothstep(0.3, 0.1, sat);
-  vec3 pushed = vec3(cPeak) - (vec3(cPeak) - color) * (0.6 / max(sat, 0.15));
-  vec3 violetAt = vec3(0.55, 0.15, 1.0) * cPeak;
-  vec3 floored = mix(violetAt, max(pushed, 0.0), smoothstep(0.15, 0.4, sat));
-  // (The medallion keeps the cover's own colours, grey ones too.)
-  color = mix(color, floored, below * step(sat, 0.7) * (1.0 - inside));
-  // Olive, khaki and brown (red and green both well over blue, below the
-  // highlights) take the cover's own colour at full strength instead.
-  float drab = smoothstep(0.25, 0.05, color.b / max(cPeak, 1e-3)) * step(0.35, color.g / max(cPeak, 1e-3))
-    * (1.0 - smoothstep(0.6, 0.85, cPeak)) * (1.0 - inside);
-  // (A yellow cover's colour is itself olive when dim: those go crimson.)
-  vec3 drabTo = mix(coverHue, vec3(1.0, 0.12, 0.45), step(0.5, coverHue.g) * step(coverHue.b, 0.35));
-  color = mix(color, drabTo * cPeak * 1.2, drab);
-#ifdef FILM
-  // Dark olive and brown (red and green both well above blue, dim) sink
-  // toward violet too (the TV leaves it to the floor below).
-  float olive = smoothstep(0.1, 0.0, color.b - 0.5 * min(color.r, color.g)) * (1.0 - smoothstep(0.25, 0.6, cPeak));
-  color = mix(color, violetAt * 0.9, min(0.1 * olive * frames, 1.0) * (1.0 - inside));
-#endif
-  // Dim orange reads brown, rust or salmon: it leans to crimson instead.
-  float warm = smoothstep(0.0, 0.2, color.r - color.b) * step(color.b, color.g) * (1.0 - smoothstep(0.5, 0.85, cPeak)) * (1.0 - inside);
-  color = mix(color, vec3(color.r * 0.85, color.g * 0.25, color.r * 0.55), 0.75 * warm);
-  // Dim maroon (red with little else) leans to magenta.
-  color.b = max(color.b, 0.5 * color.r * (1.0 - smoothstep(0.35, 0.6, cPeak)) * (1.0 - inside));
-  // Low light is never a dark shade of its hue: it goes to deep indigo.
-  color = mix(color, vec3(0.42, 0.14, 1.0) * min(cPeak * 1.35, 0.4), smoothstep(0.32, 0.1, cPeak) * (1.0 - inside));
-  // As a build's tension rises, the outer frame darkens; the middle
-  // gets denser.
-  color *= 1.0 - pull * smoothstep(0.2, 0.7, r) * (1.0 - min(edge, 1.0));
-  // A landing is a stun, not a wash: for a moment only the brightest of
-  // the lace stays white-hot; the rest goes to one saturated cover hue,
-  // deep between the spokes. The medallion stays clean.
-  float stunCut = smoothstep(0.05, 0.35, uCueLanded) * smoothstep(0.8, 0.05, uCueSince) * step(uCueSince, 98.0) * (1.0 - inside);
-  float sp = peakOf3(color);
-  // Spokes down the mirror seams, deep shadow between, whatever was lit.
-  // Each cover lands its own way: spokes down the seams, down the middle
-  // of each petal, or doubled either side of it.
-  // Their width and twist are the cover's too. The wedges fill with the
-  // cover's colour, the lace in them kept as its light, so the landing
-  // is the densest frame, not an empty web.
-  float style = floor(fract(uSeed * 5.17) * 3.0);
-  float twist = (fract(uSeed * 3.31) - 0.5) * 6.0 * r;
-  float acrossT = fract(across + twist);
-  float fromSeam = min(acrossT, 1.0 - acrossT);
-  float spokeAt = style < 0.5 ? fromSeam : (style < 1.5 ? 0.5 - fromSeam : abs(fromSeam - 0.25));
-  float spokeW = 0.02 + 0.05 * fract(uSeed * 7.7);
-  float spoke = smoothstep(spokeW + 0.04, spokeW, spokeAt);
-  float laceIn = detail * smoothstep(0.08, 0.35, lum + chroma * 0.5) * smoothstep(2.0, 6.0, seamU);
-  // (Deep: the engine's landing flash lifts whatever is lit.)
-  vec3 wedge = mix(vec3(0.03, 0.0, 0.09) * (0.6 + 0.8 * u), one * 0.8, smoothstep(0.3, 0.9, laceIn));
-  vec3 stunned = mix(wedge, mix(one, vec3(1.0, 0.95, 0.85), 0.5), spoke);
-  color = mix(color, stunned, stunCut);
-  // White-hot only in a thin core down the seams; a clean rim round the
-  // medallion.
-  color += vec3(1.0, 0.95, 0.85) * smoothstep(0.6, 1.0, min(seamGlow, 1.0)) * stunCut * 0.7;
-  // A hard rim round the medallion, always, hot at a landing.
-  float rimD = (r - ringR - 0.004) * uRes.y / 3.0;
-  vec3 seedS = (seed - min(seed.r, min(seed.g, seed.b))) / max(peakOf3(seed) - min(seed.r, min(seed.g, seed.b)), 0.05);
-  color = mix(color, mix(seedS, one, stunCut), exp(-rimD * rimD) * 0.9);
-  // Past white, scaled back by its brightest channel: it keeps its hue
-  // instead of clipping to white.
-  color /= max(peakOf3(color), 1.0);
-
-  // What this pixel's lace has reached: new light takes the seed's step.
-  float stamp = smoothstep(0.05, 0.4, light);
-  float outPhase = mix(at, seedPhase, stamp);
-  ivec2 here = ivec2(gl_FragCoord.xy);
-  float flowHi = floor(flow / 6.0 * 255.0) / 255.0;
-  float flowLo = fract(flow / 6.0 * 255.0);
-  if (here.y == 0 && here.x < 6) {
-    outPhase = here.x == 0 ? seedPhase : (here.x == 1 ? uChordChange : (here.x == 2 ? snares
-      : (here.x == 3 ? uSnare : (here.x == 4 ? flowHi : flowLo))));
+  // Hold a colour past white back by its brightest channel.
+  float peak = peakOf3(color);
+  color *= 1.0 / max(1.0, peak * 0.85);
+  fragColor = vec4(max(color, 0.0), 1.0);
+  // The corner pixel keeps the snare count for the next frame.
+  if (gl_FragCoord.x < 1.0 && gl_FragCoord.y < 1.0) {
+    fragColor = vec4((mdSnares * 16.0 + 8.0) / 255.0, uSnare, 0.0, 1.0);
   }
-  fragColor = vec4(color, outPhase);
 }
 
 #endif

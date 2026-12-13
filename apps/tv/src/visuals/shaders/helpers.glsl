@@ -91,6 +91,8 @@ vec3 pal(highp float t) {
 
 // `c` turned `turns` round the color wheel, keeping its brightness: a
 // rotation about the grey axis (cheap: one sine and cosine).
+// Scenes MUST stay faithful to the album cover: only tiny shading nudges
+// (|turns| <= 0.05) are allowed; never invent off-cover hues.
 vec3 hueTurn(vec3 c, float turns) {
   float a = turns * TAU;
   vec3 k = vec3(0.57735);
@@ -98,11 +100,11 @@ vec3 hueTurn(vec3 c, float turns) {
   return c * co + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - co);
 }
 
-// Thin-film iridescence, like oil on water or a soap bubble: as `x` (a
-// thickness, a slope, an angle; 0 to 1 and on) changes, the color cycles
-// through the palette and flares toward the hot white where it peaks.
+// Thin-film iridescence along the cover's own palette: as `x` (a
+// thickness, a slope, an angle; 0 to 1 and on) changes, the color walks
+// through the cover's swatches (`pal`) and flares toward `uColorHot`.
 vec3 film(highp float x) {
-  vec3 c = pal(x * 1.7);
+  vec3 c = pal(x * 1.4);
   float flare = 0.5 + 0.5 * cos(float(x) * TAU * 2.3);
   return mix(c, uColorHot, 0.35 * flare * flare);
 }

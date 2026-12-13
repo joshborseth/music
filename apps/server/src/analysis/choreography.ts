@@ -56,17 +56,17 @@ const CLIMAX_ENERGY = 0.55
 /** The shortest stop that is a breath (shorter ones are a hiccup). */
 const BREATH_SECONDS = 0.25
 
-/** How long each kind of change takes, in beats. */
+/** How long each kind of change takes, in beats: snappy and in-your-face. */
 const TRANSITION_BEATS: Record<Tv.TvTransitionKind, number> = {
   Cut: 0,
-  Shatter: 2,
-  ZoomThrough: 2,
-  Datamosh: 4,
-  Melt: 4,
-  Wipe: 4,
+  Shatter: 1,
+  ZoomThrough: 1,
+  Datamosh: 1.5,
+  Melt: 1.5,
+  Wipe: 1,
 }
-/** A calm section's wipe takes twice as long. */
-const SLOW_WIPE_BEATS = 8
+/** A calm section's wipe stays brief too. */
+const SLOW_WIPE_BEATS = 2
 
 /** The downbeat nearest `seconds`, if one is within `SAME`. */
 const nearestDownbeat = (

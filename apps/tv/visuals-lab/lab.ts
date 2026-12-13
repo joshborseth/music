@@ -146,7 +146,7 @@ const SCENES: ReadonlyArray<SceneDef> = [
         primitive: 'points',
         vertices: 4 * 128 * 4,
         filmVertices: 4 * 128 * 20,
-        blend: 'add',
+        blend: 'alpha',
         withScene: true,
       },
     ],
@@ -188,7 +188,7 @@ const SCENES: ReadonlyArray<SceneDef> = [
         primitive: 'triangleStrip',
         vertices: 2 * 96,
         filmVertices: 2 * 320,
-        blend: 'add',
+        blend: 'alpha',
         withScene: true,
       },
       {

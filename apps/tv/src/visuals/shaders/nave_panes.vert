@@ -1,7 +1,7 @@
-// NAVE (the landing's panes): the hall's walls breaking into panes of
-// stained glass that fly apart and tumble past you as a build lands, gone
-// within two bars. Comes after nave.glsl (`with_scene`); a quad a pane,
-// all `NOWHERE` between landings.
+// NAVE (the landing's flying glass shards): on LANDING, the tunnel panes
+// blast radially outward past the frame as 3D tumbling crystal shards,
+// clearing the center immediately for the vast backlit Gothic cathedral.
+// Comes after nave.glsl (`with_scene`).
 
 out vec2 vPane;
 out vec3 vColor;
@@ -11,13 +11,11 @@ void main() {
   int id = gl_VertexID / 6;
   int corner = gl_VertexID - id * 6;
   float lb = float(naveLandBeats());
-  float panes = float(uVertices / 6);
   vPane = vec2(0.0);
   vColor = vec3(0.0);
   vLight = 0.0;
-  // A calm song's landing folds open: fewer panes, drifting slowly.
   float calm = naveCalm();
-  if (lb > 10.0 || uCueLanded < 0.05 || calm > 0.6) {
+  if (lb > 5.5 || uCueLanded < 0.05 || calm > 0.6) {
     gl_Position = NOWHERE;
     return;
   }
@@ -27,30 +25,33 @@ void main() {
   NaveFrame f = naveFrame();
   highp float cam = f.cam;
   float spacing = f.spacing;
-  // Where it stood: on the narrow hall's wall, ahead of the camera as it
-  // landed.
+
+  // Originating along the narrow tunnel perimeter ahead of landing, blasting
+  // briskly outward so the cathedral rose window opens unobstructed at frame 0.
   highp float landCam = uBeats - lb;
-  highp float b = landCam + 0.4 + h.y * 11.0;
+  highp float b = landCam + 0.5 + h.y * 9.0;
   highp float z = (b - cam) * spacing;
-  float secs = uCueSince * mix(1.0, 0.3, calm);
+  float secs = uCueSince * mix(1.0, 0.35, calm);
   float angle = h.x * TAU;
   vec2 out2 = vec2(cos(angle), sin(angle));
-  float r = 0.95 * f.R + secs * (2.5 + 4.0 * g.x) + secs * secs * 2.0;
-  float size = (0.16 + 0.14 * g.y) * (1.0 + secs * 0.8);
-  float tumble = secs * (3.0 + 6.0 * g.x) * (g.y < 0.5 ? -1.0 : 1.0);
+  float r = 1.15 * f.R + secs * (5.8 + 8.5 * g.x) + secs * secs * 4.5;
+  float wSize = (0.14 + 0.12 * g.y) * (1.0 + secs * 0.55);
+  float hSize = wSize * (1.35 + 0.9 * h.y);
+  float tumble = secs * (4.0 + 7.0 * g.x) * (g.y < 0.5 ? -1.0 : 1.0);
+  float spin = secs * (2.5 + 3.5 * h.x) * (h.y < 0.5 ? 1.0 : -1.0);
   vec2 c = quadCorner(corner) * vec2(2.0, 1.0) - vec2(1.0, 0.0);
   vec2 tangent = vec2(-out2.y, out2.x);
-  highp vec3 w = vec3(out2 * r + tangent * c.x * size, z);
-  // Tumbling about its own width: part of its height turns toward you.
-  w.xy += out2 * c.y * size * cos(tumble);
-  w.z += c.y * size * sin(tumble);
-  if (w.z < 0.08 || z < 0.1) {
+  vec2 tiltedTan = tangent * cos(spin) + out2 * sin(spin) * 0.45;
+  highp vec3 w = vec3(out2 * r + tiltedTan * c.x * wSize, z);
+  w.xy += out2 * c.y * hSize * cos(tumble);
+  w.z += c.y * hSize * sin(tumble);
+  if (w.z < 0.12 || z < 0.15) {
     gl_Position = NOWHERE;
     return;
   }
   gl_Position = placed(naveProject(w, f.bank));
   vPane = c * 0.5 + 0.5;
   vColor = navePaneHue(floor(h.x * 12.0) + uSection * 5.0);
-  float fade = 1.0 - smoothstep(4.0, 10.0, lb);
-  vLight = fade * uCueLanded * exp(-float(z) * 0.05) * (0.6 + 0.4 * abs(cos(tumble)));
+  float fade = 1.0 - smoothstep(2.2, 5.2, lb);
+  vLight = fade * uCueLanded * exp(-float(z) * 0.055) * (0.65 + 0.35 * abs(cos(tumble)));
 }
