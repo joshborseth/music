@@ -176,6 +176,15 @@ struct Pace {
     /// controls), summed, and over how many frames.
     ui: f64,
     ui_frames: u32,
+    /// The same for frames of the film alone.
+    ui_film: f64,
+    ui_film_frames: u32,
+    /// Whether the frame counted last showed the film alone.
+    film_now: bool,
+    /// Frames with subtitles, and with the full lyrics, over the picture:
+    /// the UI's words cost the GPU too.
+    subtitles: u32,
+    full_lyrics: u32,
     /// The song's film's frames as the screen showed them (`film.rs`).
     film: FilmFrames,
     /// Frames of the film alone (no live scene under it), and those of
@@ -197,6 +206,20 @@ impl Pace {
     fn ui(&mut self, seconds: f32) {
         self.ui += f64::from(seconds);
         self.ui_frames += 1;
+        if self.film_now {
+            self.ui_film += f64::from(seconds);
+            self.ui_film_frames += 1;
+        }
+    }
+
+    /// The words over this frame's picture.
+    fn words(&mut self, shade: Shade) {
+        if shade.subtitles > 0.0 {
+            self.subtitles += 1;
+        }
+        if shade.full_lyrics > 0.0 {
+            self.full_lyrics += 1;
+        }
     }
 
     /// Count a frame that took `dt` seconds, `ours` of them in our part on
@@ -216,6 +239,7 @@ impl Pace {
     ) -> Option<String> {
         let since = *self.since.get_or_insert(now);
         self.frames += 1;
+        self.film_now = film_alone;
         let refreshes = dt / period;
         if refreshes > sizing::LATE_REFRESHES {
             self.late += 1;
@@ -275,6 +299,19 @@ impl Pace {
             ms(waiting),
             sizes(),
         );
+        if self.ui_film_frames > 0 {
+            line.push_str(&format!(
+                "; UI with the film alone {:.1} ms",
+                ms(self.ui_film / f64::from(self.ui_film_frames))
+            ));
+        }
+        if self.subtitles + self.full_lyrics > 0 {
+            line.push_str(&format!(
+                "; subtitles over {:.0}% of frames, full lyrics {:.0}%",
+                share(self.subtitles),
+                share(self.full_lyrics)
+            ));
+        }
         let film = self.film;
         if film.shown > 0 {
             line.push_str(&format!(
@@ -817,6 +854,11 @@ impl State {
         let before = gl_errors(gl);
         // The film's newest frame first: see `film_latch`.
         let latched = renderer.film_latch(gl, self.film.current());
+        // Mark the GPU's way through the frame here (`display.rs`): the
+        // texture update has just flushed, or nothing is drawn yet, so the
+        // flush costs nothing.
+        self.timing.mark(|| unsafe { glow::HasContext::flush(gl) });
+        self.timing.film_alone(!plan.live());
         if plan.live() {
             renderer.release_unused(&shot);
             renderer.draw(
@@ -859,6 +901,7 @@ impl State {
         }
 
         let end = Instant::now();
+        self.pace.words(self.shade);
         if let Some(took) = took
             && let Some(line) = self.pace.frame(
                 end,
@@ -932,6 +975,45 @@ mod tests {
         assert_eq!(
             reports.change("Tunnel".into(), at(30.0)),
             Some("Tunnel".into())
+        );
+    }
+
+    #[test]
+    fn the_pace_report_tells_the_films_ui_and_the_words() {
+        let start = Instant::now();
+        let mut pace = Pace {
+            since: Some(start),
+            ..Pace::default()
+        };
+        let mut at = start;
+        let mut lines = Vec::new();
+        // Half of 20 s the film alone, its UI taking 3 ms, under subtitles.
+        for frame in 1..=1200u32 {
+            at += Duration::from_nanos(16_666_667);
+            let film = frame > 600;
+            pace.words(Shade {
+                subtitles: if film { 1.0 } else { 0.0 },
+                ..Shade::default()
+            });
+            lines.extend(pace.frame(
+                at,
+                1.0 / 60.0,
+                0.002,
+                1.0 / 60.0,
+                film,
+                (1920, 1080),
+                || "none shown yet".into(),
+            ));
+            pace.ui(if film { 0.003 } else { 0.001 });
+        }
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains(
+                "UI 2.0, waiting 12.7; scenes at none shown yet; UI with the film alone 3.0 ms; \
+                 subtitles over 50% of frames, full lyrics 0%"
+            ),
+            "{}",
+            lines[0]
         );
     }
 
