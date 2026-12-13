@@ -50,7 +50,8 @@ const SERVER_URL: &str = match option_env!("MUSIC_SERVER_URL") {
 };
 
 /// Build the window, start the session and the engine, and run until closed.
-/// The app keeps what it remembers (the recent searches) in `data_dir`.
+/// The app keeps what it remembers (the recent searches, the size each
+/// scene of the visuals settled on) in `data_dir`.
 pub fn run(data_dir: Option<std::path::PathBuf>) -> Result<(), slint::PlatformError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -87,7 +88,8 @@ pub fn run(data_dir: Option<std::path::PathBuf>) -> Result<(), slint::PlatformEr
         actions,
         clock.clone(),
         ui::Hooks {
-            recent_searches: data_dir.map(|dir| dir.join("recent-searches.txt")),
+            recent_searches: data_dir.as_ref().map(|dir| dir.join("recent-searches.txt")),
+            visual_sizes: data_dir.map(|dir| dir.join("visual-sizes.txt")),
             open_update_settings: Box::new({
                 let updater = updater.clone();
                 move || updater.open_permission_settings()

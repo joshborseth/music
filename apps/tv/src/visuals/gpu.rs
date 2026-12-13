@@ -56,7 +56,7 @@ use super::music::{
 };
 use super::scenes::{Blend, Layer, SceneSpec};
 use super::sims::Sims;
-use super::sizing::{Change, Seen, Sizing};
+use super::sizing::{self, Change, Seen, Sizing};
 use super::transition::{SceneChange, TRANSITIONS};
 
 pub(super) const COMMON: &str = include_str!("shaders/common.glsl");
@@ -191,6 +191,16 @@ pub(super) struct FilmLook {
     pub(super) height: u32,
 }
 
+/// How the renderer draws while the bench runs (`bench.rs`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct BenchDraw {
+    /// Every scene's size, as a share of the full size.
+    pub(super) size: f32,
+    /// Whether scenes move; if not, each is drawn once and held, and only
+    /// the shared passes run each frame.
+    pub(super) scenes: bool,
+}
+
 /// What happened when the renderer started, for the server's log.
 pub struct Report {
     pub renderer: String,
@@ -273,6 +283,10 @@ pub struct Renderer {
     montage_rows: u32,
     cutter: Cutter,
     montage_shot: MontageShot,
+    /// Set while the bench runs: sizes fixed, the sizing left alone.
+    bench: Option<BenchDraw>,
+    /// False from `discard_screen` until something covers the screen.
+    covered: bool,
 }
 
 impl Renderer {
@@ -513,6 +527,8 @@ impl Renderer {
                 montage_rows: 0,
                 cutter: Cutter::new(),
                 montage_shot: MontageShot::default(),
+                bench: None,
+                covered: true,
             })
         }
     }
@@ -616,6 +632,127 @@ impl Renderer {
         saved.restore(gl);
     }
 
+    /// Draw for the bench from now on (fixed sizes, scenes held or not), or
+    /// as before (`None`).
+    pub(super) fn set_bench(&mut self, bench: Option<BenchDraw>) {
+        self.bench = bench;
+    }
+
+    /// First thing in a frame that will cover the whole screen (the
+    /// scenes' picture or the film, opaque): tell a tiled GPU like the TV's
+    /// Mali that the color the screen holds so far (Skia's clear) is not
+    /// needed. Otherwise the first pass elsewhere (a
+    /// scene's, the glow's), or the flush the film's texture update makes
+    /// (`SurfaceTexture.updateTexImage`), ends the screen's pass with only
+    /// that clear in it, and the GPU writes the whole screen out to memory
+    /// for nothing: 8 MB at 1080p every frame.
+    /// Call `cover_screen` once the frame is drawn.
+    pub(super) fn discard_screen(&mut self, gl: &Gl) {
+        self.covered = false;
+        unsafe {
+            // Only the color: Skia keeps its clips in the stencil, and
+            // trusts what it left there for the UI it draws after us.
+            let attachments = if gl
+                .get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING)
+                .is_none()
+            {
+                [glow::COLOR]
+            } else {
+                [glow::COLOR_ATTACHMENT0]
+            };
+            gl.invalidate_framebuffer(glow::FRAMEBUFFER, &attachments);
+        }
+    }
+
+    /// After `discard_screen` and the frame's passes: if nothing covered
+    /// the screen, clear it, so it never shows what its memory held.
+    pub(super) fn cover_screen(&mut self, gl: &Gl) {
+        if self.covered {
+            return;
+        }
+        self.covered = true;
+        let saved = Saved::save(gl);
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, saved.framebuffer);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.color_mask(true, true, true, true);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        saved.restore(gl);
+    }
+
+    /// The bench's floor: the screen pass alone, over whatever picture
+    /// there is, after (if `split`) one tiny pass into a texture, as every
+    /// live frame has before the screen.
+    pub(super) fn bench_present(&mut self, gl: &Gl, (width, height): (u32, u32), split: bool) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let saved = Saved::save(gl);
+        unsafe {
+            self.set_pass_state(gl);
+            if split {
+                let tiny = &self.bloom[1];
+                bind_target(gl, tiny);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.present(gl, saved.framebuffer, (width, height));
+        }
+        saved.restore(gl);
+    }
+
+    /// The state every pass of ours starts from.
+    unsafe fn set_pass_state(&self, gl: &Gl) {
+        unsafe {
+            gl.bind_vertex_array(Some(self.vao));
+            gl.disable(glow::BLEND);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::DITHER);
+            gl.color_mask(true, true, true, true);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            for unit in 0..UNITS as u32 {
+                gl.bind_sampler(unit, None);
+            }
+        }
+    }
+
+    /// The screen: the picture stretched over it, with a fine grain.
+    unsafe fn present(
+        &mut self,
+        gl: &Gl,
+        screen: Option<glow::Framebuffer>,
+        (width, height): (u32, u32),
+    ) {
+        unsafe {
+            // Skia cleared it and has moved on to our passes, so a tiled GPU
+            // would load it back from memory before this draw: clearing it
+            // again says the picture covers it all. Its depth and stencil
+            // too, if the surface has them: cleared colour alone, a Mali
+            // still reads those back in, a whole screen's worth. Skia
+            // doesn't keep anything in them across its flush before our
+            // call, so it loses nothing.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
+            gl.viewport(0, 0, width as i32, height as i32);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.depth_mask(true);
+            gl.clear_depth_f32(1.0);
+            gl.stencil_mask(!0);
+            gl.clear_stencil(0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
+            gl.use_program(Some(self.present.program));
+            bind_texture(gl, &self.present, "uPicture", 0, self.picture.texture);
+            fullscreen(gl);
+        }
+        self.covered = true;
+    }
+
     /// Each scene shown so far and its size, for the server's log, with
     /// how its frames came alone since the last report (and starts that
     /// count over): "Silk 100% (60 fps), Halo 60% (52 fps, 4% late),
@@ -702,23 +839,25 @@ impl Renderer {
         }
     }
 
-    /// The last frame took `dt` seconds: keep the size of the scene it drew
-    /// in step. Only frames that drew one scene alone, a few in a row,
-    /// count, so a change of scene never sizes either one.
-    pub fn pace(&mut self, dt: f32) {
+    /// The last frame took `dt` seconds, on a screen refreshing every
+    /// `period`: keep the size of the scene it drew in step. Only frames
+    /// that drew one scene alone, a few in a row, count, so a change of
+    /// scene never sizes either one. True when a scene's size changed.
+    pub fn pace(&mut self, dt: f32, period: f32) -> bool {
         let Some(scene) = self.alone else {
-            return;
+            return false;
         };
         // A film takes as long as it takes: always the full size.
         if self.quality == Quality::Film {
-            return;
+            return false;
         }
         if self.steady < STEADY_AFTER {
-            return;
+            return false;
         }
         let sizing = &mut self.sizing[scene];
         let name = SCENES[scene].name;
-        match sizing.frame(dt) {
+        let change = sizing.frame(dt, period);
+        match change {
             Some(Change::Shrank) if sizing.half_rate() => {
                 log::info!("visuals: {name} frames are slow, drawing it at 30 fps");
             }
@@ -741,6 +880,21 @@ impl Renderer {
                 );
             }
             None => {}
+        }
+        change.is_some()
+    }
+
+    /// Each scene's size, to start from next time (`sizing::remember`).
+    pub fn remembered_sizes(&self) -> String {
+        sizing::remember(SCENES.iter().map(|spec| spec.name).zip(self.sizing.iter()))
+    }
+
+    /// Start each scene at the size `remembered_sizes` kept for it.
+    pub fn resume_sizes(&mut self, text: &str) {
+        for (sizing, spec) in self.sizing.iter_mut().zip(SCENES.iter()) {
+            if let Some(step) = sizing::remembered(text, spec.name) {
+                sizing.resume(step);
+            }
         }
     }
 
@@ -766,20 +920,7 @@ impl Renderer {
             .hear(music, shot.current.scene == DIORAMA && shot.next.is_none());
         let saved = Saved::save(gl);
         unsafe {
-            gl.bind_vertex_array(Some(self.vao));
-            gl.disable(glow::BLEND);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::STENCIL_TEST);
-            gl.disable(glow::CULL_FACE);
-            gl.disable(glow::DITHER);
-            gl.color_mask(true, true, true, true);
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-            for unit in 0..UNITS as u32 {
-                gl.bind_sampler(unit, None);
-            }
+            self.set_pass_state(gl);
 
             // The montage's cut, once a frame, while it may show.
             if self.montage_fits
@@ -840,13 +981,18 @@ impl Renderer {
                 Some(b) => (!self.slots[a].drawn, !look.hold || !self.slots[b].drawn),
                 // A scene too heavy for this TV even at its smallest moves
                 // every other frame; the screen still shows every frame.
-                // A held frame (a stutter, a stop) repeats.
-                None => (
-                    (!self.sizing[shot.current.scene].half_rate() || even || !self.picture_drawn)
-                        && !look.hold
-                        || !self.slots[a].drawn,
-                    false,
-                ),
+                // A held frame (a stutter, a stop) repeats. The bench may
+                // hold the scene to time the rest.
+                None => {
+                    let half_rate =
+                        self.bench.is_none() && self.sizing[shot.current.scene].half_rate();
+                    let moving = self.bench.is_none_or(|bench| bench.scenes);
+                    (
+                        (!half_rate || even || !self.picture_drawn) && !look.hold && moving
+                            || !self.slots[a].drawn,
+                        false,
+                    )
+                }
             };
             let alone = (b.is_none() && !look.hold).then_some(shot.current.scene);
             self.steady = if alone.is_some() && alone == self.alone {
@@ -863,8 +1009,9 @@ impl Renderer {
                 self.draw_scene(gl, b, next, music, listener);
             }
             // The camera moves every frame a change runs or a frame is held;
-            // otherwise only when a scene drew.
-            if draw_a || draw_b || b.is_some() || look.hold {
+            // otherwise only when a scene drew (and every frame of the
+            // bench, which times it).
+            if draw_a || draw_b || b.is_some() || look.hold || self.bench.is_some() {
                 let change = SceneChange {
                     kind: shot.kind,
                     progress: mix,
@@ -884,24 +1031,7 @@ impl Renderer {
                 );
             }
 
-            // The screen. Skia cleared it and has moved on to our passes,
-            // so a tiled GPU would load it back from memory before this
-            // draw: clearing it again says the picture covers it all. Its
-            // depth and stencil too, if the surface has them: cleared
-            // colour alone, a Mali still reads those back in, a whole
-            // screen's worth. Skia doesn't keep anything in them across
-            // its flush before our call, so it loses nothing.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, saved.framebuffer);
-            gl.viewport(0, 0, width as i32, height as i32);
-            gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            gl.depth_mask(true);
-            gl.clear_depth_f32(1.0);
-            gl.stencil_mask(!0);
-            gl.clear_stencil(0);
-            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
-            gl.use_program(Some(self.present.program));
-            bind_texture(gl, &self.present, "uPicture", 0, self.picture.texture);
-            fullscreen(gl);
+            self.present(gl, saved.framebuffer, (width, height));
         }
         saved.restore(gl);
     }
@@ -911,37 +1041,59 @@ impl Renderer {
         self.film.is_some()
     }
 
-    /// The film's part of a frame, after the scenes (if they drew): take
-    /// the `current` player's newest frame into its texture (every frame,
-    /// or its decoder stalls with nowhere to put the next), then, if
-    /// asked, draw a film picture over the whole screen (`film.glsl`):
-    /// over the scenes at `look.mix`, or alone. Returns the frame the
-    /// current player's texture holds, once it holds one.
-    pub(super) fn film_frame(
-        &mut self,
-        gl: &Gl,
-        mut current: Option<&mut Player>,
-        leaving: Option<&Player>,
-        look: Option<FilmLook>,
-    ) -> Option<usize> {
-        let Some(film) = &self.film else {
+    /// The film's first part of a frame, before the scenes: take the
+    /// `current` player's newest frame into its texture (every frame, or
+    /// its decoder stalls with nowhere to put the next). Returns the frame
+    /// the texture holds, once it holds one. First, since the texture's
+    /// update flushes the GL commands so far (`updateTexImage`): before
+    /// anything is drawn on the screen, that ends a pass that holds nothing
+    /// worth keeping (`discard_screen`); after, it would end the screen's
+    /// pass midway, and the film drawn over the scenes would read the
+    /// whole screen back in.
+    pub(super) fn film_latch(&mut self, gl: &Gl, current: Option<&mut Player>) -> Option<usize> {
+        let (Some(_), Some(current)) = (&self.film, current) else {
             return None;
         };
-        if current.is_none() && look.is_none() {
-            return None;
-        }
         let saved = Saved::save(gl);
         let latched = unsafe {
             gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
             let bound = gl.get_parameter_texture(TEXTURE_BINDING_EXTERNAL);
-            let sampler = gl.get_parameter_sampler(glow::SAMPLER_BINDING);
-            gl.bind_sampler(FILM_UNIT, None);
             // Taking the newest frame binds its texture to this unit's
             // external target.
-            let latched = current.as_deref_mut().and_then(Player::latch);
-            let picture = look.and_then(|look| {
+            let latched = current.latch();
+            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
+            gl.bind_texture(TEXTURE_EXTERNAL, bound);
+            latched
+        };
+        saved.restore(gl);
+        latched
+    }
+
+    /// The film's last part of a frame, after the scenes (if they drew):
+    /// draw a film picture over the whole screen (`film.glsl`), over the
+    /// scenes at `look.mix`, or alone.
+    pub(super) fn film_frame(
+        &mut self,
+        gl: &Gl,
+        current: Option<&Player>,
+        leaving: Option<&Player>,
+        look: Option<FilmLook>,
+    ) {
+        let Some(film) = &self.film else {
+            return;
+        };
+        let Some(look) = look else {
+            return;
+        };
+        let saved = Saved::save(gl);
+        unsafe {
+            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
+            let bound = gl.get_parameter_texture(TEXTURE_BINDING_EXTERNAL);
+            let sampler = gl.get_parameter_sampler(glow::SAMPLER_BINDING);
+            gl.bind_sampler(FILM_UNIT, None);
+            let picture = Some(look).and_then(|look| {
                 let player = match look.picture {
-                    Picture::Current => current.as_deref(),
+                    Picture::Current => current,
                     Picture::Leaving => leaving,
                 }?;
                 Some((look, player.texture(), player.transform()?))
@@ -963,6 +1115,7 @@ impl Renderer {
                 if look.mix >= 1.0 {
                     // The film alone: the screen as `draw` leaves it for a
                     // tiled GPU, cleared so nothing is read back.
+                    self.covered = true;
                     gl.disable(glow::BLEND);
                     gl.clear_color(0.0, 0.0, 0.0, 1.0);
                     gl.depth_mask(true);
@@ -1002,10 +1155,8 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
             gl.bind_texture(TEXTURE_EXTERNAL, bound);
             gl.bind_sampler(FILM_UNIT, sampler);
-            latched
-        };
+        }
         saved.restore(gl);
-        latched
     }
 
     /// The glow, then the picture: the scenes in slots `a` and `b` (if
@@ -1209,9 +1360,10 @@ impl Renderer {
         if self.quality == Quality::Film {
             return (width as i32, height as i32);
         }
-        let tall = (BASE_HEIGHT.min(height) as f32 * self.sizing[scene].scale())
-            .round()
-            .max(90.0);
+        let scale = self
+            .bench
+            .map_or_else(|| self.sizing[scene].scale(), |bench| bench.size);
+        let tall = (BASE_HEIGHT.min(height) as f32 * scale).round().max(90.0);
         let wide = (tall * width as f32 / height as f32).round();
         (wide as i32, tall as i32)
     }

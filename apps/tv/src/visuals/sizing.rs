@@ -20,7 +20,13 @@
 //! the time going on the CPU), the scene goes back up and slowness no longer
 //! shrinks it.
 //!
+//! The size each scene settles on is kept on the TV (`remembered`), so the
+//! app starts each scene there next time instead of stuttering down to it
+//! again; the size above it waits as one that failed does.
+//!
 //! Frames are only counted while a scene shows alone; see `Renderer::pace`.
+//! They are judged against the screen's own refresh (`display.rs`): 60 Hz
+//! unless the TV says otherwise.
 
 /// Sizes to step through, from full down.
 pub const SCALES: [f32; 7] = [1.0, 0.85, 0.72, 0.6, 0.5, 0.42, 0.35];
@@ -28,8 +34,9 @@ pub const SCALES: [f32; 7] = [1.0, 0.85, 0.72, 0.6, 0.5, 0.42, 0.35];
 const HALF_RATE: usize = SCALES.len();
 /// Where every scene starts.
 const START: usize = 1;
-/// A frame that took longer than a frame and a half at 60 Hz: a stutter.
-pub const LATE: f32 = 1.5 / 60.0;
+/// A frame that took longer than this many refreshes (a refresh and a
+/// half): a stutter.
+pub const LATE_REFRESHES: f32 = 1.5;
 /// Frames are judged a second at a time.
 const WINDOW: f32 = 1.0;
 /// A second with at least this many late frames, and this share of them,
@@ -50,9 +57,10 @@ const GROW_AFTER: f32 = 10.0;
 /// doubles the wait, up to the longest.
 const RETRY_AFTER: f32 = 180.0;
 const RETRY_LONGEST: f32 = 1800.0;
-/// A second with fewer frames than this is slow (94% of 60): bad, as a
-/// second with late frames is, though only ever a step at a time.
-const SLOW_RATE: f32 = 0.94 * 60.0;
+/// A second with fewer frames than this share of the refresh rate is slow
+/// (56 on a 60 Hz screen): bad, as a second with late frames is, though
+/// only ever a step at a time.
+const SLOW_SHARE: f32 = 0.94;
 /// Slowness shrinks a scene to this step (0.6 of full size) at most:
 /// smaller, the picture gets too soft for the frames it would win.
 const SLOW_SMALLEST: usize = 3;
@@ -135,17 +143,32 @@ impl Sizing {
         self.shown
     }
 
+    /// Start at a step this TV settled on before. The step above it waits
+    /// as one that failed, so a scene doesn't climb straight back into the
+    /// stutter that took it there; one that has since become cheaper still
+    /// grows, after minutes.
+    pub fn resume(&mut self, step: usize) {
+        let step = step.min(HALF_RATE);
+        *self = Self::default();
+        self.step = step;
+        if step > 0 {
+            self.wait[step - 1] = RETRY_AFTER;
+        }
+    }
+
     /// This scene's frames since the last call, for the report.
     pub fn take_seen(&mut self) -> Seen {
         std::mem::take(&mut self.seen)
     }
 
-    /// Count a frame of this scene alone that took `dt` seconds.
-    pub fn frame(&mut self, dt: f32) -> Option<Change> {
+    /// Count a frame of this scene alone that took `dt` seconds, on a
+    /// screen refreshing every `period` seconds.
+    pub fn frame(&mut self, dt: f32, period: f32) -> Option<Change> {
+        let late_after = LATE_REFRESHES * period;
         self.shown = true;
         self.seen.frames += 1;
         self.seen.seconds += dt;
-        if dt > LATE {
+        if dt > late_after {
             self.seen.late += 1;
         }
         if self.settle > 0.0 {
@@ -154,7 +177,7 @@ impl Sizing {
         }
         self.window += dt;
         self.frames += 1;
-        if dt > LATE {
+        if dt > late_after {
             self.late += 1;
         }
         if self.window < WINDOW {
@@ -179,7 +202,7 @@ impl Sizing {
             self.settled();
             return Some(Change::Back);
         }
-        let slow = frames / seconds < SLOW_RATE && self.step < self.slow_limit;
+        let slow = frames / seconds < SLOW_SHARE / period && self.step < self.slow_limit;
         if late || slow {
             self.clean = 0.0;
             self.bad_run += 1;
@@ -234,6 +257,22 @@ impl Sizing {
     }
 }
 
+/// Each scene's step as a line, `name step`, for `remembered`.
+pub fn remember<'a>(sizes: impl IntoIterator<Item = (&'a str, &'a Sizing)>) -> String {
+    sizes
+        .into_iter()
+        .map(|(name, sizing)| format!("{name} {}\n", sizing.step))
+        .collect()
+}
+
+/// The step `remember` kept for the scene called `name`, if any.
+pub fn remembered(text: &str, name: &str) -> Option<usize> {
+    text.lines().find_map(|line| {
+        let (scene, step) = line.trim().rsplit_once(' ')?;
+        (scene == name).then(|| step.parse().ok()).flatten()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,7 +293,7 @@ mod tests {
                 ON_TIME
             };
             time += dt;
-            changes.extend(sizing.frame(dt));
+            changes.extend(sizing.frame(dt, ON_TIME));
         }
         changes
     }
@@ -284,7 +323,7 @@ mod tests {
     fn a_lone_hitch_changes_nothing() {
         let mut sizing = Sizing::default();
         let mut changes = run(&mut sizing, 5.0, 0);
-        changes.extend(sizing.frame(0.1));
+        changes.extend(sizing.frame(0.1, ON_TIME));
         changes.extend(run(&mut sizing, 3.0, 0));
         assert!(changes.is_empty(), "{changes:?}");
         assert_eq!(sizing.step, START);
@@ -335,7 +374,7 @@ mod tests {
         let mut time = 0.0;
         while time < seconds {
             time += dt;
-            changes.extend(sizing.frame(dt));
+            changes.extend(sizing.frame(dt, ON_TIME));
         }
         changes
     }
@@ -388,14 +427,58 @@ mod tests {
     }
 
     #[test]
+    fn a_50_hz_screen_that_keeps_its_refresh_is_left_alone() {
+        // Told its refresh rate, a 50 Hz TV keeping 50 is neither slow nor
+        // late, and the scene grows as one keeping time does.
+        let mut sizing = Sizing::default();
+        let mut changes = Vec::new();
+        let mut time = 0.0;
+        while time < 60.0 {
+            time += 0.02;
+            changes.extend(sizing.frame(0.02, 0.02));
+        }
+        assert_eq!(changes, [Change::Grew]);
+        // A frame of 25 ms there is not late (it would be at 60 Hz); one
+        // of two refreshes is.
+        sizing.frame(0.025, 0.02);
+        sizing.frame(0.04, 0.02);
+        assert_eq!(sizing.take_seen().late, 1);
+    }
+
+    #[test]
     fn the_report_counts_frames_and_starts_over() {
         let mut sizing = Sizing::default();
         steady(&mut sizing, 2.0, ON_TIME);
-        sizing.frame(DROPPED);
+        sizing.frame(DROPPED, ON_TIME);
         let seen = sizing.take_seen();
         assert!((120..=122).contains(&seen.frames), "{seen:?}");
         assert_eq!(seen.late, 1);
         assert_eq!(sizing.take_seen(), Seen::default());
+    }
+
+    #[test]
+    fn a_remembered_size_starts_there_and_waits_to_grow() {
+        let mut sizing = Sizing::default();
+        run(&mut sizing, 3.0, 1);
+        let shrunk = sizing.step;
+        assert!(shrunk > START);
+        let text = remember([("Marble", &sizing), ("Swarm", &Sizing::default())]);
+        assert_eq!(remembered(&text, "Marble"), Some(shrunk));
+        assert_eq!(remembered(&text, "Swarm"), Some(START));
+        assert_eq!(remembered(&text, "Nave"), None);
+        assert_eq!(remembered("Marble x\n", "Marble"), None);
+        let mut next = Sizing::default();
+        next.resume(shrunk);
+        assert_eq!(next.step, shrunk);
+        // Clean frames don't take it straight back up...
+        run(&mut next, 60.0, 0);
+        assert_eq!(next.step, shrunk);
+        // ...only after minutes.
+        run(&mut next, 125.0, 0);
+        assert_eq!(next.step, shrunk - 1);
+        // A step past the ladder is its end.
+        next.resume(99);
+        assert!(next.half_rate());
     }
 
     #[test]

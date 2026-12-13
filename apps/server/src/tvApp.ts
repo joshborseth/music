@@ -386,10 +386,71 @@ export const TvCaptureRoute = HttpRouter.use(router =>
   }),
 )
 
+/** A request for a bench lapses after this long if no TV takes it. */
+const BENCH_WINDOW_MS = 60_000
+/** The seconds the TV measures each step of a bench, at most. */
+const BENCH_LONGEST_STEP = 10
+
+/**
+ * A bench of the TV's visuals on its own GPU: nobody can measure the TV
+ * from this box. `POST /tv/bench?seconds=N` asks for one, each step
+ * measured for N seconds (3 if not said, at most 10). The TV asks `GET
+ * /tv/bench` every few seconds while its visuals show, and gets `{ seconds
+ * }` once (204 otherwise); it then draws the screen's fixed passes and each
+ * scene alone at fixed sizes, and sends a `visuals bench:` line for each to
+ * `/tv-log`. A TV that isn't showing its visuals never asks, so this never
+ * wakes it.
+ */
+export const TvBenchRoute = HttpRouter.use(router =>
+  Effect.gen(function* () {
+    const wanted = yield* Ref.make({ seconds: 0, until: 0 })
+    const now = Effect.clockWith(clock => clock.currentTimeMillis)
+
+    yield* router.add(
+      'POST',
+      '/tv/bench',
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const url = new URL(request.url, 'http://tv')
+        const asked = Number(url.searchParams.get('seconds') ?? '3')
+        const seconds = Number.isFinite(asked)
+          ? Math.min(Math.max(asked, 1), BENCH_LONGEST_STEP)
+          : 3
+        const at = yield* now
+        yield* Ref.set(wanted, { seconds, until: at + BENCH_WINDOW_MS })
+        yield* Effect.logInfo(
+          'Asked the TV for a bench of its visuals',
+          seconds,
+        )
+        return HttpServerResponse.text(
+          `Asked for a bench, ${seconds} s a step; the TV starts it within a few seconds if its visuals show, and its lines come to this log as "TV app visuals bench:"\n`,
+        )
+      }),
+    )
+
+    yield* router.add(
+      'GET',
+      '/tv/bench',
+      Effect.gen(function* () {
+        const at = yield* now
+        const seconds = yield* Ref.modify(wanted, state =>
+          state.seconds > 0 && at < state.until
+            ? [state.seconds, { seconds: 0, until: 0 }]
+            : [0, state],
+        )
+        return seconds > 0
+          ? HttpServerResponse.jsonUnsafe({ seconds })
+          : HttpServerResponse.empty({ status: 204 })
+      }),
+    )
+  }),
+)
+
 /** Routes that need nothing from the session. */
 export const TvAppRoutes = Layer.mergeAll(
   TvLogRoute,
   TvApkRoute,
   TvVersionRoute,
   TvCaptureRoute,
+  TvBenchRoute,
 )

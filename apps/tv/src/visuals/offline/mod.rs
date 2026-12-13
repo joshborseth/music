@@ -914,7 +914,7 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
         }
         if options.quality == Quality::Live {
             // A TV keeping up: its scenes grow to their full size.
-            renderer.pace(dt as f32);
+            renderer.pace(dt as f32, dt as f32);
         }
         if k < first {
             continue;

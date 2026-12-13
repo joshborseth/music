@@ -19,6 +19,7 @@ import { BunServices } from '@effect/platform-bun'
 import { encodePng } from './testing/png.ts'
 import {
   type AfterUpdate,
+  TvBenchRoute,
   TvCaptureRoute,
   TvVersionRoute,
   buildPathFor,
@@ -142,6 +143,54 @@ describe('TV screenshots', () => {
       expect(await call('POST', '/tv/frame', black)).toBe(204)
     })
     expect(readdirSync(frames)).toHaveLength(before + 1)
+  })
+})
+
+describe('the TV bench', () => {
+  const withBench = async (
+    run: (
+      call: (method: string, path: string) => Promise<Response>,
+    ) => Promise<void>,
+  ) => {
+    const { handler, dispose } = HttpRouter.toWebHandler(
+      TvBenchRoute.pipe(Layer.provide(BunServices.layer)),
+      { disableLogger: true },
+    )
+    try {
+      await run((method, path) =>
+        handler(new Request(`http://tv.test${path}`, { method })),
+      )
+    } finally {
+      await dispose()
+    }
+  }
+
+  test('the TV gets a bench once, only when one was asked for', async () => {
+    await withBench(async call => {
+      expect((await call('GET', '/tv/bench')).status).toBe(204)
+      expect((await call('POST', '/tv/bench?seconds=2')).status).toBe(200)
+      const asked = await call('GET', '/tv/bench')
+      expect(asked.status).toBe(200)
+      expect(await asked.json()).toEqual({ seconds: 2 })
+      expect((await call('GET', '/tv/bench')).status).toBe(204)
+    })
+  })
+
+  test('the seconds a step are kept sensible', async () => {
+    await withBench(async call => {
+      await call('POST', '/tv/bench?seconds=600')
+      expect(await (await call('GET', '/tv/bench')).json()).toEqual({
+        seconds: 10,
+      })
+      await call('POST', '/tv/bench?seconds=nonsense')
+      expect(await (await call('GET', '/tv/bench')).json()).toEqual({
+        seconds: 3,
+      })
+      await call('POST', '/tv/bench')
+      expect(await (await call('GET', '/tv/bench')).json()).toEqual({
+        seconds: 3,
+      })
+    })
   })
 })
 
