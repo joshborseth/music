@@ -35,14 +35,17 @@ fn film_version() {
         println!("cargo:rerun-if-changed={input}");
         walk(Path::new(input), &mut files);
     }
-    // The TV's film player draws no film's pictures: a change to it must
+    // What only the TV runs draws no film's pictures: a change to it must
     // not make every film render again.
-    files.retain(|file| {
-        let path = file.to_string_lossy();
-        !(path.ends_with("visuals/film.rs")
-            || path.contains("visuals/film/")
-            || path.ends_with("shaders/film.glsl"))
-    });
+    const TV_ONLY: [&str; 6] = [
+        "visuals/mod.rs",
+        "visuals/film.rs",
+        "visuals/film/android.rs",
+        "visuals/display.rs",
+        "visuals/bench.rs",
+        "shaders/veil.glsl",
+    ];
+    files.retain(|file| !TV_ONLY.iter().any(|only| file.ends_with(only)));
     files.sort();
     // FNV-1a, 64 bits, over each file's path and bytes.
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -81,17 +84,19 @@ fn film_version() {
     std::fs::write(out, table).expect("write the shader table");
 }
 
-/// Compile `java/VoiceSearch.java` into `classes.dex` in `OUT_DIR`, which
-/// `src/voice/android.rs` loads from memory: voice search needs a Java
-/// listener, and a NativeActivity app has no Java of its own. The same way
-/// the vendored Slint backend builds its helper; it needs the JDK and the
-/// Android SDK that building the APK needs anyway.
+/// Compile the app's Java (`java/`) into `classes.dex` in `OUT_DIR`, which
+/// `src/android_jni.rs` loads from memory: voice search and the film's plane
+/// need Java listeners, and a NativeActivity app has no Java of its own. The
+/// same way the vendored Slint backend builds its helper; it needs the JDK
+/// and the Android SDK that building the APK needs anyway.
 fn compile_java() {
     use android_build::{Dexer, JavaBuild};
     use std::path::PathBuf;
 
-    let source = "java/VoiceSearch.java";
-    println!("cargo:rerun-if-changed={source}");
+    let sources = ["java/VoiceSearch.java", "java/FilmPlane.java"];
+    for source in sources {
+        println!("cargo:rerun-if-changed={source}");
+    }
     let out: PathBuf = std::env::var_os("OUT_DIR").unwrap().into();
     let classes = out.join("java");
     let _ = std::fs::remove_dir_all(&classes);
@@ -100,7 +105,7 @@ fn compile_java() {
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
 
     let javac = JavaBuild::new()
-        .file(source)
+        .files(sources)
         .class_path(&android_jar)
         .classes_out_dir(&classes)
         .java_source_version(8)

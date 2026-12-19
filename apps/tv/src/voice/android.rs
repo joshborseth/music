@@ -4,15 +4,13 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{JClass, JObject, JString};
 use jni::refs::Global;
 use jni::sys::jint;
 use jni::{Env, EnvUnowned, NativeMethod, jni_sig, jni_str};
 
 use super::{VoiceEvent, VoiceFailure};
-use crate::android_jni::{Java, with_context};
-
-const DEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex"));
+use crate::android_jni::{Java, new_app_object, with_context};
 
 // VoiceSearch's event kinds.
 const ASKING: jint = 0;
@@ -39,9 +37,9 @@ pub fn call(method: &'static str) -> Result<(), String> {
     let mut helper = HELPER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    with_context("voice search", |env, context| {
+    with_context("voice search", |env, _| {
         if helper.is_none() {
-            let made = load(env, context)?;
+            let made = load(env)?;
             *helper = Some(env.new_global_ref(made)?);
         }
         let Some(instance) = helper.as_ref() else {
@@ -57,50 +55,17 @@ pub fn call(method: &'static str) -> Result<(), String> {
     })
 }
 
-/// Load the dex, register `event`, and make a `VoiceSearch` for the Activity.
-fn load<'j>(env: &mut Env<'j>, context: &JObject<'j>) -> Java<JObject<'j>> {
-    let parent = env
-        .call_method(
-            context,
-            jni_str!("getClassLoader"),
-            jni_sig!("()Ljava/lang/ClassLoader;"),
-            &[],
-        )?
-        .l()?;
-    // SAFETY: DEX is 'static and the class loader only reads it.
-    let buffer = unsafe { env.new_direct_byte_buffer(DEX.as_ptr().cast_mut(), DEX.len()) }?;
-    let loader = env.new_object(
-        jni_str!("dalvik/system/InMemoryDexClassLoader"),
-        jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
-        &[JValue::Object(&buffer), JValue::Object(&parent)],
-    )?;
-    let name = env.new_string("app.music.tv.VoiceSearch")?;
-    let class = env
-        .call_method(
-            &loader,
-            jni_str!("loadClass"),
-            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-            &[JValue::Object(&name)],
-        )?
-        .l()?;
-    let class = env.cast_local::<JClass>(class)?;
-    let methods = [
-        // SAFETY: `event` has the JNI signature this names, for a static method.
-        unsafe {
-            NativeMethod::from_raw_parts(
-                jni_str!("event"),
-                jni_str!("(IILjava/lang/String;)V"),
-                event as *mut c_void,
-            )
-        },
-    ];
-    // SAFETY: see above.
-    unsafe { env.register_native_methods(&class, &methods) }?;
-    Ok(env.new_object(
-        &class,
-        jni_sig!("(Landroid/app/Activity;)V"),
-        &[JValue::Object(context)],
-    )?)
+/// Load the class, register `event`, and make a `VoiceSearch` for the Activity.
+fn load<'j>(env: &mut Env<'j>) -> Java<JObject<'j>> {
+    // SAFETY: `event` has the JNI signature this names, for a static method.
+    unsafe {
+        let event = NativeMethod::from_raw_parts(
+            jni_str!("event"),
+            jni_str!("(IILjava/lang/String;)V"),
+            event as *mut c_void,
+        );
+        new_app_object(env, "app.music.tv.VoiceSearch", &[event])
+    }
 }
 
 /// `VoiceSearch.event`, on Android's main thread.

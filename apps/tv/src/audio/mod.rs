@@ -88,9 +88,10 @@ impl Engine {
 
 /// Songs kept in memory: the current one, the next one, and a couple of recent ones.
 const CACHE_SIZE: usize = 4;
-/// Room to leave in the ring before decoding another packet (one AAC frame is 1024).
-const DECODE_HEADROOM: usize = 4096 * CHANNELS;
-const IDLE_WAIT: Duration = Duration::from_millis(20);
+/// How long the engine sleeps between two turns, unless a command comes.
+/// Each turn fills the output ring (`output::RING_SECONDS`, far longer than
+/// this) to the top, so nothing is ever waiting for the next one sooner.
+const TURN: Duration = Duration::from_millis(20);
 const POSITION_INTERVAL: Duration = Duration::from_millis(500);
 
 /// A stretch of the output ring that belongs to one song.
@@ -189,9 +190,10 @@ impl EngineThread {
 
     fn run(mut self, commands: Receiver<Command>) {
         loop {
-            let busy = self.playing && self.current.is_some() && self.has_room();
-            let wait = if busy { Duration::ZERO } else { IDLE_WAIT };
-            match commands.recv_timeout(wait) {
+            // NOTE: always sleep. Skipping it while a packet was half written
+            // (which is nearly always) once kept a whole core of the TV's
+            // four busy for as long as music played, and the visuals stuttered.
+            match commands.recv_timeout(TURN) {
                 Ok(command) => {
                     self.handle(command);
                     while let Ok(command) = commands.try_recv() {
@@ -211,14 +213,6 @@ impl EngineThread {
 
     fn emit(&self, event: Event) {
         let _ = self.events.send(event);
-    }
-
-    fn has_room(&self) -> bool {
-        !self.pending.is_empty()
-            || self
-                .output
-                .as_ref()
-                .is_none_or(|output| output.producer.slots() >= DECODE_HEADROOM)
     }
 
     // DOWNLOADS

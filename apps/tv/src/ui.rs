@@ -61,6 +61,9 @@ const HOLD: Duration = Duration::from_millis(450);
 const SEARCH_DELAY: Duration = Duration::from_millis(380);
 /// The resting screens shift a little this often, so nothing burns in.
 const DRIFT_EVERY: Duration = Duration::from_secs(40);
+/// How far the song moves on, as a share of it, before the line along the
+/// bottom does over the song's film: about every four seconds.
+const PROGRESS_STEP: f32 = 0.02;
 /// No key for this long with a song up returns to the now-playing screen.
 const REST_AFTER: Duration = Duration::from_secs(60);
 /// While the visuals show, the server is asked this often whether it wants
@@ -79,7 +82,7 @@ const MONTAGE_RETRY: Duration = Duration::from_secs(10);
 const MONTAGE_TRIES: u32 = 6;
 /// A song's film still queued or rendering is asked about again this often
 /// (with only the frames since), so the TV can play it as it renders...
-const FILM_POLL: Duration = Duration::from_secs(1);
+const FILM_POLL: Duration = Duration::from_millis(500);
 /// ...and this much later when the server couldn't be reached.
 const FILM_RETRY: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
@@ -340,6 +343,8 @@ pub struct Ui {
     back_released_to_android: bool,
     last_input: Instant,
     drifted: Instant,
+    /// The queue's entry playing then.
+    drifted_entry: Option<String>,
     pending_search: Option<(String, Instant)>,
     shown_clock: String,
     shown_notice: String,
@@ -409,6 +414,7 @@ impl Ui {
             back_released_to_android: false,
             last_input: now,
             drifted: now,
+            drifted_entry: None,
             pending_search: None,
             shown_clock: String::new(),
             shown_notice: String::new(),
@@ -827,8 +833,18 @@ impl Ui {
             self.run(seek);
             changed = true;
         }
-        if now.duration_since(self.drifted) >= DRIFT_EVERY {
+        // The words wander a little, so none burn into the panel: over the
+        // song's film only as a song changes, when they change anyway.
+        let entry = self
+            .nav
+            .session
+            .current_entry()
+            .map(|entry| entry.entry_id.clone());
+        if now.duration_since(self.drifted) >= DRIFT_EVERY
+            && (!self.visuals.film_shows() || entry != self.drifted_entry)
+        {
             self.drifted = now;
+            self.drifted_entry = entry;
             let (x, y) = drift();
             if let Some(app) = self.app.upgrade() {
                 app.set_drift_x(x);
@@ -937,19 +953,31 @@ impl Ui {
         };
         self.visuals.set_stage(&app, stage);
         app.set_has_visuals(self.visuals.drawing());
+        app.set_film_shows(self.visuals.film_shows());
     }
 
     /// What the visuals need about the song playing now.
     fn stage(&mut self, subtitles: bool, full_lyrics: bool) -> Option<Stage> {
         let entry = self.nav.session.current_entry()?.clone();
-        let analysis = self.analysis_for(&entry.track.video_id);
-        let depth = entry
-            .track
-            .artwork_url
-            .as_deref()
-            .and_then(|url| self.depth_for(url));
-        let montage = self.montage_for(&entry.track.video_id);
         let film = self.film_for(&entry.track.video_id, true);
+        let film_coming = self
+            .films
+            .iter()
+            .any(|song| song.video_id == entry.track.video_id && !song.gone);
+        // Only the live scenes are drawn from these: a film is whole.
+        let (analysis, depth, montage) = if film_coming && !self.visuals.live() {
+            (None, None, None)
+        } else {
+            (
+                self.analysis_for(&entry.track.video_id),
+                entry
+                    .track
+                    .artwork_url
+                    .as_deref()
+                    .and_then(|url| self.depth_for(url)),
+                self.montage_for(&entry.track.video_id),
+            )
+        };
         // The next song's film, asked for once so the server makes it
         // ahead; only once this one's render has started, since the server
         // renders what the TV asked for latest first.
@@ -984,6 +1012,7 @@ impl Ui {
             analysis,
             montage,
             film,
+            film_coming,
             playing: self.nav.session.playing,
             subtitles,
             full_lyrics,
@@ -1316,8 +1345,9 @@ impl Ui {
             |ui, seconds| {
                 if let Some(seconds) = seconds
                     && ui.visuals.drawing()
+                    && let Some(app) = ui.app.upgrade()
                 {
-                    ui.visuals.bench(seconds);
+                    ui.visuals.bench(&app, seconds);
                 }
             },
         );
@@ -1568,11 +1598,17 @@ impl Ui {
         let shown = self.nav.shown_position(Instant::now());
         app.set_position_text(clock(shown).into());
         app.set_duration_text(clock(session.duration_seconds).into());
-        app.set_progress(if session.duration_seconds > 0.0 {
+        let progress = if session.duration_seconds > 0.0 {
             (shown / session.duration_seconds) as f32
         } else {
             0.0
-        });
+        };
+        // At rest over the song's film, the line along the bottom moves now
+        // and then: each move redraws the window.
+        let moved = (progress - app.get_progress()).abs();
+        if !self.visuals.film_shows() || self.nav.controls_shown() || moved >= PROGRESS_STEP {
+            app.set_progress(progress);
+        }
         app.set_seek_focused(self.nav.on_seek_bar());
         let scrub = self.nav.scrub.map(|scrub| scrub.offset);
         app.set_scrubbing(scrub.is_some());

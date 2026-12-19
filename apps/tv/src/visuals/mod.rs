@@ -56,7 +56,9 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, GraphicsAPI, RenderingState};
 
 pub use diorama::Depth;
-pub use film::{Fetch, FilmFrames, FilmIndex, FilmSource, Merged};
+#[cfg(target_os = "android")]
+pub use film::prepare as prepare_film;
+pub use film::{Fetch, FilmIndex, FilmSource, Merged};
 pub use look::Cover;
 pub use montage::MontageAtlas;
 
@@ -65,8 +67,8 @@ use crate::catalog::Analysis;
 use crate::view::PlayClock;
 use bench::{Bench, Step};
 use director::{Director, Shot, Showing};
-use film::FilmShow;
-use gpu::{BenchDraw, FilmLook, Renderer, Shade};
+use film::{FilmShow, Scene, Shows};
+use gpu::{BenchDraw, Renderer, Shade, Veil};
 use music::{Listener, Song};
 
 /// Seconds the visuals take to fade in.
@@ -96,6 +98,8 @@ pub struct Stage {
     /// The song's film (`film.rs`), once the server has said where it is:
     /// it shows in place of the scenes when it can.
     pub film: Option<Arc<FilmSource>>,
+    /// A film may come: the server hasn't said that none will.
+    pub film_coming: bool,
     pub playing: bool,
     /// Cinema subtitles are showing along the bottom.
     pub subtitles: bool,
@@ -118,6 +122,10 @@ struct State {
     listener: Listener,
     director: Director,
     gl: Option<glow::Context>,
+    /// What the window draws over a film; none where it can't be drawn,
+    /// and then there are no films.
+    veil: Option<Veil>,
+    /// The live scenes' renderer, made the first time they are needed.
     renderer: Option<Renderer>,
     /// Each scene's size, kept through a new GL context and, in `sizes_file`,
     /// to the next time the app starts (`sizing::remember`).
@@ -138,8 +146,9 @@ struct State {
     shown_scene: Option<usize>,
     /// GL errors already sent to the server's log, so each goes once.
     errors_reported: Vec<(&'static str, u32)>,
-    /// The song's film, when it shows (`film.rs`).
+    /// The song's film (`film.rs`), and what shows now.
     film: FilmShow,
+    shows: Shows,
     /// The screen's refresh rate and frame times (`display.rs`).
     timing: display::Timing,
     /// The bench the server asked for, with the seconds a step, until the
@@ -176,40 +185,17 @@ struct Pace {
     /// controls), summed, and over how many frames.
     ui: f64,
     ui_frames: u32,
-    /// The same for frames of the film alone.
-    ui_film: f64,
-    ui_film_frames: u32,
-    /// Whether the frame counted last showed the film alone.
-    film_now: bool,
     /// Frames with subtitles, and with the full lyrics, over the picture:
     /// the UI's words cost the GPU too.
     subtitles: u32,
     full_lyrics: u32,
-    /// The song's film's frames as the screen showed them (`film.rs`).
-    film: FilmFrames,
-    /// Frames of the film alone (no live scene under it), and those of
-    /// them that came on time, for the film's own share of the frames.
-    film_alone: u32,
-    film_on_time: u32,
 }
 
 impl Pace {
-    /// Add what the screen showed of the film since the last call.
-    fn film(&mut self, frames: FilmFrames) {
-        self.film.shown += frames.shown;
-        self.film.dropped += frames.dropped;
-        self.film.repeated += frames.repeated;
-        self.film.missed += frames.missed;
-    }
-
     /// Slint's UI took `seconds` on the CPU after our part of a frame.
     fn ui(&mut self, seconds: f32) {
         self.ui += f64::from(seconds);
         self.ui_frames += 1;
-        if self.film_now {
-            self.ui_film += f64::from(seconds);
-            self.ui_film_frames += 1;
-        }
     }
 
     /// The words over this frame's picture.
@@ -223,9 +209,8 @@ impl Pace {
     }
 
     /// Count a frame that took `dt` seconds, `ours` of them in our part on
-    /// the CPU, at `now`, on a screen refreshing every `period` seconds;
-    /// `film_alone`: the film showed with no live scene under it. Returns a
-    /// line for the server when one is due.
+    /// the CPU, at `now`, on a screen refreshing every `period` seconds.
+    /// Returns a line for the server when one is due.
     #[allow(clippy::too_many_arguments)]
     fn frame(
         &mut self,
@@ -233,13 +218,11 @@ impl Pace {
         dt: f32,
         ours: f32,
         period: f32,
-        film_alone: bool,
         size: (u32, u32),
         sizes: impl FnOnce() -> String,
     ) -> Option<String> {
         let since = *self.since.get_or_insert(now);
         self.frames += 1;
-        self.film_now = film_alone;
         let refreshes = dt / period;
         if refreshes > sizing::LATE_REFRESHES {
             self.late += 1;
@@ -250,12 +233,6 @@ impl Pace {
             .take_while(|longest| refreshes > **longest)
             .count();
         self.spans[span] += 1;
-        if film_alone {
-            self.film_alone += 1;
-            if span == 0 {
-                self.film_on_time += 1;
-            }
-        }
         self.seconds += f64::from(dt);
         self.ours += f64::from(ours);
         self.ours_worst = self.ours_worst.max(ours);
@@ -299,30 +276,11 @@ impl Pace {
             ms(waiting),
             sizes(),
         );
-        if self.ui_film_frames > 0 {
-            line.push_str(&format!(
-                "; UI with the film alone {:.1} ms",
-                ms(self.ui_film / f64::from(self.ui_film_frames))
-            ));
-        }
         if self.subtitles + self.full_lyrics > 0 {
             line.push_str(&format!(
                 "; subtitles over {:.0}% of frames, full lyrics {:.0}%",
                 share(self.subtitles),
                 share(self.full_lyrics)
-            ));
-        }
-        let film = self.film;
-        if film.shown > 0 {
-            line.push_str(&format!(
-                "; film {} frames shown, {} dropped, {} repeated, {} refreshes missed; \
-                 the film alone {:.0}% of frames, {:.0}% of those on time",
-                film.shown,
-                film.dropped,
-                film.repeated,
-                film.missed,
-                share(self.film_alone),
-                f64::from(self.film_on_time) * 100.0 / f64::from(self.film_alone.max(1)),
             ));
         }
         *self = Self {
@@ -427,6 +385,7 @@ impl Visuals {
             listener: Listener::new(),
             director: Director::new(seed),
             gl: None,
+            veil: None,
             renderer: None,
             sizes: sizes_file
                 .as_ref()
@@ -446,6 +405,7 @@ impl Visuals {
             shown_scene: None,
             errors_reported: Vec::new(),
             film: FilmShow::default(),
+            shows: Shows::default(),
             timing: display::Timing::default(),
             bench_wanted: None,
             bench: None,
@@ -499,10 +459,16 @@ impl Visuals {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
         };
-        let starting = state.stage.is_none() && stage.is_some();
+        // Nothing redraws the window while the film or the cover shows, so a
+        // change it must show asks for it.
+        let words = |stage: &Option<Stage>| {
+            stage
+                .as_ref()
+                .map(|stage| (stage.subtitles, stage.full_lyrics))
+        };
+        let redraw = words(&state.stage) != words(&stage) && stage.is_some();
         if stage.is_none() {
-            let State { film, gl, .. } = &mut *state;
-            film.stop(gl.as_ref());
+            state.film.stop();
             state.bench_wanted = None;
             if state.bench.take().is_some() {
                 if let Some(renderer) = &mut state.renderer {
@@ -512,25 +478,41 @@ impl Visuals {
                 log::info!("{line}");
                 (state.report)(log::Level::Info, line);
             }
+            state.shows = Shows::default();
             state.fade = 0.0;
             state.last_frame = None;
             state.pace.pause();
         }
         state.stage = stage;
-        if starting {
+        let before = state.shows;
+        state.follow_film();
+        if redraw || state.shows != before {
             app.window().request_redraw();
         }
     }
 
-    /// True when the GPU draws the screen's background, so the UI must
-    /// leave it clear.
+    /// True when the visuals are the screen's background, so the UI must
+    /// leave it clear; false while it shows the cover.
     pub fn drawing(&self) -> bool {
-        // Before the first frame sets the GPU up, assume it will work.
         self.state.try_borrow().is_ok_and(|state| {
-            !state.failed
-                && state.stage.is_some()
-                && (state.renderer.is_some() || state.gl.is_none())
+            !state.failed && state.stage.is_some() && state.shows != Shows::Cover
         })
+    }
+
+    /// True while the song's film plays under the window: each redraw of
+    /// the window then risks holding a frame of it, so only what is read
+    /// should change.
+    pub fn film_shows(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|state| state.stage.is_some() && state.shows == Shows::Film)
+    }
+
+    /// Whether the live scenes draw, or will: what they need is worth loading.
+    pub fn live(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|state| state.shows == Shows::Live)
     }
 
     /// Read the next frame from the screen, with the UI on it.
@@ -545,12 +527,13 @@ impl Visuals {
     /// the next frame, if the visuals show; it reports to the server as it
     /// goes. Only ever when the server asked: it takes over the screen for
     /// a minute or two.
-    pub fn bench(&self, seconds: f32) {
+    pub fn bench(&self, app: &App, seconds: f32) {
         if let Ok(mut state) = self.state.try_borrow_mut()
             && state.stage.is_some()
             && state.bench.is_none()
         {
             state.bench_wanted = Some(seconds);
+            app.window().request_redraw();
         }
     }
 
@@ -582,8 +565,9 @@ impl State {
         // A new context (the app came back): nothing from the old one is
         // valid. Drop it without GL calls, since its names could now belong
         // to Skia's objects in the new context.
-        self.film.stop(None);
+        self.film.stop();
         self.timing.tear_down();
+        self.veil = None;
         if let Some(renderer) = self.renderer.take() {
             self.sizes = renderer.remembered_sizes();
         }
@@ -598,47 +582,113 @@ impl State {
             return;
         };
         let gl = unsafe { glow::Context::from_loader_function_cstr(|name| get_proc_address(name)) };
-        match Renderer::new(&gl) {
-            Ok((renderer, report)) => {
-                let mut line = format!("visuals: GPU {} ({})", report.renderer, report.version);
+        self.veil = match Veil::new(&gl) {
+            Ok(veil) => Some(veil),
+            Err(error) => {
+                self.say(log::Level::Warn, format!("visuals: no films here: {error}"));
+                None
+            }
+        };
+        self.gl = Some(gl);
+        let line = self.timing.set_up();
+        self.say(log::Level::Info, line);
+    }
+
+    /// Log a line here, and in the server's log.
+    fn say(&self, level: log::Level, line: String) {
+        log::log!(level, "{line}");
+        (self.report)(level, line);
+    }
+
+    /// Compile the live scenes, if they aren't yet: no film is coming. The
+    /// screen stands still for a second (the first time after an update,
+    /// half a minute), so never before it must.
+    fn need_scenes(&mut self) {
+        let Some(gl) = self.gl.as_ref().filter(|_| self.renderer.is_none()) else {
+            return;
+        };
+        let started = Instant::now();
+        match Renderer::new(gl) {
+            Ok((mut renderer, report)) => {
+                let mut line = format!(
+                    "visuals: live scenes on {} ({}), compiled in {:.1} s",
+                    report.renderer,
+                    report.version,
+                    started.elapsed().as_secs_f32()
+                );
                 let level = if report.errors.is_empty() {
                     log::Level::Info
                 } else {
                     line.push_str(&format!("; scenes left out: {}", report.errors.join(" | ")));
                     log::Level::Warn
                 };
-                log::log!(level, "{line}");
-                (self.report)(level, line);
-                let mut renderer = renderer;
                 renderer.resume_sizes(&self.sizes);
                 self.renderer = Some(renderer);
-                let line = self.timing.set_up();
-                log::info!("{line}");
-                (self.report)(log::Level::Info, line);
+                self.say(level, line);
             }
             Err(report) => {
-                let line = format!(
-                    "visuals: could not start on {} ({}): {}",
-                    report.renderer,
-                    report.version,
-                    report.errors.join(" | ")
-                );
-                log::error!("{line}");
-                (self.report)(log::Level::Error, line);
                 self.failed = true;
+                self.say(
+                    log::Level::Error,
+                    format!(
+                        "visuals: could not start on {} ({}): {}",
+                        report.renderer,
+                        report.version,
+                        report.errors.join(" | ")
+                    ),
+                );
             }
         }
-        self.gl = Some(gl);
     }
 
     fn tear_down(&mut self) {
         self.timing.tear_down();
-        self.film.stop(self.gl.as_ref());
-        if let (Some(renderer), Some(gl)) = (self.renderer.take(), self.gl.as_ref()) {
-            self.sizes = renderer.remembered_sizes();
-            renderer.delete(gl);
+        self.film.stop();
+        if let Some(gl) = self.gl.as_ref() {
+            if let Some(veil) = self.veil.take() {
+                veil.delete(gl);
+            }
+            if let Some(renderer) = self.renderer.take() {
+                self.sizes = renderer.remembered_sizes();
+                renderer.delete(gl);
+            }
         }
         self.gl = None;
+    }
+
+    /// Follow the song with its film: sets what shows now.
+    fn follow_film(&mut self) {
+        let Some(stage) = &self.stage else {
+            return;
+        };
+        if self.bench.is_some() || self.bench_wanted.is_some() {
+            self.shows = Shows::Live;
+            return;
+        }
+        // The clock already counts what is heard.
+        let seconds = self
+            .clock
+            .seconds()
+            .filter(|(entry, _)| *entry == stage.entry_id)
+            .map(|(_, seconds)| seconds);
+        // Before the window is first drawn, films are taken to work.
+        let films = self.gl.is_none() || self.veil.is_some();
+        let mut lines = Vec::new();
+        self.shows = self.film.update(
+            &self.clock,
+            &Scene {
+                entry_id: &stage.entry_id,
+                source: stage.film.as_ref().filter(|_| films),
+                coming: films && stage.film_coming,
+                seconds,
+                playing: stage.playing,
+                period: self.timing.refresh().period,
+            },
+            &mut lines,
+        );
+        for (level, line) in lines {
+            self.say(level, line);
+        }
     }
 
     /// Draw a frame if the visuals show. True when another frame is wanted.
@@ -649,28 +699,66 @@ impl State {
         let Some(stage) = self.stage.clone() else {
             return false;
         };
+        self.follow_film();
+        match self.shows {
+            // The UI shows it.
+            Shows::Cover => {
+                self.last_frame = None;
+                self.song = None;
+                self.pace.pause();
+                return false;
+            }
+            Shows::Film => {
+                // The shade goes with the words at once: the window is
+                // drawn as seldom as can be.
+                self.shade = Shade {
+                    top: 1.0,
+                    subtitles: f32::from(u8::from(stage.subtitles)),
+                    full_lyrics: f32::from(u8::from(stage.full_lyrics)),
+                };
+                if let (Some(gl), Some(veil)) = (&self.gl, &self.veil) {
+                    veil.draw(gl, self.shade, size);
+                }
+                self.last_frame = None;
+                self.song = None;
+                self.pace.pause();
+                return false;
+            }
+            Shows::Live => self.need_scenes(),
+        }
+        let now = Instant::now();
+        // How long the last frame really took; `None` on the first, and
+        // after a while without one.
+        let took = self.last_frame.map(|last| (now - last).as_secs_f32());
+        let refresh = self.timing.refresh();
+        let dt = took.unwrap_or(refresh.seconds()).clamp(0.001, 0.1);
+        self.last_frame = Some(now);
+        let step = dt / SHADE_MOVE;
+        let toward = |value: f32, on: bool| {
+            if on {
+                (value + step).min(1.0)
+            } else {
+                (value - step).max(0.0)
+            }
+        };
+        self.shade = Shade {
+            top: toward(self.shade.top, true),
+            subtitles: toward(self.shade.subtitles, stage.subtitles),
+            full_lyrics: toward(self.shade.full_lyrics, stage.full_lyrics),
+        };
         let (Some(gl), Some(renderer)) = (self.gl.as_ref(), self.renderer.as_mut()) else {
             return false;
         };
-        let now = Instant::now();
         self.timing.begin();
-        let refresh = self.timing.refresh();
         // The song's timeline is read as far ahead as a frame takes to
         // reach the screen, where the compositor says how long that is.
         if let Some(latency) = self.timing.latency() {
             self.listener.set_show_ahead(latency);
         }
-        // How long the last frame really took; `None` on the first.
-        let took = self.last_frame.map(|last| (now - last).as_secs_f32());
-        let dt = took.unwrap_or(refresh.seconds()).clamp(0.001, 0.1);
-        self.last_frame = Some(now);
         self.fade = (self.fade + dt / FADE_IN).min(1.0);
-        // Only frames of the scenes alone size them, not the film's.
-        if took.is_some() && self.film.mix() == 0.0 {
-            if renderer.pace(dt, refresh.seconds()) {
-                self.sizes = renderer.remembered_sizes();
-                save_sizes(self.sizes_file.as_ref(), &self.sizes);
-            }
+        if took.is_some() && renderer.pace(dt, refresh.seconds()) {
+            self.sizes = renderer.remembered_sizes();
+            save_sizes(self.sizes_file.as_ref(), &self.sizes);
         }
 
         if self.song.as_deref() != Some(stage.entry_id.as_str()) {
@@ -686,19 +774,6 @@ impl State {
             .seconds()
             .filter(|(entry, _)| *entry == stage.entry_id)
             .map(|(_, seconds)| seconds);
-        let step = dt / SHADE_MOVE;
-        let toward = |value: f32, on: bool| {
-            if on {
-                (value + step).min(1.0)
-            } else {
-                (value - step).max(0.0)
-            }
-        };
-        self.shade = Shade {
-            top: toward(self.shade.top, true),
-            subtitles: toward(self.shade.subtitles, stage.subtitles),
-            full_lyrics: toward(self.shade.full_lyrics, stage.full_lyrics),
-        };
         let song = stage
             .analysis
             .as_deref()
@@ -720,7 +795,7 @@ impl State {
             let line = bench.start_line(&left_out);
             log::info!("{line}");
             (self.report)(log::Level::Info, line);
-            self.film.stop(Some(gl));
+            self.film.stop();
             self.pace.pause();
             self.bench = Some(bench);
             true
@@ -792,33 +867,10 @@ impl State {
         // Everything below covers the whole screen, so what Skia cleared it
         // to so far can go (`discard_screen`).
         renderer.discard_screen(gl);
-        // The song's film, when it shows: over the scenes while one gives
-        // way to the other, alone once it is in.
-        let mut film_lines = Vec::new();
-        let plan = self.film.update(
-            gl,
-            renderer.can_draw_film(),
-            &stage.entry_id,
-            stage.film.as_ref(),
-            seconds,
-            stage.playing,
-            (music.on_beat, music.on_downbeat),
-            dt,
-            refresh.period,
-            self.listener.show_ahead(),
-            &mut film_lines,
-        );
-        for (level, line) in film_lines {
-            log::log!(level, "{line}");
-            (self.report)(level, line);
-        }
-        // The director goes on under the film, so the scenes pick up where
-        // the song is when they come back; its changes aren't seen then.
         self.director
             .set_available(std::array::from_fn(|scene| renderer.can_draw(scene)));
         let mut shot: Shot = self.director.direct(&music, Some(stage.entry_id.as_str()));
         let scene_report = match self.director.take_change() {
-            Some(_) if !plan.live() => None,
             Some(change) => self.scene_reports.change(scene_line(change, seconds), now),
             None => self.scene_reports.due(now),
         };
@@ -843,7 +895,7 @@ impl State {
             shot.next = None;
         }
         let latest = shot.next.map_or(shot.current.scene, |(next, _)| next.scene);
-        if plan.live() && self.shown_scene != Some(latest) {
+        if self.shown_scene != Some(latest) {
             self.shown_scene = Some(latest);
             log::info!(
                 "visuals: {} ({:?})",
@@ -852,41 +904,19 @@ impl State {
             );
         }
         let before = gl_errors(gl);
-        // The film's newest frame first: see `film_latch`.
-        let latched = renderer.film_latch(gl, self.film.current());
-        // Mark the GPU's way through the frame here (`display.rs`): the
-        // texture update has just flushed, or nothing is drawn yet, so the
-        // flush costs nothing.
+        // Mark the GPU's way through the frame here (`display.rs`): nothing
+        // is drawn yet, so the flush costs nothing.
         self.timing.mark(|| unsafe { glow::HasContext::flush(gl) });
-        self.timing.film_alone(!plan.live());
-        if plan.live() {
-            renderer.release_unused(&shot);
-            renderer.draw(
-                gl,
-                &music,
-                &mut self.listener,
-                &shot,
-                self.fade,
-                self.shade,
-                size,
-            );
-        }
-        let look = plan.picture.map(|picture| FilmLook {
-            picture,
-            mix: plan.mix,
-            fade: self.fade,
-            shade: self.shade,
-            width: size.0,
-            height: size.1,
-        });
-        let (current, leaving) = self.film.players();
-        renderer.film_frame(gl, current, leaving, look);
-        self.film.latched(
-            latched,
-            look.is_some_and(|look| look.picture == film::Picture::Current),
-            stage.playing,
+        renderer.release_unused(&shot);
+        renderer.draw(
+            gl,
+            &music,
+            &mut self.listener,
+            &shot,
+            self.fade,
+            self.shade,
+            size,
         );
-        self.pace.film(self.film.take_frames());
         renderer.cover_screen(gl);
         let after = gl_errors(gl);
         for (when, codes) in [("before the visuals", before), ("in the visuals", after)] {
@@ -908,7 +938,6 @@ impl State {
                 took,
                 (end - now).as_secs_f32(),
                 refresh.seconds(),
-                !plan.live(),
                 size,
                 || renderer.sizes(),
             )
@@ -979,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pace_report_tells_the_films_ui_and_the_words() {
+    fn the_pace_report_tells_of_the_words() {
         let start = Instant::now();
         let mut pace = Pace {
             since: Some(start),
@@ -987,12 +1016,12 @@ mod tests {
         };
         let mut at = start;
         let mut lines = Vec::new();
-        // Half of 20 s the film alone, its UI taking 3 ms, under subtitles.
+        // Half of 20 s under subtitles.
         for frame in 1..=1200u32 {
             at += Duration::from_nanos(16_666_667);
-            let film = frame > 600;
+            let words = frame > 600;
             pace.words(Shade {
-                subtitles: if film { 1.0 } else { 0.0 },
+                subtitles: if words { 1.0 } else { 0.0 },
                 ..Shade::default()
             });
             lines.extend(pace.frame(
@@ -1000,16 +1029,15 @@ mod tests {
                 1.0 / 60.0,
                 0.002,
                 1.0 / 60.0,
-                film,
                 (1920, 1080),
                 || "none shown yet".into(),
             ));
-            pace.ui(if film { 0.003 } else { 0.001 });
+            pace.ui(if words { 0.003 } else { 0.001 });
         }
         assert_eq!(lines.len(), 1);
         assert!(
             lines[0].contains(
-                "UI 2.0, waiting 12.7; scenes at none shown yet; UI with the film alone 3.0 ms; \
+                "UI 2.0, waiting 12.7; scenes at none shown yet; \
                  subtitles over 50% of frames, full lyrics 0%"
             ),
             "{}",
@@ -1038,7 +1066,7 @@ mod tests {
             pace.ui(0.001);
             let dt = ms as f32 / 1000.0;
             lines.extend(
-                pace.frame(at, dt, 0.004, 1.0 / 60.0, false, (1920, 1080), || {
+                pace.frame(at, dt, 0.004, 1.0 / 60.0, (1920, 1080), || {
                     "Ink 85% (50 fps)".into()
                 }),
             );

@@ -1,12 +1,16 @@
-//! Calling Android's Java APIs from Rust over JNI (there is no Java in this
-//! app). The updater and the volume control share these.
+//! Calling Android's Java APIs from Rust over JNI, and loading the app's own
+//! two Java classes (`java/`, for the listeners only Java can implement).
 //!
 //! Every call's pending Java exception is caught, cleared, logged, and
 //! returned as an `Err`.
 
+use std::ffi::c_void;
+use std::sync::Mutex;
+
 use jni::errors::Error as JniError;
-use jni::objects::JObject;
-use jni::{Env, JavaVM, jni_sig, jni_str};
+use jni::objects::{JClass, JObject, JValue};
+use jni::refs::Global;
+use jni::{Env, JavaVM, NativeMethod, jni_sig, jni_str};
 
 /// A JNI failure, or a message of our own.
 pub enum Failure {
@@ -59,7 +63,8 @@ pub enum Attach {
 }
 
 /// Run `work` on this thread, attached to the JavaVM, with the app's
-/// Activity (its Context). Never leaves an exception pending.
+/// Context: its Application, not its Activity (`set_activity`). Never leaves
+/// an exception pending.
 pub fn with_context<T>(
     what: &str,
     work: impl for<'j> FnOnce(&mut Env<'j>, &JObject<'j>) -> Java<T>,
@@ -77,7 +82,7 @@ pub fn with_context_attached<T>(
     if android.vm().is_null() || android.context().is_null() {
         return Err(format!("{what}: Android's context is not ready"));
     }
-    // SAFETY: android-activity set both from the live VM and its Activity
+    // SAFETY: android-activity set both from the live VM and its Application
     // (a global reference that lasts as long as the app).
     let vm = unsafe { JavaVM::from_raw(android.vm().cast()) };
     let run = |env: &mut Env<'_>| -> Result<Result<T, String>, JniError> {
@@ -100,6 +105,76 @@ pub fn with_context_attached<T>(
         Ok(Err(message)) => Err(format!("{what}: {message}")),
         Err(error) => Err(format!("{what}: could not attach to Java: {error}")),
     }
+}
+
+/// The app's Activity. `ndk_context` holds the Application instead, and JNI
+/// checks no types: Java code handed that as an Activity calls whatever
+/// method sits where the Activity's would.
+static ACTIVITY: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
+
+/// Note the app's Activity (`AndroidApp::activity_as_ptr`), as it starts.
+///
+/// # Safety
+/// `activity` must be a JNI reference to it that is good for this call.
+pub unsafe fn set_activity(activity: *mut c_void) -> Result<(), String> {
+    with_context("the Activity", |env, _| {
+        // SAFETY: the caller's promise; this borrows it, never deletes it.
+        let activity = unsafe { JObject::from_raw(env, activity as jni::sys::jobject) };
+        let kept = env.new_global_ref(&activity)?;
+        *ACTIVITY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(kept);
+        Ok(())
+    })
+}
+
+/// The app's Java classes, compiled to dex by build.rs.
+const DEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex"));
+
+/// Load the app's Java class `name` (`app.music.tv.…`) from memory, register
+/// its native `methods`, and make one for the app's Activity.
+///
+/// # Safety
+/// Each of `methods` must have the JNI signature it names, for a static method.
+pub unsafe fn new_app_object<'j>(
+    env: &mut Env<'j>,
+    name: &str,
+    methods: &[NativeMethod],
+) -> Java<JObject<'j>> {
+    let kept = ACTIVITY.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(activity) = kept.as_ref() else {
+        return Err(Failure::Message("the Activity is not known".into()));
+    };
+    let parent = env
+        .call_method(
+            activity.as_ref(),
+            jni_str!("getClassLoader"),
+            jni_sig!("()Ljava/lang/ClassLoader;"),
+            &[],
+        )?
+        .l()?;
+    // SAFETY: DEX is 'static and the class loader only reads it.
+    let buffer = unsafe { env.new_direct_byte_buffer(DEX.as_ptr().cast_mut(), DEX.len()) }?;
+    let loader = env.new_object(
+        jni_str!("dalvik/system/InMemoryDexClassLoader"),
+        jni_sig!("(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
+        &[JValue::Object(&buffer), JValue::Object(&parent)],
+    )?;
+    let name = env.new_string(name)?;
+    let class = env
+        .call_method(
+            &loader,
+            jni_str!("loadClass"),
+            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[JValue::Object(&name)],
+        )?
+        .l()?;
+    let class = env.cast_local::<JClass>(class)?;
+    // SAFETY: the caller's promise.
+    unsafe { env.register_native_methods(&class, methods) }?;
+    Ok(env.new_object(
+        &class,
+        jni_sig!("(Landroid/app/Activity;)V"),
+        &[JValue::Object(activity.as_ref())],
+    )?)
 }
 
 /// `Build.VERSION.SDK_INT`: the Android API level.

@@ -223,7 +223,7 @@ vec4 shard(highp vec2 n, ivec2 shift) {
   return texelFetch(uNoise, (ivec2(n) + shift) & 255, 0);
 }
 
-// THE WORDS' SHADE, which final.glsl puts over the scenes and film.glsl
+// THE WORDS' SHADE, which final.glsl puts over the scenes and veil.glsl
 // over the song's film, alike.
 // Top bar (cover, title, artist, clock): a shallow strip along the top edge.
 float topZone(vec2 uv) {

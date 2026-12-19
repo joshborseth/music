@@ -80,7 +80,7 @@ uniform float uSat;
 
 // The words' shade (`topZone`, `subtitlesZone`, `fullLyricsZone`,
 // `wordsCalm`, `holdForWords`, `wordsKeep`) is in helpers.glsl: the song's
-// film (film.glsl) is shaded the same way.
+// film (veil.glsl) is shaded the same way.
 
 float luma(vec3 color) {
   return dot(color, vec3(0.3, 0.55, 0.15));

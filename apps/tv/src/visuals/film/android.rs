@@ -1,26 +1,30 @@
 //! The film on Android: `AMediaCodec` (the NDK's hardware decoders, in
-//! `libmediandk`) draws into a `SurfaceTexture` made over JNI, which the
-//! visuals sample as an external texture (`film.glsl`). The handful of NDK
-//! calls are declared here rather than through a crate.
+//! `libmediandk`) plays onto the film's own layer of the screen
+//! (`java/FilmPlane.java`), which the TV's video hardware shows under the
+//! app's window. The GPU has no part in it. One thread, `film-plane`, does
+//! all of it: it wakes on each of the screen's refreshes (Android's
+//! `AChoreographer`), feeds the decoder, and hands each decoded frame over
+//! with the time it should show, a few refreshes ahead (`Slots`), so nothing
+//! the UI thread does, and no short wait of its own, costs a frame. The
+//! handful of NDK calls are declared here rather than through a crate.
 
-use std::ffi::{CStr, c_char, c_long, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::ffi::{CStr, c_char, c_int, c_long, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use glow::HasContext;
-use jni::objects::{JFloatArray, JObject, JValue};
+use jni::objects::{JClass, JObject, JValue};
 use jni::refs::Global;
-use jni::{jni_sig, jni_str};
+use jni::{EnvUnowned, NativeMethod, jni_sig, jni_str};
 
 use super::{
-    FETCH_TRIES, FilmSource, Release, Schedule, WAITING, frame_of, micros_of, next_read,
-    split_frames,
+    FETCH_TRIES, FilmClock, FilmFrames, FilmSource, Pacer, Schedule, Slots, WAITING, frame_of,
+    ideal_frame, micros_of, next_read, split_frames,
 };
-use crate::android_jni::{Attach, Failure, with_context_attached};
+use crate::android_jni::{new_app_object, with_context};
 use crate::catalog::StreamError;
+use crate::view::PlayClock;
 
 #[repr(C)]
 struct AMediaCodec {
@@ -77,6 +81,11 @@ unsafe extern "C" {
         timeout_us: i64,
     ) -> isize;
     fn AMediaCodec_releaseOutputBuffer(codec: *mut AMediaCodec, index: usize, render: bool) -> i32;
+    fn AMediaCodec_releaseOutputBufferAtTime(
+        codec: *mut AMediaCodec,
+        index: usize,
+        timestamp_ns: i64,
+    ) -> i32;
     fn AMediaFormat_new() -> *mut AMediaFormat;
     fn AMediaFormat_delete(format: *mut AMediaFormat) -> i32;
     fn AMediaFormat_setInt32(format: *mut AMediaFormat, name: *const c_char, value: i32);
@@ -87,19 +96,31 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn ANativeWindow_fromSurface(env: *mut c_void, surface: *mut c_void) -> *mut ANativeWindow;
     fn ANativeWindow_release(window: *mut ANativeWindow);
+    fn ALooper_prepare(options: c_int) -> *mut c_void;
+    fn ALooper_pollOnce(
+        timeout_ms: c_int,
+        fd: *mut c_int,
+        events: *mut c_int,
+        data: *mut *mut c_void,
+    ) -> c_int;
+    fn AChoreographer_getInstance() -> *mut c_void;
+    fn AChoreographer_postFrameCallback(
+        choreographer: *mut c_void,
+        callback: unsafe extern "C" fn(frame_time_nanos: c_long, data: *mut c_void),
+        data: *mut c_void,
+    );
 }
 
 const MIME: &CStr = c"video/avc";
-/// `GL_TEXTURE_EXTERNAL_OES` and its binding.
-const TEXTURE_EXTERNAL: u32 = 0x8D65;
-const TEXTURE_BINDING_EXTERNAL: u32 = 0x8D67;
-/// How long the decoder thread waits for a decoded frame each turn: a
-/// quarter of a frame at 60 fps.
-const OUTPUT_WAIT_US: i64 = 4_000;
-/// How long a held frame waits before the decoder looks again.
-const HOLD_SLEEP: Duration = Duration::from_millis(2);
+/// How long the thread waits for a refresh before it looks around anyway.
+const REFRESH_WAIT_MS: c_int = 50;
+/// How long it sleeps while there is nothing to play or nowhere to play it.
+const IDLE_SLEEP: Duration = Duration::from_millis(10);
 /// How long the fetcher waits for the render to reach the next frame.
 const RENDER_WAIT: Duration = Duration::from_millis(250);
+/// How long Android's main thread waits for the decoder to let go of a
+/// surface that goes away.
+const LET_GO_WAIT: Duration = Duration::from_millis(1500);
 /// The largest frame the decoder takes, as `max-input-size`: two bytes a
 /// pixel, about 4 MB at 1080p. An IDR at the server's 25 Mbit/s cap is a
 /// few hundred kB; decoders size their input buffers for the picture,
@@ -109,323 +130,361 @@ fn max_input_size(width: u32, height: u32) -> i32 {
     (width.saturating_mul(height).saturating_mul(2)).clamp(2 << 20, 16 << 20) as i32
 }
 
-/// What the UI thread and the decoder thread share.
-struct Shared {
-    /// The frame the next refresh shows; `usize::MAX` until it is known.
-    target: AtomicUsize,
-    /// The last frame released to the surface, `usize::MAX` before one.
-    released: AtomicUsize,
-    /// Frames released so far.
-    shown: AtomicU64,
-    stop: AtomicBool,
-    /// Why the decoder (or the fetcher) gave up, once it has.
-    failed: Mutex<Option<String>>,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Shared {
-    fn fail(&self, error: String) {
-        if let Ok(mut failed) = self.failed.lock()
-            && failed.is_none()
-        {
-            *failed = Some(error);
-        }
+// THE PLANE
+
+/// The film's layer, as Android's main thread gives and takes it.
+struct Plane {
+    state: Mutex<PlaneState>,
+    let_go: Condvar,
+}
+
+struct PlaneState {
+    window: Option<Window>,
+    /// Counts the surfaces, so the decoder notices a new one.
+    surface: u64,
+    /// The decoder plays on the surface it has.
+    in_use: bool,
+}
+
+static PLANE: Plane = Plane {
+    state: Mutex::new(PlaneState {
+        window: None,
+        surface: 0,
+        in_use: false,
+    }),
+    let_go: Condvar::new(),
+};
+
+/// The `FilmPlane` (java/FilmPlane.java), made as the app starts.
+static HELPER: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
+
+/// A surface to play on: this holds one reference to it. ANativeWindow is
+/// safe to use from any thread.
+struct Window(*mut ANativeWindow);
+// SAFETY: see above.
+unsafe impl Send for Window {}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: the reference `ANativeWindow_fromSurface` took.
+        unsafe { ANativeWindow_release(self.0) };
     }
 }
 
-/// The window the decoder draws into. ANativeWindow is safe to use from
-/// any thread.
-struct Window(*mut ANativeWindow);
-// SAFETY: see above; the decoder thread owns its reference.
-unsafe impl Send for Window {}
+/// `FilmPlane.surface`, on Android's main thread.
+extern "system" fn surface<'local>(
+    env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    surface: JObject<'local>,
+) {
+    let mut state = lock(&PLANE.state);
+    if surface.is_null() {
+        // The surface dies when this returns: the decoder must be off it.
+        let window = state.window.take();
+        state.surface += 1;
+        let waited = PLANE
+            .let_go
+            .wait_timeout_while(state, LET_GO_WAIT, |state| state.in_use)
+            .unwrap_or_else(PoisonError::into_inner);
+        if waited.1.timed_out() {
+            log::warn!("film: the decoder did not let go of its surface in time");
+        }
+        drop(window);
+        return;
+    }
+    // SAFETY: a live JNIEnv and Surface; the window holds its own reference.
+    let window = unsafe { ANativeWindow_fromSurface(env.as_raw().cast(), surface.as_raw().cast()) };
+    state.window = (!window.is_null()).then_some(Window(window));
+    state.surface += 1;
+}
 
-/// What the player knows of its film when it starts.
+/// Make the film's layer possible: call once, as the app starts.
+pub fn prepare() {
+    let made = with_context("film", |env, _| {
+        // SAFETY: `surface` has the JNI signature this names, for a static
+        // method.
+        let plane = unsafe {
+            let surface = NativeMethod::from_raw_parts(
+                jni_str!("surface"),
+                jni_str!("(Landroid/view/Surface;)V"),
+                surface as *mut c_void,
+            );
+            new_app_object(env, "app.music.tv.FilmPlane", &[surface])
+        }?;
+        Ok(env.new_global_ref(plane)?)
+    });
+    match made {
+        Ok(plane) => *lock(&HELPER) = Some(plane),
+        Err(error) => log::error!("{error}; no films"),
+    }
+}
+
+/// Put the layer up, with buffers of this size, or (`None`) take it down.
+fn set_plane(size: Option<(u32, u32)>) -> Result<(), String> {
+    let helper = lock(&HELPER);
+    let Some(helper) = helper.as_ref() else {
+        return Err("this TV gave the film no layer".into());
+    };
+    with_context("film", |env, _| {
+        match size {
+            Some((width, height)) => env.call_method(
+                helper.as_ref(),
+                jni_str!("show"),
+                jni_sig!("(II)V"),
+                &[JValue::Int(width as i32), JValue::Int(height as i32)],
+            )?,
+            None => {
+                env.call_method(helper.as_ref(), jni_str!("hide"), jni_sig!("()V"), &[])?
+            }
+        };
+        Ok(())
+    })
+}
+
+// THE PLAYER
+
+/// A film to play: its source, and what is known of it as it starts.
 #[derive(Clone)]
 struct Film {
     video_id: String,
+    /// The queue's entry it plays for: the song's clock names it.
+    entry_id: String,
     generation: u64,
     fps: u32,
     width: u32,
     height: u32,
     key_every: usize,
+    source: Arc<FilmSource>,
 }
 
-/// A song's film playing into an external texture.
+/// What the UI thread and the film's thread share.
+struct Shared {
+    /// What to play (nothing: the layer comes down), counting the times it
+    /// changed.
+    order: Mutex<(u64, Option<Film>)>,
+    ordered: Condvar,
+    playing: AtomicBool,
+    /// The order whose frames are on the screen in step with its song.
+    in_step: AtomicU64,
+    /// Seconds a refresh, as the bits of an f64.
+    period: AtomicU64,
+    frames: Mutex<FilmFrames>,
+    stop: AtomicBool,
+    /// The order that failed, and why, once one has.
+    failed: Mutex<Option<(u64, String)>>,
+}
+
+impl Shared {
+    fn fail(&self, order: u64, error: String) {
+        let mut failed = lock(&self.failed);
+        if failed.as_ref().is_none_or(|(failed, _)| *failed != order) {
+            *failed = Some((order, error));
+        }
+    }
+}
+
+/// Plays films on the film's layer, one after another. Its thread lives as
+/// long as the app and puts the layer up and takes it down itself, so the
+/// UI never waits for the decoder.
 pub struct Player {
-    film: Film,
-    source: Arc<FilmSource>,
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
-    texture: glow::Texture,
-    surface_texture: Global<JObject<'static>>,
-    surface: Global<JObject<'static>>,
-    matrix: Global<JFloatArray<'static>>,
-    transform: [f32; 16],
-    /// Frames released when the texture was last updated.
-    latched: u64,
-    /// The texture has a frame of this film.
-    ready: bool,
+    /// The order given last, and what it asked to play: the film, the
+    /// queue's entry it plays for, and its index's generation.
+    order: u64,
+    plays: Option<(String, String, u64)>,
 }
 
 impl Player {
-    /// Make the texture and its `SurfaceTexture`, and start decoding.
-    /// Call on the GL thread, with the context current.
-    pub fn start(gl: &glow::Context, source: &Arc<FilmSource>) -> Result<Self, String> {
+    /// A player in time with `clock`, playing nothing yet.
+    pub fn new(clock: &PlayClock) -> Result<Self, String> {
+        let shared = Arc::new(Shared {
+            order: Mutex::new((0, None)),
+            ordered: Condvar::new(),
+            playing: AtomicBool::new(false),
+            in_step: AtomicU64::new(0),
+            period: AtomicU64::new((1.0f64 / 60.0).to_bits()),
+            frames: Mutex::new(FilmFrames::default()),
+            stop: AtomicBool::new(false),
+            failed: Mutex::new(None),
+        });
+        let (threads, clock) = (shared.clone(), clock.clone());
+        std::thread::Builder::new()
+            .name("film-plane".into())
+            .spawn(move || run(&threads, &clock))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            shared,
+            order: 0,
+            plays: None,
+        })
+    }
+
+    fn order(&mut self, film: Option<Film>) {
+        self.order += 1;
+        self.plays = film
+            .as_ref()
+            .map(|film| (film.video_id.clone(), film.entry_id.clone(), film.generation));
+        *lock(&self.shared.order) = (self.order, film);
+        self.shared.ordered.notify_all();
+    }
+
+    /// Play the film at `source` from now on, for the queue's entry
+    /// `entry_id`. The last film's frame stays up until this one's first.
+    pub fn play(&mut self, source: &Arc<FilmSource>, entry_id: &str) -> Result<(), String> {
         let film = {
             let index = source.index();
             Film {
                 video_id: index.video_id.clone(),
+                entry_id: entry_id.to_owned(),
                 generation: index.generation,
                 fps: index.fps,
                 width: index.width,
                 height: index.height,
                 key_every: index.keyframe_every as usize,
+                source: source.clone(),
             }
         };
         if film.fps == 0 || film.width == 0 || film.height == 0 {
             return Err("the film has no size yet".into());
         }
-        let texture = unsafe {
-            let texture = gl.create_texture()?;
-            let bound = gl.get_parameter_texture(TEXTURE_BINDING_EXTERNAL);
-            gl.bind_texture(TEXTURE_EXTERNAL, Some(texture));
-            for (name, value) in [
-                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
-                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
-                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
-            ] {
-                gl.tex_parameter_i32(TEXTURE_EXTERNAL, name, value as i32);
-            }
-            gl.bind_texture(TEXTURE_EXTERNAL, bound);
-            texture
-        };
-        let made = with_context_attached("film", Attach::Permanently, |env, _| {
-            let surface_texture = env.new_object(
-                jni_str!("android/graphics/SurfaceTexture"),
-                jni_sig!("(I)V"),
-                &[JValue::Int(texture.0.get() as i32)],
-            )?;
-            env.call_method(
-                &surface_texture,
-                jni_str!("setDefaultBufferSize"),
-                jni_sig!("(II)V"),
-                &[
-                    JValue::Int(film.width as i32),
-                    JValue::Int(film.height as i32),
-                ],
-            )?;
-            let surface = env.new_object(
-                jni_str!("android/view/Surface"),
-                jni_sig!("(Landroid/graphics/SurfaceTexture;)V"),
-                &[JValue::Object(&surface_texture)],
-            )?;
-            // SAFETY: a live JNIEnv and Surface; the window holds its own
-            // reference to the Surface's buffer queue.
-            let window =
-                unsafe { ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast()) };
-            if window.is_null() {
-                return Err(Failure::Message("the Surface has no window".into()));
-            }
-            let matrix = env.new_float_array(16)?;
-            Ok((
-                env.new_global_ref(surface_texture)?,
-                env.new_global_ref(surface)?,
-                env.new_global_ref(matrix)?,
-                Window(window),
-            ))
-        });
-        let (surface_texture, surface, matrix, window) = match made {
-            Ok(made) => made,
-            Err(error) => {
-                unsafe { gl.delete_texture(texture) };
-                return Err(error);
-            }
-        };
-        let shared = Arc::new(Shared {
-            target: AtomicUsize::new(usize::MAX),
-            released: AtomicUsize::new(usize::MAX),
-            shown: AtomicU64::new(0),
-            stop: AtomicBool::new(false),
-            failed: Mutex::new(None),
-        });
-        let thread = {
-            let shared = shared.clone();
-            let film = film.clone();
-            let source = source.clone();
-            std::thread::Builder::new()
-                .name("film-decode".into())
-                .spawn(move || {
-                    if let Err(error) = decode(&film, &source, &shared, window) {
-                        log::warn!("film of {}: {error}", film.video_id);
-                        shared.fail(error);
-                    }
-                })
-                .map_err(|error| error.to_string())?
-        };
-        Ok(Self {
-            film,
-            source: source.clone(),
-            shared,
-            thread: Some(thread),
-            texture,
-            surface_texture,
-            surface,
-            matrix,
-            transform: [0.0; 16],
-            latched: 0,
-            ready: false,
+        self.order(Some(film));
+        Ok(())
+    }
+
+    /// Stop, free the decoder, and take the layer down.
+    pub fn rest(&mut self) {
+        if self.plays.is_some() {
+            self.order(None);
+        }
+    }
+
+    /// Whether it plays this film, for this entry of the queue.
+    pub fn plays(&self, video_id: &str, entry_id: &str, generation: u64) -> bool {
+        self.plays.as_ref().is_some_and(|(video, entry, playing)| {
+            video == video_id && entry == entry_id && *playing == generation
         })
     }
 
-    pub fn video_id(&self) -> &str {
-        &self.film.video_id
-    }
-
-    /// The index generation it plays (`FilmIndex::generation`).
-    pub fn generation(&self) -> u64 {
-        self.film.generation
-    }
-
-    /// `target`, held at the film's last frame once its length is known.
-    pub fn clamp(&self, target: usize) -> usize {
-        match self.source.index().frames {
-            Some(frames) => target.min(frames.saturating_sub(1)),
-            None => target,
-        }
-    }
-
-    /// The next refresh shows `frame`.
-    pub fn set_target(&self, frame: usize) {
-        self.shared.target.store(frame, Ordering::Relaxed);
-    }
-
-    pub fn texture(&self) -> glow::Texture {
-        self.texture
-    }
-
-    /// The texture's transform, once it holds a frame.
-    pub fn transform(&self) -> Option<[f32; 16]> {
-        self.ready.then_some(self.transform)
-    }
-
-    /// Take the newest decoded frame into the texture, binding it to the
-    /// active unit's external target. Returns the frame now in it, once
-    /// there is one. Call on the GL thread, with the film's unit active.
-    pub fn latch(&mut self) -> Option<usize> {
-        if self.thread.is_none() {
-            // Halted: the texture keeps the frame it has.
-            return None;
-        }
-        let shown = self.shared.shown.load(Ordering::Relaxed);
-        if shown == 0 {
-            return None;
-        }
-        // Each frame while the film plays: a frame released to the
-        // surface arrives a moment later, so a count alone could miss it.
-        let surface_texture = &self.surface_texture;
-        let matrix = &self.matrix;
-        let mut transform = [0.0; 16];
-        let updated = with_context_attached("film", Attach::Permanently, |env, _| {
-            env.call_method(
-                surface_texture.as_ref(),
-                jni_str!("updateTexImage"),
-                jni_sig!("()V"),
-                &[],
-            )?;
-            env.call_method(
-                surface_texture.as_ref(),
-                jni_str!("getTransformMatrix"),
-                jni_sig!("([F)V"),
-                &[JValue::Object(matrix.as_ref())],
-            )?;
-            matrix.get_region(env, 0, &mut transform)?;
-            // The decoder's timestamp, in nanoseconds (`micros_of`).
-            let nanos = env
-                .call_method(
-                    surface_texture.as_ref(),
-                    jni_str!("getTimestamp"),
-                    jni_sig!("()J"),
-                    &[],
-                )?
-                .j()?;
-            Ok(nanos)
-        });
-        match updated {
-            Ok(nanos) => {
-                self.transform = transform;
-                if shown > self.latched {
-                    self.latched = shown;
-                    self.ready = true;
-                }
-                if !self.ready {
-                    return None;
-                }
-                // A surface without timestamps: the last frame released.
-                let released = self.shared.released.load(Ordering::Relaxed);
-                if nanos > 0 {
-                    Some(frame_of(nanos / 1000, self.film.fps))
-                } else {
-                    (released != usize::MAX).then_some(released)
-                }
-            }
-            Err(error) => {
-                log::warn!("{error}");
-                None
-            }
-        }
-    }
-
-    /// Why the decoder gave up, once it has.
-    pub fn failure(&self) -> Option<String> {
+    /// The song plays (or is paused), on a screen refreshing every `period`
+    /// seconds.
+    pub fn set_playing(&self, playing: bool, period: f64) {
+        self.shared.playing.store(playing, Ordering::Relaxed);
         self.shared
-            .failed
-            .lock()
-            .ok()
-            .and_then(|failed| failed.clone())
+            .period
+            .store(period.to_bits(), Ordering::Relaxed);
     }
 
-    /// Stop decoding, and free the decoder, but keep the texture and the
-    /// frame in it, to hold while something else comes up.
-    pub fn halt(&mut self) {
-        self.join();
+    /// The film last asked for is on the screen, in step with its song.
+    pub fn in_step(&self) -> bool {
+        self.plays.is_some() && self.shared.in_step.load(Ordering::Relaxed) == self.order
     }
 
-    /// Stop decoding and free everything. Call on the GL thread.
-    pub fn stop(mut self, gl: &glow::Context) {
-        self.join();
-        let surface_texture = &self.surface_texture;
-        let surface = &self.surface;
-        let released = with_context_attached("film", Attach::Permanently, |env, _| {
-            env.call_method(surface.as_ref(), jni_str!("release"), jni_sig!("()V"), &[])?;
-            env.call_method(
-                surface_texture.as_ref(),
-                jni_str!("release"),
-                jni_sig!("()V"),
-                &[],
-            )?;
-            Ok(())
-        });
-        if let Err(error) = released {
-            log::warn!("{error}");
-        }
-        unsafe { gl.delete_texture(self.texture) };
+    /// Why the film last asked for stopped, if it did.
+    pub fn failure(&self) -> Option<String> {
+        lock(&self.shared.failed)
+            .as_ref()
+            .filter(|(order, _)| *order == self.order)
+            .map(|(_, error)| error.clone())
     }
 
-    fn join(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+    /// What the screen was given since the last call.
+    pub fn take_frames(&self) -> FilmFrames {
+        std::mem::take(&mut *lock(&self.shared.frames))
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        // Without the GL context (`stop` wasn't called): at least stop the
-        // thread, which owns the codec and the window.
-        self.join();
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.order(None);
     }
 }
+
+// THE SCREEN'S REFRESHES
+
+/// This thread's looper and the Choreographer on it.
+struct Vsync {
+    choreographer: *mut c_void,
+    /// When the latest refresh began, in nanoseconds of `now_nanos`; 0
+    /// before the first. Boxed: the callback writes through a pointer.
+    latest: Box<i64>,
+    posted: bool,
+}
+
+/// The time Android stamps frames with: CLOCK_MONOTONIC, in nanoseconds.
+fn now_nanos() -> i64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writes the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    i64::from(time.tv_sec) * 1_000_000_000 + i64::from(time.tv_nsec)
+}
+
+unsafe extern "C" fn on_frame(frame_time_nanos: c_long, data: *mut c_void) {
+    // NOTE: `long` has 32 bits on 32-bit ARM, so only the time's low half
+    // arrives there. It was moments ago: take the rest from the clock.
+    let now = now_nanos();
+    let ago = (now as u32).wrapping_sub(frame_time_nanos as u32);
+    // SAFETY: `data` is `Vsync::latest`, alive as long as its thread polls.
+    unsafe { *data.cast::<i64>() = now - i64::from(ago) };
+}
+
+impl Vsync {
+    fn new() -> Result<Self, String> {
+        // SAFETY: the Choreographer needs a looper on this thread, made here.
+        let choreographer = unsafe {
+            ALooper_prepare(0);
+            AChoreographer_getInstance()
+        };
+        if choreographer.is_null() {
+            return Err("Android tells nothing of the screen's refreshes".into());
+        }
+        Ok(Self {
+            choreographer,
+            latest: Box::new(0),
+            posted: false,
+        })
+    }
+
+    /// Wait for the next refresh, and return when it began. `None` when
+    /// none came in a while (the screen is off).
+    fn wait(&mut self) -> Option<i64> {
+        let before = *self.latest;
+        let data: *mut i64 = &mut *self.latest;
+        if !self.posted {
+            // SAFETY: the callback runs inside `ALooper_pollOnce` below, on
+            // this thread, while `latest` lives.
+            unsafe {
+                AChoreographer_postFrameCallback(self.choreographer, on_frame, data.cast());
+            }
+            self.posted = true;
+        }
+        // SAFETY: polls this thread's own looper.
+        unsafe {
+            ALooper_pollOnce(
+                REFRESH_WAIT_MS,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        // SAFETY: `data` points into `self.latest`, which the callback wrote.
+        let latest = unsafe { data.read_volatile() };
+        if latest == before {
+            return None;
+        }
+        self.posted = false;
+        Some(latest)
+    }
+}
+
+// THE FILM'S THREAD
 
 /// One frame's bytes from the fetcher, for the decoder run `run`.
 struct Packet {
@@ -434,91 +493,341 @@ struct Packet {
     bytes: Vec<u8>,
 }
 
-/// The decoder: owns the codec and the window until the player stops.
-fn decode(
-    film: &Film,
-    source: &Arc<FilmSource>,
-    shared: &Arc<Shared>,
-    window: Window,
-) -> Result<(), String> {
-    let codec = Codec::new(film, window)?;
-    let mut schedule = Schedule::new(source.index().frames, film.key_every);
-    let (sender, packets) = sync_channel::<Packet>(WAITING);
-    let run = Arc::new(AtomicU64::new(0));
-    let mut waiting: Option<Packet> = None;
-    let mut held: Option<(usize, usize)> = None;
-    let release = |index: usize, frame: usize, show: bool, schedule: &mut Schedule| {
-        codec.release(index, show)?;
-        if show {
-            schedule.showed(frame);
-            shared.released.store(frame, Ordering::Relaxed);
-            shared.shown.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok::<(), String>(())
-    };
-    while !shared.stop.load(Ordering::Relaxed) {
-        if shared.failed.lock().is_ok_and(|failed| failed.is_some()) {
-            break;
-        }
-        let target = shared.target.load(Ordering::Relaxed);
-        if target == usize::MAX {
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
-        }
-        // The film's length, once its render has started.
-        schedule.set_frames(source.index().frames);
-        let target = schedule.clamp(target);
-        if schedule.needs_seek(target) {
-            // Buffers held from before the flush are gone with it.
-            held = None;
-            waiting = None;
-            codec.flush()?;
-            let from = schedule.seek(target);
-            let this_run = run.fetch_add(1, Ordering::Relaxed) + 1;
-            spawn_fetcher(film, source, from, this_run, &run, &sender, shared);
-        }
-        let this_run = run.load(Ordering::Relaxed);
+/// A film under way: what of it was fed, fetched, and shown.
+struct Run {
+    order: u64,
+    film: Film,
+    schedule: Schedule,
+    clock: FilmClock,
+    pacer: Pacer,
+    slots: Slots,
+    waiting: Option<Packet>,
+    /// What the decoder's timestamps count from, in microseconds.
+    stamped_from: i64,
+    /// Decoded, its time not come: its buffer and which frame it is.
+    held: Option<(usize, usize)>,
+    /// The refresh being filled: when its frame shows, and which it is.
+    due: Option<(i64, usize)>,
+    /// The frame on the screen (or on its way there).
+    showing: Option<usize>,
+    /// Refreshes in a row whose frame was the one due.
+    steady: u32,
+}
 
-        // Feed the frames due.
-        while let Some(frame) = schedule.wants(target) {
-            let packet = match waiting.take() {
-                Some(packet) => packet,
-                None => match next_packet(&packets, this_run, frame) {
-                    Some(packet) => packet,
-                    None => break,
-                },
-            };
-            if !codec.queue(&packet.bytes, micros_of(frame, film.fps))? {
-                waiting = Some(packet);
-                break;
-            }
-            schedule.fed();
-        }
-
-        // Show, drop, or hold what is decoded.
-        if let Some((index, frame)) = held {
-            match schedule.release(frame, target) {
-                Release::Hold => {
-                    std::thread::sleep(HOLD_SLEEP);
-                    continue;
-                }
-                decided => {
-                    release(index, frame, decided == Release::Show, &mut schedule)?;
-                    held = None;
-                }
-            }
-        }
-        if let Some((index, micros)) = codec.dequeue(OUTPUT_WAIT_US)? {
-            let frame = frame_of(micros, film.fps);
-            match schedule.release(frame, target) {
-                Release::Hold => held = Some((index, frame)),
-                decided => release(index, frame, decided == Release::Show, &mut schedule)?,
-            }
+impl Run {
+    fn new(order: u64, film: Film) -> Self {
+        let frames = film.source.index().frames;
+        Self {
+            order,
+            schedule: Schedule::new(frames, film.key_every),
+            film,
+            clock: FilmClock::default(),
+            pacer: Pacer::default(),
+            slots: Slots::default(),
+            waiting: None,
+            stamped_from: 0,
+            held: None,
+            due: None,
+            showing: None,
+            steady: 0,
         }
     }
-    // Stop the fetchers: any still waiting to send see the run change.
-    run.fetch_add(1, Ordering::Relaxed);
-    drop(packets);
+
+    /// A refresh has the frame due.
+    fn steady(&mut self, shared: &Shared) {
+        self.steady = self.steady.saturating_add(1);
+        if self.steady >= STEADY {
+            shared.in_step.store(self.order, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The decoder's timestamps go up from one fresh start to the next, this far
+/// each, longer than any film: handed a time before one it still waits to
+/// see shown, MediaCodec logs a complaint with every frame.
+const RUN_MICROS: i64 = 100_000_000_000;
+
+/// The frames in a row that make a film in step (`Player::in_step`).
+const STEADY: u32 = 3;
+
+/// The film's thread, until the player is dropped.
+fn run(shared: &Arc<Shared>, clock: &PlayClock) {
+    let vsync = Vsync::new();
+    let (sender, packets) = sync_channel::<Packet>(WAITING);
+    // Counts the decoder's fresh starts: a fetcher of an earlier one ends.
+    let starts = Arc::new(AtomicU64::new(0));
+    let mut vsync = match vsync {
+        Ok(vsync) => vsync,
+        Err(error) => {
+            // Every film asked for fails the same way.
+            while let Some((order, _)) = next_order(shared) {
+                shared.fail(order, error.clone());
+            }
+            return;
+        }
+    };
+    while let Some((order, film)) = next_order(shared) {
+        if let Err(error) = set_plane(Some((film.width, film.height))) {
+            shared.fail(order, error);
+            continue;
+        }
+        play(
+            shared, clock, &mut vsync, &starts, &sender, &packets, order, film,
+        );
+        // The decoder is gone: the layer can go too.
+        starts.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = set_plane(None) {
+            log::warn!("{error}");
+        }
+    }
+}
+
+/// Wait for a film to play that hasn't failed. `None` when the player is
+/// gone.
+fn next_order(shared: &Shared) -> Option<(u64, Film)> {
+    let mut order = lock(&shared.order);
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let failed = lock(&shared.failed).as_ref().map(|(order, _)| *order);
+        if let (number, Some(film)) = &*order
+            && Some(*number) != failed
+        {
+            return Some((*number, film.clone()));
+        }
+        order = shared
+            .ordered
+            .wait(order)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Play films on the layer, `film` first, until none is asked for.
+#[allow(clippy::too_many_arguments)]
+fn play(
+    shared: &Arc<Shared>,
+    clock: &PlayClock,
+    vsync: &mut Vsync,
+    starts: &Arc<AtomicU64>,
+    sender: &SyncSender<Packet>,
+    packets: &Receiver<Packet>,
+    order: u64,
+    film: Film,
+) {
+    /// Says the decoder is off the surface, however playing ends.
+    struct OffTheSurface;
+    impl Drop for OffTheSurface {
+        fn drop(&mut self) {
+            lock(&PLANE.state).in_use = false;
+            PLANE.let_go.notify_all();
+        }
+    }
+    // Declared first, so dropped last: after the decoder.
+    let _off = OffTheSurface;
+    let mut codec: Option<Codec> = None;
+    let mut surface = 0;
+    let mut run = Run::new(order, film);
+    loop {
+        // Another film, or none.
+        {
+            let (order, film) = &*lock(&shared.order);
+            match film {
+                None => return,
+                Some(film) if *order != run.order => run = Run::new(*order, film.clone()),
+                Some(_) => {}
+            }
+        }
+        // The surface went, or another came: the decoder belongs to the old.
+        let window = {
+            let mut plane = lock(&PLANE.state);
+            if plane.surface != surface {
+                surface = plane.surface;
+                codec = None;
+                run = Run::new(run.order, run.film);
+                plane.in_use = plane.window.is_some();
+                PLANE.let_go.notify_all();
+            }
+            plane.window.as_ref().map(|window| window.0)
+        };
+        let Some(window) = window else {
+            std::thread::sleep(IDLE_SLEEP);
+            continue;
+        };
+        if codec.as_ref().is_none_or(|codec| !codec.fits(&run.film)) {
+            // One decoder at a time: the old one goes first.
+            drop(codec.take());
+            match Codec::new(&run.film, window) {
+                Ok(made) => codec = Some(made),
+                Err(error) => return shared.fail(run.order, error),
+            }
+        }
+        let playing_on = codec.as_ref().expect("made above");
+        let Some(refresh) = vsync.wait() else {
+            continue;
+        };
+        if let Err(error) = turn(
+            shared, &mut run, playing_on, clock, refresh, starts, sender, packets,
+        ) {
+            log::warn!("film of {}: {error}", run.film.video_id);
+            return shared.fail(run.order, error);
+        }
+    }
+}
+
+/// What the film's thread does each refresh, which began at `refresh`: pick
+/// the frames of the refreshes to come, feed the decoder toward them, and
+/// hand over each that is decoded.
+#[allow(clippy::too_many_arguments)]
+fn turn(
+    shared: &Arc<Shared>,
+    run: &mut Run,
+    codec: &Codec,
+    clock: &PlayClock,
+    refresh: i64,
+    starts: &Arc<AtomicU64>,
+    sender: &SyncSender<Packet>,
+    packets: &Receiver<Packet>,
+) -> Result<(), String> {
+    let period = f64::from_bits(shared.period.load(Ordering::Relaxed));
+    let playing = shared.playing.load(Ordering::Relaxed);
+    let fps = f64::from(run.film.fps);
+    // The film's length, once its render has started.
+    run.schedule.set_frames(run.film.source.index().frames);
+    loop {
+        // The next refresh to fill, and the frame it shows.
+        let (at, target) = match run.due {
+            Some((at, target)) if Slots::in_time(at, refresh, period) => (at, target),
+            late => {
+                if late.is_some() {
+                    // Its frame wasn't decoded in time: the last one stays.
+                    lock(&shared.frames).missed += 1;
+                    run.steady = 0;
+                    run.due = None;
+                }
+                let Some((at, refreshes)) = run.slots.next(refresh, period) else {
+                    break;
+                };
+                if refreshes > 1 {
+                    lock(&shared.frames).missed += refreshes - 1;
+                }
+                // Where the song will be when that refresh is on the screen.
+                let ahead = (Slots::on_screen(at, period) - now_nanos()) as f64 / 1e9;
+                let song = clock
+                    .seconds()
+                    .filter(|(entry_id, _)| *entry_id == run.film.entry_id)
+                    .map(|(_, seconds)| if playing { seconds + ahead } else { seconds });
+                let Some(seconds) = run.clock.tick(refreshes, period, song, playing) else {
+                    break;
+                };
+                let expected = f64::from(refreshes) * period * fps;
+                let target = run.pacer.next(ideal_frame(seconds, fps), expected);
+                let target = run.schedule.clamp(target);
+                run.due = Some((at, target));
+                (at, target)
+            }
+        };
+
+        if run.schedule.needs_seek(target) {
+            // Buffers held from before the flush are gone with it.
+            run.held = None;
+            run.waiting = None;
+            codec.flush()?;
+            let from = run.schedule.seek(target);
+            let this = starts.fetch_add(1, Ordering::Relaxed) + 1;
+            run.stamped_from = this as i64 * RUN_MICROS;
+            spawn_fetcher(run.order, &run.film, from, this, starts, sender, shared);
+            run.showing = None;
+            run.steady = 0;
+        }
+        feed(run, codec, target, starts.load(Ordering::Relaxed), packets)?;
+
+        // The frame already up is the one due (a pause): nothing to show.
+        if run.showing == Some(target) {
+            if playing {
+                lock(&shared.frames).repeated += 1;
+            }
+            run.due = None;
+            run.steady(shared);
+            continue;
+        }
+        // Drop what comes before it, and show it if it is decoded.
+        let decoded = loop {
+            let Some((index, frame)) = run.held.take().map_or_else(
+                || {
+                    codec.dequeue(0).map(|decoded| {
+                        decoded.map(|(index, micros)| {
+                            (index, frame_of(micros - run.stamped_from, run.film.fps))
+                        })
+                    })
+                },
+                |held| Ok(Some(held)),
+            )?
+            else {
+                break None;
+            };
+            if frame < target {
+                codec.release(index, None)?;
+                continue;
+            }
+            run.held = Some((index, frame));
+            break Some((index, frame));
+        };
+        match decoded {
+            Some((index, frame)) if frame == target => {
+                codec.release(index, Some(at))?;
+                run.held = None;
+                let skipped = run
+                    .showing
+                    .map_or(0, |last| frame.saturating_sub(last + 1));
+                let mut frames = lock(&shared.frames);
+                frames.shown += 1;
+                if (1..super::SEEK_FRAMES).contains(&skipped) {
+                    frames.dropped += skipped as u32;
+                }
+                drop(frames);
+                run.schedule.showed(frame);
+                run.showing = Some(frame);
+                run.due = None;
+                run.steady(shared);
+            }
+            // Decoded past it (the target went back a little): hold still.
+            Some(_) => run.due = None,
+            // Not decoded yet: look again at the next refresh.
+            None => break,
+        }
+    }
+    if run.steady == 0 {
+        shared
+            .in_step
+            .compare_exchange(run.order, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .ok();
+    }
+    Ok(())
+}
+
+/// Feed the decoder the frames due soon after `target`.
+fn feed(
+    run: &mut Run,
+    codec: &Codec,
+    target: usize,
+    this: u64,
+    packets: &Receiver<Packet>,
+) -> Result<(), String> {
+    while let Some(frame) = run.schedule.wants(target) {
+        let packet = match run.waiting.take() {
+            Some(packet) => packet,
+            None => match next_packet(packets, this, frame) {
+                Some(packet) => packet,
+                None => return Ok(()),
+            },
+        };
+        if !codec.queue(&packet.bytes, run.stamped_from + micros_of(frame, run.film.fps))? {
+            run.waiting = Some(packet);
+            return Ok(());
+        }
+        run.schedule.fed();
+    }
     Ok(())
 }
 
@@ -543,8 +852,8 @@ fn next_packet(packets: &Receiver<Packet>, run: u64, frame: usize) -> Option<Pac
 /// index stale, so the UI asks for it again), or after failing
 /// `FETCH_TRIES` times in a row (the player then fails).
 fn spawn_fetcher(
+    order: u64,
     film: &Film,
-    source: &Arc<FilmSource>,
     from: usize,
     this_run: u64,
     run: &Arc<AtomicU64>,
@@ -552,7 +861,7 @@ fn spawn_fetcher(
     shared: &Arc<Shared>,
 ) {
     let film = film.clone();
-    let source = source.clone();
+    let source = film.source.clone();
     let run = run.clone();
     let sender = sender.clone();
     let failed = shared.clone();
@@ -620,9 +929,10 @@ fn spawn_fetcher(
                         failures += 1;
                         log::warn!("film: reading frames {next}..{end}: {error}");
                         if failures >= FETCH_TRIES {
-                            shared.fail(format!(
-                                "reading its stream failed {failures} times: {error}"
-                            ));
+                            shared.fail(
+                                order,
+                                format!("reading its stream failed {failures} times: {error}"),
+                            );
                             return;
                         }
                         std::thread::sleep(Duration::from_secs(u64::from(failures)));
@@ -631,27 +941,30 @@ fn spawn_fetcher(
             }
         });
     if let Err(error) = spawned {
-        failed.fail(format!("no fetcher: {error}"));
+        failed.fail(order, format!("no fetcher: {error}"));
     }
 }
 
 /// The hardware decoder, configured to draw into the window.
 struct Codec {
     codec: *mut AMediaCodec,
-    window: *mut ANativeWindow,
+    width: u32,
+    height: u32,
 }
 
 impl Codec {
-    fn new(film: &Film, window: Window) -> Result<Self, String> {
+    /// A decoder onto `window`, which must live until this returns (the
+    /// decoder takes its own reference).
+    fn new(film: &Film, window: *mut ANativeWindow) -> Result<Self, String> {
         unsafe {
             let codec = AMediaCodec_createDecoderByType(MIME.as_ptr());
             if codec.is_null() {
-                ANativeWindow_release(window.0);
                 return Err("no H.264 decoder".into());
             }
             let made = Self {
                 codec,
-                window: window.0,
+                width: film.width,
+                height: film.height,
             };
             let format = AMediaFormat_new();
             AMediaFormat_setString(format, c"mime".as_ptr(), MIME.as_ptr());
@@ -665,7 +978,7 @@ impl Codec {
             // Ask for real-time decoding (MediaFormat.KEY_PRIORITY).
             AMediaFormat_setInt32(format, c"priority".as_ptr(), 0);
             let configured =
-                AMediaCodec_configure(codec, format, window.0, std::ptr::null_mut(), 0);
+                AMediaCodec_configure(codec, format, window, std::ptr::null_mut(), 0);
             AMediaFormat_delete(format);
             if configured != 0 {
                 return Err(format!("configuring the decoder failed ({configured})"));
@@ -724,11 +1037,24 @@ impl Codec {
         }
     }
 
-    fn release(&self, index: usize, show: bool) -> Result<(), String> {
-        match unsafe { AMediaCodec_releaseOutputBuffer(self.codec, index, show) } {
+    /// Give a decoded frame's buffer back: to show from the first refresh
+    /// after `at` (in nanoseconds of `now_nanos`), or unseen.
+    fn release(&self, index: usize, at: Option<i64>) -> Result<(), String> {
+        let released = unsafe {
+            match at {
+                Some(at) => AMediaCodec_releaseOutputBufferAtTime(self.codec, index, at),
+                None => AMediaCodec_releaseOutputBuffer(self.codec, index, false),
+            }
+        };
+        match released {
             0 => Ok(()),
             code => Err(format!("releasing a frame failed ({code})")),
         }
+    }
+
+    /// Whether it decodes a film of this size.
+    fn fits(&self, film: &Film) -> bool {
+        (self.width, self.height) == (film.width, film.height)
     }
 }
 
@@ -737,7 +1063,6 @@ impl Drop for Codec {
         unsafe {
             AMediaCodec_stop(self.codec);
             AMediaCodec_delete(self.codec);
-            ANativeWindow_release(self.window);
         }
     }
 }

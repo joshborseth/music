@@ -195,7 +195,12 @@ fn android_main(app: slint::android::AndroidApp) {
     );
     // The app's private files, which an update keeps.
     let data_dir = app.internal_data_path();
+    // SAFETY: the reference is good while `app` is.
+    if let Err(error) = unsafe { android_jni::set_activity(app.activity_as_ptr()) } {
+        log::error!("{error}");
+    }
     slint::android::init(app).expect("initialize Slint for Android");
+    visuals::prepare_film();
     if let Err(error) = run(data_dir) {
         log::error!("Joshify stopped: {error}");
     }

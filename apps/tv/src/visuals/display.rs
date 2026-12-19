@@ -11,13 +11,15 @@
 //! TV's Mali (#80): the times come from the platform's own fences.
 //!
 //! Where the GPU's time goes comes from fences too
-//! (`EGL_ANDROID_native_fence_sync`): each frame marks the point after the
-//! film's texture update, before anything of ours is drawn (`Timing::mark`),
-//! and the kernel says when the GPU passed it. From the mark to the GPU's
-//! finish is the frame's own drawing, the visuals and the UI; from the
-//! previous frame's finish (or the mark, if later) to the mark passing is
-//! time the GPU spent held up by something not ours: the video decoder's
-//! frame not ready yet, or another app (the compositor) on the GPU.
+//! (`EGL_ANDROID_native_fence_sync`): each frame marks the point before
+//! anything of ours is drawn (`Timing::mark`), and the kernel says when the
+//! GPU passed it. From the mark to the GPU's finish is the frame's own
+//! drawing, the visuals and the UI; from the previous frame's finish (or the
+//! mark, if later) to the mark passing is time the GPU spent held up by
+//! something not ours: another app (the compositor) on the GPU.
+//!
+//! All this is the app's own window: a song's film has a layer of its own,
+//! which the film's thread counts (`FilmFrames`).
 //!
 //! The refresh rate itself comes from the compositor's interval when it
 //! says, else from Android's display, else 60 Hz is assumed. The film's
@@ -115,8 +117,6 @@ pub struct FrameTimes {
     pub marked: Option<i64>,
     /// ...and when the GPU passed it.
     pub mark_passed: Option<i64>,
-    /// The film showed alone, no live scene drawn.
-    pub film_alone: bool,
 }
 
 /// Tenths of a millisecond kept apart, for times of a few milliseconds;
@@ -181,13 +181,8 @@ pub struct ScreenStats {
     /// Frames the compositor never showed.
     unshown: u32,
     composed_on_gpu: u32,
-    /// Frames of the film alone, and of those, composed on the GPU.
-    film_frames: u32,
-    film_composed_on_gpu: u32,
-    /// The GPU's time drawing each frame, from its mark to its finish: of
-    /// the film alone, and of live scenes.
-    drawing_film: Spread,
-    drawing_live: Spread,
+    /// The GPU's time drawing each frame, from its mark to its finish.
+    drawing: Spread,
     /// The GPU's time held up before each frame's mark passed.
     held_up: Spread,
     /// Milliseconds from the UI's flush to the GPU's finish.
@@ -206,10 +201,7 @@ impl Default for ScreenStats {
             held: [0; 3],
             unshown: 0,
             composed_on_gpu: 0,
-            film_frames: 0,
-            film_composed_on_gpu: 0,
-            drawing_film: Spread::default(),
-            drawing_live: Spread::default(),
+            drawing: Spread::default(),
             held_up: Spread::default(),
             gpu_after_flush: [0; HISTOGRAM_MS + 1],
             latency: [0; HISTOGRAM_MS + 1],
@@ -245,12 +237,6 @@ impl ScreenStats {
         if frame.composed_on_gpu {
             self.composed_on_gpu += 1;
         }
-        if frame.film_alone {
-            self.film_frames += 1;
-            if frame.composed_on_gpu {
-                self.film_composed_on_gpu += 1;
-            }
-        }
         if let (Some(flushed), Some(done)) = (frame.flushed, frame.gpu_done) {
             add_ms(&mut self.gpu_after_flush, done - flushed);
         }
@@ -262,12 +248,7 @@ impl ScreenStats {
             if let (Some(flushed), Some(done)) = (frame.flushed, frame.gpu_done) {
                 // Drawing starts once the mark passed and the rest is sent
                 // (the UI's flush, near enough).
-                let drawing = if frame.film_alone {
-                    &mut self.drawing_film
-                } else {
-                    &mut self.drawing_live
-                };
-                drawing.add(done - passed.max(flushed));
+                self.drawing.add(done - passed.max(flushed));
             }
         }
         if frame.gpu_done.is_some() {
@@ -342,33 +323,18 @@ impl ScreenStats {
                 "{median} ms from a frame's start to the screen ({high} at the 90th)"
             ));
         }
-        let mut drawing = Vec::new();
-        if let Some(line) = self.drawing_film.line() {
-            drawing.push(format!("the film alone {line}"));
-        }
-        if let Some(line) = self.drawing_live.line() {
-            drawing.push(format!("live scenes {line}"));
-        }
-        if !drawing.is_empty() {
-            parts.push(format!("GPU drawing a frame: {}", drawing.join(", ")));
+        if let Some(line) = self.drawing.line() {
+            parts.push(format!("GPU drawing a frame: {line}"));
         }
         if let Some(line) = self.held_up.line() {
             parts.push(format!(
-                "GPU held up {line} before a frame (the decoder, or another app on the GPU)"
+                "GPU held up {line} before a frame (another app on the GPU)"
             ));
         }
-        let mut composed = format!(
+        parts.push(format!(
             "composed on the GPU {:.0}%",
             share(self.composed_on_gpu, self.frames)
-        );
-        if self.film_frames > 0 {
-            composed.push_str(&format!(
-                " (the film alone {:.0}% of {} frames)",
-                share(self.film_composed_on_gpu, self.film_frames),
-                self.film_frames
-            ));
-        }
-        parts.push(composed);
+        ));
         Some(parts.join("; "))
     }
 }
@@ -606,8 +572,7 @@ impl Timing {
 
     /// Mark the frame begun last at this point of its GL commands, which
     /// `flush` sends to the GPU: the kernel says when the GPU passes it.
-    /// Put it where a flush costs nothing (the film's texture update has
-    /// just flushed, or nothing is drawn yet).
+    /// Put it where a flush costs nothing (nothing is drawn yet).
     pub fn mark(&mut self, flush: impl FnOnce()) {
         #[cfg(target_os = "android")]
         {
@@ -628,15 +593,6 @@ impl Timing {
         #[cfg(not(target_os = "android"))]
         {
             let _ = flush;
-        }
-    }
-
-    /// Whether the frame begun last shows the film alone.
-    pub fn film_alone(&mut self, alone: bool) {
-        if let Some(frame) = self.pending.back_mut()
-            && frame.age == 0
-        {
-            frame.times.film_alone = alone;
         }
     }
 
@@ -677,6 +633,7 @@ mod egl {
 
     use std::ffi::{CStr, c_char, c_void};
 
+    use jni::objects::JValue;
     use jni::{jni_sig, jni_str};
 
     use super::{FrameTimes, Refresh};
@@ -721,15 +678,16 @@ mod egl {
         unsafe extern "C" fn(Display, Surface, u64, Int, *const Int, *mut i64) -> Boolean;
     type Supported = unsafe extern "C" fn(Display, Surface, Int) -> Boolean;
 
-    /// `Display.getRefreshRate()` of the Activity's display.
+    /// `Display.getRefreshRate()` of the app's display.
     pub fn display_refresh() -> Option<Refresh> {
         let hz = with_context_attached("refresh rate", Attach::Permanently, |env, context| {
+            let service = env.new_string("window")?;
             let manager = env
                 .call_method(
                     context,
-                    jni_str!("getWindowManager"),
-                    jni_sig!("()Landroid/view/WindowManager;"),
-                    &[],
+                    jni_str!("getSystemService"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                    &[JValue::Object(&service)],
                 )?
                 .l()?;
             let display = env
@@ -1101,12 +1059,12 @@ mod tests {
         let period = 16_666_667;
         for index in 0..120i64 {
             let began = index * period;
-            let film_alone = index < 60;
-            // Each frame marked 1 ms in and flushed at 6 ms. The film's
-            // frames wait 4 ms on the decoder past the mark, then draw
-            // 3 ms; the live ones pass the mark at once and draw 9 ms.
+            let waits = index < 60;
+            // Each frame marked 1 ms in and flushed at 6 ms. Half wait 4 ms
+            // past the mark, then draw 3 ms; the rest pass the mark at once
+            // and draw 9 ms.
             let marked = began + MS;
-            let (passed, drawing) = if film_alone {
+            let (passed, drawing) = if waits {
                 (marked + 4 * MS, 3 * MS)
             } else {
                 (marked, 9 * MS)
@@ -1118,20 +1076,16 @@ mod tests {
                     flushed: Some(flushed),
                     gpu_done: Some(passed.max(flushed) + drawing),
                     shown: Some(began + 3 * period),
-                    composed_on_gpu: film_alone && index % 2 == 0,
+                    composed_on_gpu: waits && index % 2 == 0,
                     marked: Some(marked),
                     mark_passed: Some(passed),
-                    film_alone,
                 },
                 refresh,
             );
         }
         let line = stats.take_line(refresh, Source::Compositor).unwrap();
         assert!(
-            line.contains(
-                "GPU drawing a frame: the film alone 3.0 ms (3.0 at the 90th), \
-                 live scenes 9.0 ms (9.0 at the 90th)"
-            ),
+            line.contains("GPU drawing a frame: 3.0 ms (9.0 at the 90th)"),
             "{line}"
         );
         // Half the frames held up 4 ms, the rest not at all.
@@ -1140,7 +1094,7 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.contains("composed on the GPU 25% (the film alone 50% of 60 frames)"),
+            line.contains("composed on the GPU 25%"),
             "{line}"
         );
     }

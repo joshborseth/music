@@ -4,6 +4,7 @@
 #
 #   scripts/build-tv-apk.sh            64- and 32-bit ARM in one APK
 #   scripts/build-tv-apk.sh arm64      64-bit ARM only (fast: Skia comes prebuilt)
+#   scripts/build-tv-apk.sh armv7      32-bit ARM only (what the TV at home runs)
 #
 # 32-bit ARM builds Skia from source the first time (about half an hour),
 # because rust-skia publishes no prebuilt 32-bit Android binaries.
@@ -46,6 +47,8 @@ export MUSIC_TV_BUILD="$build"
 cd "$root/apps/tv"
 if [[ "${1:-}" == "arm64" ]]; then
   cargo apk build --release --lib --target aarch64-linux-android
+elif [[ "${1:-}" == "armv7" ]]; then
+  cargo apk build --release --lib --target armv7-linux-androideabi
 else
   cargo apk build --release --lib
 fi
