@@ -861,6 +861,25 @@ const transition = (
 }
 
 /**
+ * Several messages as one change: what each asks for is done once, after
+ * the last. A later notice or wake-up replaces an earlier one.
+ */
+export const updateAll = (
+  model: Model,
+  messages: ReadonlyArray<SessionMessage>,
+  context: Context,
+): Outcome =>
+  Array.reduce(messages, unchanged(model), (before, message) => {
+    const after = update(before.model, message, context)
+    return {
+      model: after.model,
+      broadcast: before.broadcast || after.broadcast,
+      maybeWake: Option.orElse(after.maybeWake, () => before.maybeWake),
+      maybeNotice: Option.orElse(after.maybeNotice, () => before.maybeNotice),
+    }
+  })
+
+/**
  * When the music last stopped, after a change: `null` while it plays, and
  * otherwise the moment it stopped, which a further change keeps.
  */

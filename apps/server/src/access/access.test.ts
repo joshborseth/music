@@ -9,6 +9,7 @@ import { HOME_OWNER, OWNER_HEADER, USER_HEADER } from './owner.ts'
 
 const ORIGIN = 'https://joshify.example.ts.net'
 const PASSWORD = 'correct horse'
+const AGENT_TOKEN = 'agent-token-agent-token-agent-token-42'
 
 const setUp = async (options: { readonly requireSignIn?: boolean } = {}) => {
   let time = Date.parse('2026-11-22T12:00:00Z')
@@ -29,7 +30,11 @@ const setUp = async (options: { readonly requireSignIn?: boolean } = {}) => {
   const handler = HttpEffect.toWebHandler(
     gated(
       accounts,
-      { origin: ORIGIN, requireSignIn: options.requireSignIn ?? true },
+      {
+        origin: ORIGIN,
+        requireSignIn: options.requireSignIn ?? true,
+        agentToken: AGENT_TOKEN,
+      },
       now,
     )(app),
   )
@@ -54,6 +59,7 @@ const form = (
   headers: {
     'content-type': 'application/x-www-form-urlencoded',
     origin,
+    host: new URL(origin).host,
   },
   body: new URLSearchParams(fields).toString(),
 })
@@ -72,14 +78,66 @@ const cookieOf = (response: Response): string => {
 
 type Call = Awaited<ReturnType<typeof setUp>>['call']
 
-const join = async (call: Call, code: string, username: string) => {
+const join = async (
+  call: Call,
+  code: string,
+  username: string,
+  origin = ORIGIN,
+) => {
   const response = await call(
     '/join',
-    form({ code, username, password: PASSWORD, confirm: PASSWORD }),
+    form({ code, username, password: PASSWORD, confirm: PASSWORD }, origin),
   )
   expect(response.status).toBe(303)
   return cookieOf(response)
 }
+
+describe('the agents’ tools', () => {
+  const ask = (headers: Record<string, string>): RequestInit => ({
+    method: 'POST',
+    headers,
+  })
+
+  test('take the agent token and nothing else, on every listener', async () => {
+    for (const requireSignIn of [true, false]) {
+      const { accounts, call } = await setUp({ requireSignIn })
+      const cookie = await join(
+        call,
+        await inviteCode(accounts),
+        'josh',
+        requireSignIn ? ORIGIN : 'http://127.0.0.1:4312',
+      )
+      const refused = await call('/mcp', ask({}))
+      expect(refused.status).toBe(401)
+      expect(refused.headers.get('www-authenticate')).toBe('Bearer')
+      for (const headers of [
+        { cookie },
+        { authorization: 'Bearer wrong' },
+        { authorization: AGENT_TOKEN },
+        { authorization: `Basic ${AGENT_TOKEN}` },
+      ]) {
+        expect((await call('/mcp', ask(headers))).status).toBe(401)
+      }
+      const taken = await call(
+        '/mcp',
+        ask({
+          authorization: `Bearer ${AGENT_TOKEN}`,
+          [OWNER_HEADER]: 'someone-else',
+          [USER_HEADER]: 'someone-else',
+        }),
+      )
+      expect(await taken.text()).toBe(`owner=${HOME_OWNER} user=-`)
+    }
+  })
+
+  test('the agent token opens nothing else', async () => {
+    const { call } = await setUp()
+    const headers = { authorization: `Bearer ${AGENT_TOKEN}` }
+    for (const path of ['/rpc', '/session', '/mcp/', '/mcp/../rpc', '/MCP']) {
+      expect((await call(path, ask(headers))).status).toBe(401)
+    }
+  })
+})
 
 describe('the public address', () => {
   test('sends a page load to sign in, and refuses anything else', async () => {

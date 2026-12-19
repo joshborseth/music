@@ -9,11 +9,11 @@ import {
   Path,
   Redacted,
 } from 'effect'
-import { randomBytes } from 'node:crypto'
 
 import { BunHttpServer } from '@effect/platform-bun'
 
 import { type Accounts, makeAccounts } from './accounts.ts'
+import { keptSecret } from './secret.ts'
 
 /**
  * `PUBLIC_PORT` and `PUBLIC_ORIGIN`, when both are set: the listener that
@@ -42,16 +42,8 @@ const sessionSecret = (dataDir: string) =>
   Effect.gen(function* () {
     const fromEnv = yield* Config.option(Config.Redacted('BETTER_AUTH_SECRET'))
     if (Option.isSome(fromEnv)) return Redacted.value(fromEnv.value)
-    const fs = yield* FileSystem.FileSystem
     const path = yield* Path.Path
-    const file = path.join(dataDir, 'auth-secret')
-    const existing = yield* fs.readFileString(file).pipe(Effect.option)
-    if (Option.isSome(existing) && existing.value.trim().length >= 32) {
-      return existing.value.trim()
-    }
-    const secret = randomBytes(48).toString('base64url')
-    yield* fs.writeFileString(file, `${secret}\n`, { mode: 0o600 })
-    return secret
+    return yield* keptSecret(path.join(dataDir, 'auth-secret'))
   }).pipe(Effect.orDie)
 
 /** The accounts, in `AUTH_DB_PATH`, open for the life of the server. */

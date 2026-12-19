@@ -19,6 +19,7 @@ import {
   sleepTimerRang,
   toSessionState,
   update,
+  updateAll,
   wakeTimedOut,
 } from './model.ts'
 
@@ -645,6 +646,48 @@ describe('session model', () => {
     expect(outcome.model.waking).toEqual([])
     expect(outcome.model.playing).toBe(false)
     expect(Option.isSome(outcome.maybeNotice)).toBe(true)
+  })
+
+  test('an agent’s play wakes the TV and moves the music there in one step', () => {
+    const onPhone = update(
+      initialModel,
+      { _tag: 'PlayQueue', tracks: [track('old')], startIndex: 0 },
+      makeContext('phone', 1_000, ['phone']),
+    ).model
+    for (const before of [initialModel, onPhone]) {
+      const outcome = updateAll(
+        before,
+        [
+          { _tag: 'Wake', deviceId: 'tv' },
+          { _tag: 'Transfer', deviceId: 'tv' },
+          { _tag: 'PlayQueue', tracks: [track('a')], startIndex: 0 },
+        ],
+        makeContext('tv', 2_000, ['phone']),
+      )
+      expect(outcome.maybeWake).toEqual(Option.some('tv'))
+      expect(outcome.broadcast).toBe(true)
+      expect(outcome.model.activeDeviceId).toBe('tv')
+      expect(outcome.model.playing).toBe(true)
+      expect(outcome.model.queue.map(entry => entry.track.videoId)).toEqual([
+        'a',
+      ])
+    }
+  })
+
+  test('an agent’s play wakes a TV that had the music and went away', () => {
+    const left: Model = { ...initialModel, activeDeviceId: 'tv' }
+    const outcome = updateAll(
+      left,
+      [
+        { _tag: 'Wake', deviceId: 'tv' },
+        { _tag: 'Transfer', deviceId: 'tv' },
+        { _tag: 'PlayQueue', tracks: [track('a')], startIndex: 0 },
+      ],
+      makeContext('tv', 2_000, []),
+    )
+    expect(outcome.maybeWake).toEqual(Option.some('tv'))
+    expect(outcome.model.waking).toEqual(['tv'])
+    expect(outcome.model.playing).toBe(true)
   })
 
   test('a song queued without a length gets one, and players do not reload', () => {
