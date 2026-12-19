@@ -12,7 +12,7 @@ use std::ffi::{CStr, c_char, c_int, c_long, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jni::objects::{JClass, JObject, JValue};
 use jni::refs::Global;
@@ -122,7 +122,7 @@ const RENDER_WAIT: Duration = Duration::from_millis(250);
 /// surface that goes away.
 const LET_GO_WAIT: Duration = Duration::from_millis(1500);
 /// The largest frame the decoder takes, as `max-input-size`: two bytes a
-/// pixel, about 4 MB at 1080p. An IDR at the server's 25 Mbit/s cap is a
+/// pixel, about 4 MB at 1080p. An IDR at the server's 14 Mbit/s cap is a
 /// few hundred kB; decoders size their input buffers for the picture,
 /// which at 720p (the films before) was already enough, but may not be
 /// for a 1080p keyframe of a busy picture, so ask.
@@ -270,6 +270,8 @@ struct Shared {
     playing: AtomicBool,
     /// The order whose frames are on the screen in step with its song.
     in_step: AtomicU64,
+    /// The last refresh that had the frame due.
+    stepped: Mutex<Option<Instant>>,
     /// Seconds a refresh, as the bits of an f64.
     period: AtomicU64,
     frames: Mutex<FilmFrames>,
@@ -306,6 +308,7 @@ impl Player {
             ordered: Condvar::new(),
             playing: AtomicBool::new(false),
             in_step: AtomicU64::new(0),
+            stepped: Mutex::new(None),
             period: AtomicU64::new((1.0f64 / 60.0).to_bits()),
             frames: Mutex::new(FilmFrames::default()),
             stop: AtomicBool::new(false),
@@ -381,6 +384,11 @@ impl Player {
     /// The film last asked for is on the screen, in step with its song.
     pub fn in_step(&self) -> bool {
         self.plays.is_some() && self.shared.in_step.load(Ordering::Relaxed) == self.order
+    }
+
+    /// How long the screen has gone without the frame it was due.
+    pub fn out_of_step(&self) -> Duration {
+        lock(&self.shared.stepped).map_or(Duration::ZERO, |last| last.elapsed())
     }
 
     /// Why the film last asked for stopped, if it did.
@@ -537,6 +545,7 @@ impl Run {
     fn steady(&mut self, shared: &Shared) {
         self.steady = self.steady.saturating_add(1);
         if self.steady >= STEADY {
+            *lock(&shared.stepped) = Some(Instant::now());
             shared.in_step.store(self.order, Ordering::Relaxed);
         }
     }

@@ -23,11 +23,16 @@
 //! so the scenes picked match a whole film; drawing starts `WARMUP` seconds
 //! before the first frame written, so trails and simulations have run.
 //!
-//! Drawn bare: no fade-in, no shade for the app's words, not even the light
+//! With `--script`, which says what the film is told beyond the song's
+//! analysis, its lyrics are drawn into it (`words/`), and the line along
+//! the bottom that shows how far the song is, with or without lyrics.
+//!
+//! The scenes are drawn bare: no fade-in, no shade for the app's words, not even the light
 //! one it always keeps (`Quality::Film`): the TV puts its own over the film.
 
 mod egl;
 pub(super) mod shaders;
+mod words;
 mod yuv;
 
 use std::io::Write;
@@ -64,7 +69,7 @@ const USAGE: &str = "usage: music-film --pcm <f32le mono 44100 Hz> --analysis <j
 [--cover <image>] [--depth <png>] [--montage <atlas.jpg> --montage-meta <json>] \
 [--width 1920] [--height 1080] [--fps 60] [--start <s>] [--end <s>] [--gpu <nvidia-smi index>] \
 [--quality film|live] [--format rgba|nv12] [--scene <Name>] [--seed <n>] [--song-id <id>] \
-[--png <dir> --at <t1,t2,…>] [--values <file.json>] [--shaders <dir>] [--list-gpus] [--version]";
+[--script <json>] [--png <dir> --at <t1,t2,…>] [--values <file.json>] [--shaders <dir>] [--list-gpus] [--version]";
 
 enum Failure {
     /// The reader of our frames went away.
@@ -103,6 +108,8 @@ struct Options {
     depth: Option<PathBuf>,
     montage: Option<PathBuf>,
     montage_meta: Option<PathBuf>,
+    /// What the film is told, its lyrics above all (`words::Script`).
+    script: Option<PathBuf>,
     width: u32,
     height: u32,
     fps: f64,
@@ -132,6 +139,7 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
         depth: None,
         montage: None,
         montage_meta: None,
+        script: None,
         width: 1920,
         height: 1080,
         fps: 60.0,
@@ -177,6 +185,7 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
             "--depth" => options.depth = Some(value.into()),
             "--montage" => options.montage = Some(value.into()),
             "--montage-meta" => options.montage_meta = Some(value.into()),
+            "--script" => options.script = Some(value.into()),
             "--width" => options.width = number(&flag, &value)?,
             "--height" => options.height = number(&flag, &value)?,
             "--fps" => options.fps = number(&flag, &value)?,
@@ -678,6 +687,14 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
         _ => None,
     };
 
+    let script = match &options.script {
+        Some(path) => Some(
+            words::Script::parse(&read(path, "--script")?)
+                .map_err(|error| format!("--script: {error}"))?,
+        ),
+        None => None,
+    };
+
     // Which frames.
     let fps = options.fps;
     let duration = samples.len() as f64 / f64::from(RATE);
@@ -821,6 +838,16 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
         .into());
     }
 
+    let words = match &script {
+        Some(script) => {
+            let size = (width, height);
+            Some(words::Words::new(
+                &gl, script, &analysis, &samples, RATE, size,
+            )?)
+        }
+        None => None,
+    };
+
     // The music. The TV seeds each song's picks with its queue entry's id;
     // a film seeds them with the song's id (or `--song-id`, or `--seed`).
     SCOPE.set_rate(RATE);
@@ -914,6 +941,11 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
             Shade::default(),
             (width, height),
         );
+        if let Some(words) = &words {
+            let paint = renderer.paint(&music);
+            unsafe { words.draw(&gl, screen.framebuffer, t, dt, music.kick, &paint) };
+            unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(screen.framebuffer)) };
+        }
         // A draw the driver refused (out of memory, with many renders at
         // once) leaves a black frame: say so, so it isn't taken for the
         // scene's own.
@@ -1018,6 +1050,7 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
             "videoId": analysis.video_id,
             "fps": fps,
             "scenes": SCENES.iter().map(|spec| spec.name).collect::<Vec<_>>(),
+            "words": words.as_ref().map(words::Words::json),
             "frames": values,
         });
         std::fs::write(path, out.to_string())
@@ -1029,6 +1062,9 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
     }
     if let Some(yuv) = yuv {
         yuv.delete(&gl);
+    }
+    if let Some(words) = words {
+        words.delete(&gl);
     }
     renderer.delete(&gl);
     Ok(())

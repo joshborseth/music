@@ -14,16 +14,17 @@ import { type FilmStream, SongFilm } from './service.ts'
 /*
  * The film's routes for the TV (`packages/shared/src/tv.ts`):
  *
- * `GET /tv/film?videoId=…[&from=<frame>]` answers the song's `TvFilm`:
- * `Ready`, `Rendering` (playable up to `readyFrames` already), or `Queued`
- * (asking for a song with no film queues it first). The index starts at
+ * `GET /tv/film?videoId=…[&from=<frame>][&lyrics=true]` answers the song's
+ * `TvFilm`, with the song's lyrics drawn into it when asked for: `Ready`,
+ * `Rendering` (playable up to `readyFrames` already), or `Queued` (asking
+ * for a song with no film queues it first). The index starts at
  * frame `from`, so a TV following a film as it renders asks for only the
  * frames since its last ask. 404 means no film is coming: films are off on
  * this server, or the song's render failed lately; the TV keeps its live
  * scenes.
  *
- * `GET /tv/film.h264?videoId=…&engine=…&render=…` is its stream, with byte
- * ranges. While the film renders, only whole frames can be read (the
+ * `GET /tv/film.h264?videoId=…&engine=…&script=…&render=…` (the film's
+ * `streamPath`) is its stream, with byte ranges. While the film renders, only whole frames can be read (the
  * rest answers 416, and the length in `content-range` is `*`); a stream
  * from another render or engine answers 404, and the TV asks for the film
  * again.
@@ -32,17 +33,19 @@ import { type FilmStream, SongFilm } from './service.ts'
 const FilmParams = Schema.Struct({
   videoId: Schema.String.check(Schema.isPattern(VIDEO_ID)),
   from: Schema.optionalKey(Schema.NumberFromString),
+  lyrics: Schema.optionalKey(Schema.Literals(['true', 'false'])),
 })
 
 const StreamParams = Schema.Struct({
   videoId: Schema.String.check(Schema.isPattern(VIDEO_ID)),
-  engine: Schema.optionalKey(Schema.String),
-  render: Schema.optionalKey(Schema.String),
+  engine: Schema.String,
+  script: Schema.String,
+  render: Schema.String,
 })
 
 const encodeFilm = HttpServerResponse.schemaJson(Tv.TvFilm)
 
-const badRequest = HttpServerResponse.text('Needs a valid videoId', {
+const badRequest = HttpServerResponse.text('Needs a valid film to look up', {
   status: 400,
 })
 const noStream = HttpServerResponse.text('No such film stream', {
@@ -109,6 +112,7 @@ export const FilmRoutes = HttpRouter.use(router =>
         const answer = yield* songFilm.film(
           params.value.videoId,
           Number.isFinite(from) ? from : 0,
+          params.value.lyrics === 'true',
         )
         return yield* Match.valueTags(answer, {
           Off: () =>
@@ -145,12 +149,7 @@ export const FilmRoutes = HttpRouter.use(router =>
           StreamParams,
         ).pipe(Effect.option)
         if (Option.isNone(params)) return badRequest
-        const { videoId, engine, render } = params.value
-        const stream = yield* songFilm.stream(
-          videoId,
-          Option.fromUndefinedOr(engine),
-          Option.fromUndefinedOr(render),
-        )
+        const stream = yield* songFilm.stream(params.value)
         if (Option.isNone(stream)) return noStream
         const request = yield* HttpServerRequest.HttpServerRequest
         return yield* streamResponse(

@@ -31,6 +31,7 @@
 // Only Android has a decoder to drive; elsewhere the logic is tested alone.
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -67,17 +68,28 @@ impl FilmSource {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Whether the film could start at `seconds` into the song now.
+    pub fn may_start(&self, seconds: f64) -> bool {
+        let view = self.index().view();
+        view.may_show(
+            ideal_frame(seconds, f64::from(view.fps)).max(0.0) as usize,
+            false,
+        )
+    }
 }
 
 /// Frames fed to the decoder ahead of the one showing, so a frame is
 /// always decoded before its turn: a fifth of a second at 60 fps.
 pub(super) const AHEAD: usize = 12;
 /// Frames the fetcher reads in one request: two seconds at 60 fps, about
-/// 6 MB at the server's 25 Mbit/s cap. The first read after a seek is one
+/// 3.5 MB at the server's 14 Mbit/s cap. The first read after a seek is one
 /// keyframe's worth (`keyframe_every`), so a start waits for less.
 pub(super) const BATCH: usize = 120;
-/// Frames that wait between the fetcher and the decoder.
-pub(super) const WAITING: usize = 2 * BATCH;
+/// Frames that wait between the fetcher and the decoder: eight seconds at
+/// 60 fps. The server's disk has gone two seconds without an answer, and
+/// this is what plays on meanwhile.
+pub(super) const WAITING: usize = 4 * BATCH;
 /// Times in a row a read of the stream may fail before the film gives up.
 pub(super) const FETCH_TRIES: u32 = 5;
 
@@ -101,7 +113,7 @@ const PLAYER_AHEAD: f64 = 1.0;
 /// Seconds a showing film may be out of step (a seek: the decoder catches
 /// up from the keyframe) before the cover shows instead. Its last frame
 /// holds meanwhile.
-const HOLD_UNSYNCED: f32 = 1.0;
+const HOLD_UNSYNCED: Duration = Duration::from_secs(1);
 /// At a change of song, the last film's last frame holds this long at most
 /// for the next song's film to come up in step; then the cover shows.
 const LEAVING_HOLD: f32 = 1.0;
@@ -121,13 +133,16 @@ pub struct FilmIndex {
     pub width: u32,
     pub height: u32,
     pub keyframe_every: u32,
+    /// The song's lyrics are drawn into it.
+    pub lyrics: bool,
     /// How many frames the film will have, once its render has started.
     pub frames: Option<usize>,
     pub render_fps: Option<f64>,
     pub offsets: Vec<u64>,
     pub stream_path: String,
-    /// Counts the times the offsets were thrown away (a new render): a
-    /// player started on an older one must start over.
+    /// A number of its own for each film, and a new one when the offsets are
+    /// thrown away (a new render): a player started on another must start
+    /// over.
     pub generation: u64,
     /// The index must be asked for again from frame 0: the stream answered
     /// 404, or an answer didn't fit what was known.
@@ -145,6 +160,9 @@ pub enum Merged {
     Refused,
 }
 
+/// The next `FilmIndex::generation`.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 impl FilmIndex {
     /// The index of a first answer, which must start at frame 0.
     pub fn new(film: &TvFilm) -> Option<Self> {
@@ -157,6 +175,7 @@ impl FilmIndex {
             width: 0,
             height: 0,
             keyframe_every: 0,
+            lyrics: false,
             frames: None,
             render_fps: None,
             offsets: Vec::new(),
@@ -204,7 +223,7 @@ impl FilmIndex {
             self.engine.clone_from(&film.engine);
             self.render.clone_from(&film.render);
             self.offsets.clear();
-            self.generation += 1;
+            self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
             self.stale = false;
         }
         // The new part starts where a frame known starts, or the end.
@@ -225,6 +244,7 @@ impl FilmIndex {
         self.width = film.width;
         self.height = film.height;
         self.keyframe_every = film.keyframe_every;
+        self.lyrics = film.lyrics;
         self.frames = film.frames.map(|frames| frames as usize);
         self.render_fps = film.render_fps;
         self.stream_path.clone_from(&film.stream_path);
@@ -625,8 +645,6 @@ pub(super) struct FilmShow {
     player: Option<Player>,
     /// The film is on the screen.
     showing: bool,
-    /// Seconds it has shown out of step.
-    unsynced: f32,
     /// The last song's film stays up while this song's comes: for so long.
     holding: Option<f32>,
     /// The film that failed to play this song.
@@ -743,7 +761,6 @@ impl FilmShow {
             };
             self.holding = None;
             self.showing = true;
-            self.unsynced = 0.0;
             if !song.took_over {
                 song.took_over = true;
                 let after = now - song.started;
@@ -760,10 +777,15 @@ impl FilmShow {
                 self.showing = false;
             }
         } else if shown {
-            self.unsynced = if synced { 0.0 } else { self.unsynced + dt };
+            // The player's own count: this runs a few times a second, and
+            // one late refresh must not look like the time between two runs.
+            let unsynced = match &self.player {
+                Some(player) if !synced => player.out_of_step(),
+                _ => Duration::ZERO,
+            };
             let why = if !wanted {
                 Some("playback came too close to the render")
-            } else if self.unsynced > HOLD_UNSYNCED {
+            } else if unsynced > HOLD_UNSYNCED {
                 Some("the picture fell out of step")
             } else {
                 None
@@ -859,7 +881,6 @@ impl FilmShow {
             player.rest();
         }
         self.showing = false;
-        self.unsynced = 0.0;
         self.holding = None;
         self.song = None;
         self.updated = None;
@@ -870,7 +891,6 @@ impl FilmShow {
     fn new_song(&mut self, entry_id: &str, now: Instant) {
         // The film showing holds its last frame over the change.
         self.holding = self.showing.then_some(0.0);
-        self.unsynced = 0.0;
         self.failed = None;
         self.song = Some(SongNow {
             entry_id: entry_id.to_owned(),
@@ -942,6 +962,10 @@ impl Player {
 
     pub fn in_step(&self) -> bool {
         false
+    }
+
+    pub fn out_of_step(&self) -> Duration {
+        Duration::ZERO
     }
 
     pub fn failure(&self) -> Option<String> {
@@ -1122,6 +1146,7 @@ mod tests {
             width: 1920,
             height: 1080,
             keyframe_every: 60,
+            lyrics: false,
             frames,
             ready_frames: ready,
             render_fps: (status == FilmStatus::Rendering).then_some(180.0),
@@ -1186,7 +1211,8 @@ mod tests {
         // The whole of the new one replaces it, and players start over.
         let whole = answer(FilmStatus::Rendering, "r2", 0, 320, Some(600));
         assert_eq!(index.merge(&whole), Merged::Replaced);
-        assert_eq!(index.generation, generation + 1);
+        let replaced = index.generation;
+        assert_ne!(replaced, generation);
         assert_eq!(index.ready(), 320);
         assert!(!index.stale);
         // The stream answering 404 marks it stale the same way.
@@ -1194,11 +1220,31 @@ mod tests {
         assert_eq!(index.ask_from(), 0);
         let again = answer(FilmStatus::Ready, "r2", 0, 600, Some(600));
         assert_eq!(index.merge(&again), Merged::Replaced);
-        assert_eq!(index.generation, generation + 2);
+        assert!(![generation, replaced].contains(&index.generation));
         // Back to the queue (its render stopped): no frames at all.
         let queued = answer(FilmStatus::Queued, "", 0, 0, None);
         assert_eq!(index.merge(&queued), Merged::Replaced);
         assert_eq!(index.ready(), 0);
+    }
+
+    #[test]
+    fn a_film_may_start_where_enough_of_it_is_ready() {
+        let film = |answer: &TvFilm| {
+            FilmSource::new(
+                FilmIndex::new(answer).expect("first"),
+                Arc::new(|_, _, _| Ok(Vec::new())),
+            )
+        };
+        let queued = film(&answer(FilmStatus::Queued, "", 0, 0, None));
+        assert!(!queued.may_start(0.0));
+        // Ten seconds are there, from a render three times real time.
+        let rendering = film(&answer(FilmStatus::Rendering, "r1", 0, 600, Some(6000)));
+        assert!(rendering.may_start(5.0));
+        assert!(!rendering.may_start(9.0));
+        let ready = film(&answer(FilmStatus::Ready, "r1", 0, 6000, Some(6000)));
+        assert!(ready.may_start(99.0));
+        // Two films of one song are told apart: with lyrics, and without.
+        assert_ne!(rendering.index().generation, ready.index().generation);
     }
 
     #[test]

@@ -5,6 +5,7 @@
   "width": 640,
   "height": 360,
   "keyframeEvery": 60,
+  "lyrics": true,
   "status": "Queued",
   "render": "",
   "frames": null,
@@ -12,5 +13,5 @@
   "renderFps": null,
   "offsetsFrom": 0,
   "offsets": [],
-  "streamPath": "/tv/film.h264?videoId=iGafqQemNUw&engine=2c2fba51b74e&render="
+  "streamPath": "/tv/film.h264?videoId=iGafqQemNUw&engine=2c2fba51b74e&script=0f3a9c21&render="
 }

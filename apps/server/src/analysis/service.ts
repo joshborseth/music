@@ -26,6 +26,7 @@ import {
   makeFailureMemory,
   tryCache,
 } from '../background.ts'
+import { commitWithoutWaiting } from '../sqlite.ts'
 import { ANALYZER_VERSION } from './analyze.ts'
 import { type DecodeError, decodeAudio, measureLoudness } from './decode.ts'
 import { type Loudness } from './loudness.ts'
@@ -123,7 +124,7 @@ export const makeAnalysisCache = (
   db: Database,
   version: number = ANALYZER_VERSION,
 ): AnalysisCache => {
-  db.run('PRAGMA journal_mode = WAL')
+  commitWithoutWaiting(db, 'Cache')
   const schemaVersion = Option.match(
     decodeVersionRow(db.query('PRAGMA user_version').get()),
     { onNone: () => 0, onSome: row => row.user_version },

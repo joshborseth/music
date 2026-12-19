@@ -40,6 +40,7 @@ const analysisPath = flag('analysis') ?? fail('needs --analysis')
 for (const file of [
   pcm,
   analysisPath,
+  flag('script') ?? fail('needs --script'),
   flag('cover'),
   flag('depth'),
   flag('montage'),

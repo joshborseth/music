@@ -16,6 +16,7 @@ import {
 
 import { LyricLine, type Song, type SongDetails } from '@music/shared'
 
+import { commitWithoutWaiting } from '../sqlite.ts'
 import { tidyLines } from './lrc.ts'
 import {
   type LrclibError,
@@ -81,7 +82,7 @@ export interface LyricsCache {
 }
 
 export const makeLyricsCache = (db: Database): LyricsCache => {
-  db.run('PRAGMA journal_mode = WAL')
+  commitWithoutWaiting(db, 'Cache')
   const version = Option.match(
     decodeVersionRow(db.query('PRAGMA user_version').get()),
     { onNone: () => 0, onSome: row => row.user_version },

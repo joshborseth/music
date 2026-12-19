@@ -71,7 +71,12 @@ const LibrariesShared = LibrariesLive.pipe(
  * and its film for the TV's visuals: shared by the RPCs and playback.
  */
 const AudioLive = PrefetcherLive.pipe(
-  Layer.provideMerge(SongFilmLive.pipe(Layer.provide(YouTubeMusicLive))),
+  Layer.provideMerge(
+    SongFilmLive.pipe(
+      Layer.provide(YouTubeMusicLive),
+      Layer.provide(LyricsLive),
+    ),
+  ),
   Layer.provideMerge(SongMontageLive.pipe(Layer.provide(YouTubeMusicLive))),
   Layer.provideMerge(SongAnalysisLive),
   Layer.provideMerge(CoverDepthLive),

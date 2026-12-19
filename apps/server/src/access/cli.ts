@@ -3,6 +3,7 @@ import { Effect, Option } from 'effect'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+import { commitWithoutWaiting } from '../sqlite.ts'
 import { INVITE_DAYS, MACHINE_INVITER, makeAccounts } from './accounts.ts'
 
 /*
@@ -33,7 +34,7 @@ const date = (time: number) => new Date(time).toISOString().slice(0, 16)
 
 const [command, ...flags] = process.argv.slice(2)
 const db = new Database(file, { create: true })
-db.run('PRAGMA journal_mode = WAL')
+commitWithoutWaiting(db, 'Kept')
 
 const program = Effect.gen(function* () {
   // NOTE: invites and the account list need no session secret.

@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -27,6 +28,7 @@ import {
   shellQuote,
 } from './render.ts'
 import { FilmRoutes } from './routes.ts'
+import { bareScript, filmScripts } from './script.ts'
 import {
   type CachedFilm,
   FilmQueue,
@@ -54,6 +56,7 @@ const settings: FilmSettings = {
   keyframeEvery: 60,
   quality: 'film',
   renderGpu: 1,
+  urgentGpu: 0,
   encoder: 'nvenc',
   encodeGpu: 0,
   cq: 20,
@@ -192,6 +195,7 @@ describe('the render pipeline', () => {
     const files = {
       pcm: '/w/song.pcm',
       analysis: '/w/analysis.json',
+      script: '/w/script.json',
       cover: Option.some('/w/cover.jpg'),
       depth: Option.none(),
       montage: Option.some({ atlas: '/m/a.jpg', meta: '/w/montage.json' }),
@@ -201,6 +205,8 @@ describe('the render pipeline', () => {
       '/w/song.pcm',
       '--analysis',
       '/w/analysis.json',
+      '--script',
+      '/w/script.json',
       '--cover',
       '/w/cover.jpg',
       '--montage',
@@ -243,6 +249,34 @@ describe('the render pipeline', () => {
   })
 })
 
+// THE SCRIPT
+
+describe('what a film is told', () => {
+  test('carries the lyrics its font can draw, keyed by them', () => {
+    const lines = [line(1, 'Café — Москва'), line(4, '')]
+    const { withLyrics, bare } = filmScripts(lines)
+    expect(withLyrics.hasLyrics).toBe(true)
+    expect(withLyrics.key).toMatch(/^[0-9a-f]{8}$/)
+    expect(JSON.parse(withLyrics.json)).toEqual({ lines })
+    expect(bare).toEqual(bareScript)
+    expect(filmScripts([line(2, 'Café — Москва')]).withLyrics.key).not.toBe(
+      withLyrics.key,
+    )
+  })
+
+  test('draws no words it would leave half out', () => {
+    // The TV's own subtitles show these instead.
+    for (const lines of [
+      [line(1, 'Oh yeah'), line(2, '사랑해')],
+      [line(1, '恋をした')],
+      [line(1, '♪')],
+      [],
+    ]) {
+      expect(filmScripts(lines).withLyrics).toBe(bareScript)
+    }
+  })
+})
+
 // THE CACHE
 
 describe('the film cache', () => {
@@ -265,13 +299,21 @@ describe('the film cache', () => {
   })
 
   test('names its files', () => {
-    expect(filmFileOf('dQw4w9WgXcQ.0123456789ab.json')).toEqual({
+    expect(filmFileOf('dQw4w9WgXcQ.0123456789ab.01234567.json')).toEqual({
       kind: 'Film',
       videoId: 'dQw4w9WgXcQ',
       engine: '0123456789ab',
+      script: '01234567',
       part: 'json',
     })
-    expect(filmFileOf('dQw4w9WgXcQ.0123456789ab.h264')?.kind).toBe('Film')
+    // One from before films had scripts, so it can be cleared.
+    expect(filmFileOf('dQw4w9WgXcQ.0123456789ab.h264')).toEqual({
+      kind: 'Film',
+      videoId: 'dQw4w9WgXcQ',
+      engine: '0123456789ab',
+      script: '',
+      part: 'h264',
+    })
     expect(filmFileOf('dQw4w9WgXcQ.0123456789ab.json.part')).toEqual({
       kind: 'Partial',
     })
@@ -285,7 +327,7 @@ describe('the film cache', () => {
       engine: string,
       size: number,
       usedAt: number,
-    ): CachedFilm => ({ videoId, engine, size, usedAt })
+    ): CachedFilm => ({ videoId, engine, script: '01234567', size, usedAt })
     const cached = [
       film('new', 'aaaaaaaaaaaa', 40, 30),
       film('old', 'aaaaaaaaaaaa', 40, 10),
@@ -376,6 +418,15 @@ describe('the render queue', () => {
 
 const SONG = 'songAAAAAAA'
 const OTHER = 'songBBBBBBB'
+/** The one song here with lyrics. */
+const SUNG = 'songSUNGSUN'
+const line = (startSeconds: number, text: string) => ({
+  startSeconds,
+  text,
+  words: [],
+})
+const BARE = bareScript.key
+const SUNG_LINES = [line(0.5, 'Sing it'), line(1.5, 'loud')]
 const small = {
   ...settings,
   width: 160,
@@ -393,8 +444,9 @@ const setUp = (name: string, seconds: number) => {
   const ffmpeg = join(dir, 'ffmpeg.sh')
   writeFileSync(ffmpeg, `#!/bin/sh\necho $$ > '${pids}'\nexec ffmpeg "$@"\n`)
   chmodSync(ffmpeg, 0o755)
-  const prepare: PrepareFilm = (_song, workDir) =>
+  const prepare: PrepareFilm = (_song, script, workDir) =>
     Effect.sync(() => {
+      writeFileSync(join(workDir, 'script.json'), script.json)
       writeFileSync(join(workDir, 'song.pcm'), new Uint8Array(400))
       writeFileSync(
         join(workDir, 'analysis.json'),
@@ -403,6 +455,7 @@ const setUp = (name: string, seconds: number) => {
       return {
         pcm: join(workDir, 'song.pcm'),
         analysis: join(workDir, 'analysis.json'),
+        script: join(workDir, 'script.json'),
         cover: Option.none(),
         depth: Option.none(),
         montage: Option.none(),
@@ -410,14 +463,18 @@ const setUp = (name: string, seconds: number) => {
     })
   const directory = join(dir, 'films')
   mkdirSync(directory, { recursive: true })
+  const workDirectory = join(dir, 'work')
   const runtime = ManagedRuntime.make(
     Layer.effect(SongFilm)(
       makeSongFilm({
         directory,
+        workDirectory,
         maxBytes: 1024 * 1024 * 1024,
         tools: { renderer: FAKE_RENDERER, ffmpeg },
         settings: small,
         engine: 'abcdefabcdef',
+        direct: videoId =>
+          Effect.succeed(filmScripts(videoId === SUNG ? SUNG_LINES : [])),
         prepare,
       }),
     ).pipe(Layer.provide(BunServices.layer)),
@@ -448,12 +505,31 @@ const setUp = (name: string, seconds: number) => {
   }
   const get = (path: string, headers: Record<string, string> = {}) =>
     handler(new Request(`http://tv${path}`, { headers }))
-  const film = async (videoId: string, from = 0) => {
-    const response = await get(`/tv/film?videoId=${videoId}&from=${from}`)
+  const film = async (videoId: string, from = 0, lyrics = false) => {
+    const response = await get(
+      `/tv/film?videoId=${videoId}&from=${from}${lyrics ? '&lyrics=true' : ''}`,
+    )
     expect(response.status).toBe(200)
     return Schema.decodeUnknownSync(Tv.TvFilm)(await response.json())
   }
-  return { dir, directory, pids, get, film, plan, dispose }
+  /** Waits for the films made so far to be on the disk. */
+  const saved = () =>
+    waitFor(() =>
+      Promise.resolve(
+        readdirSync(workDirectory).length === 0 ? true : undefined,
+      ),
+    )
+  return {
+    dir,
+    directory,
+    workDirectory,
+    saved,
+    pids,
+    get,
+    film,
+    plan,
+    dispose,
+  }
 }
 
 const waitFor = async <A>(
@@ -483,7 +559,7 @@ const pidIn = (file: string) => Number(readFileSync(file, 'utf8').trim())
 describe('films with a fake renderer', () => {
   test('a film asked for is queued, rendered, and served whole', async () => {
     delete process.env['FAKE_FILM_FRAME_MS']
-    const { film, get, directory, dispose } = setUp('whole', 3)
+    const { film, get, directory, saved, dispose } = setUp('whole', 3)
     try {
       const first = await film(SONG)
       expect(first.status === 'Queued' || first.status === 'Rendering').toBe(
@@ -501,7 +577,7 @@ describe('films with a fake renderer', () => {
       expect(ready.keyframeEvery).toBe(10)
       expect(ready.engine).toBe('abcdefabcdef')
       expect(ready.streamPath).toBe(
-        `/tv/film.h264?videoId=${SONG}&engine=abcdefabcdef&render=${ready.render}`,
+        `/tv/film.h264?videoId=${SONG}&engine=abcdefabcdef&script=${BARE}&render=${ready.render}`,
       )
 
       const whole = await get(ready.streamPath)
@@ -541,22 +617,71 @@ describe('films with a fake renderer', () => {
       expect(
         (
           await get(
-            `/tv/film.h264?videoId=${SONG}&engine=abcdefabcdef&render=x`,
+            ready.streamPath.replace(`render=${ready.render}`, 'render=x'),
           )
         ).status,
       ).toBe(404)
       expect(
-        (await get(`/tv/film.h264?videoId=${SONG}&engine=000000000000`)).status,
+        (await get(ready.streamPath.replace('abcdefabcdef', '000000000000')))
+          .status,
       ).toBe(404)
-      // Nothing left behind but the film.
-      expect(readdirSync(join(directory, 'work'))).toEqual([])
+      // Nothing left behind but the film, once it is saved.
+      await saved()
       expect(readdirSync(directory).sort()).toEqual([
-        `${SONG}.abcdefabcdef.h264`,
-        `${SONG}.abcdefabcdef.json`,
-        'work',
+        `${SONG}.abcdefabcdef.${BARE}.h264`,
+        `${SONG}.abcdefabcdef.${BARE}.json`,
       ])
     } finally {
       await dispose()
+    }
+  }, 60_000)
+
+  test('a song has a film with its lyrics, and one without', async () => {
+    const { film, get, directory, dispose } = setUp('lyrics', 1)
+    const ready = (videoId: string, lyrics: boolean) =>
+      waitFor(async () => {
+        const answer = await film(videoId, 0, lyrics)
+        return answer.status === 'Ready' ? answer : undefined
+      })
+    try {
+      const sung = await ready(SUNG, true)
+      expect(sung.lyrics).toBe(true)
+      const bare = await ready(SUNG, false)
+      expect(bare.lyrics).toBe(false)
+      expect(bare.streamPath).not.toBe(sung.streamPath)
+      // Both stay: turning lyrics off and on again renders nothing.
+      expect((await film(SUNG, 0, true)).status).toBe('Ready')
+      expect((await get(sung.streamPath)).status).toBe(200)
+      expect((await get(bare.streamPath)).status).toBe(200)
+      // A song without lyrics has one film, however it is asked for.
+      const other = await ready(OTHER, true)
+      expect(other.lyrics).toBe(false)
+      expect((await film(OTHER, 0, false)).streamPath).toBe(other.streamPath)
+      expect((await film(OTHER, 0, false)).status).toBe('Ready')
+    } finally {
+      await dispose()
+    }
+    // The songs up next are made the way the TV last asked.
+    rmSync(directory, { recursive: true })
+    const again = setUp('lyrics', 1)
+    try {
+      await again.film(OTHER, 0, false)
+      await again.plan('Queue:home', [SUNG])
+      await waitFor(async () =>
+        existsSync(join(directory, `${SUNG}.abcdefabcdef.${BARE}.json`))
+          ? true
+          : undefined,
+      )
+      await again.film(OTHER, 0, true)
+      await again.plan('Queue:home', [SUNG])
+      const sungKey = filmScripts(SUNG_LINES).withLyrics.key
+      await waitFor(async () =>
+        existsSync(join(directory, `${SUNG}.abcdefabcdef.${sungKey}.json`))
+          ? true
+          : undefined,
+      )
+    } finally {
+      await again.dispose()
     }
   }, 60_000)
 
@@ -645,9 +770,9 @@ describe('films with a fake renderer', () => {
         (await film(THIRD)).status === 'Rendering' ? true : undefined,
       )
       expect((await film(OTHER)).status).toBe('Queued')
-      expect(existsSync(join(directory, `${OTHER}.abcdefabcdef.h264`))).toBe(
-        false,
-      )
+      expect(
+        existsSync(join(directory, `${OTHER}.abcdefabcdef.${BARE}.h264`)),
+      ).toBe(false)
       // Closing the service mid-render leaves no process behind either.
       await waitFor(async () => (existsSync(rendererPid) ? true : undefined))
       const third = pidIn(rendererPid)
@@ -676,7 +801,7 @@ describe('films with a fake renderer', () => {
       expect(failed).toContain('music-film exited 1')
       await Bun.sleep(200)
       expect((await get(`/tv/film?videoId=${SONG}`)).status).toBe(404)
-      expect(readdirSync(directory).filter(name => name !== 'work')).toEqual([])
+      expect(readdirSync(directory)).toEqual([])
     } finally {
       delete process.env['FAKE_FILM_FAIL_AT']
       await dispose()
@@ -684,31 +809,62 @@ describe('films with a fake renderer', () => {
   }, 60_000)
 
   test('starts by clearing other engines and unfinished streams, and keeps its own', async () => {
-    const { directory, film, dispose: first } = setUp('startup', 2)
+    const {
+      directory,
+      workDirectory,
+      saved,
+      film,
+      dispose: first,
+    } = setUp('startup', 2)
     let ready: Tv.TvFilm
     try {
       ready = await waitFor(async () => {
         const answer = await film(SONG)
         return answer.status === 'Ready' ? answer : undefined
       })
+      await saved()
     } finally {
       await first()
     }
     writeFileSync(join(directory, `${OTHER}.000000000000.json`), '{}')
     writeFileSync(join(directory, `${OTHER}.000000000000.h264`), 'x')
-    writeFileSync(join(directory, `${OTHER}.abcdefabcdef.h264`), 'cut off')
-    mkdirSync(join(directory, 'work', 'left-over'), { recursive: true })
+    writeFileSync(
+      join(directory, `${OTHER}.abcdefabcdef.${BARE}.h264`),
+      'cut off',
+    )
+    // This engine's, but from before films had scripts.
+    writeFileSync(join(directory, `${OTHER}.111111111111.h264`), 'x')
+    mkdirSync(join(workDirectory, 'left-over'), { recursive: true })
     const again = setUp('startup', 2)
     try {
       const kept = await again.film(SONG)
       expect(kept.status).toBe('Ready')
       expect(kept.render).toBe(ready.render)
       expect(readdirSync(directory).sort()).toEqual([
-        `${SONG}.abcdefabcdef.h264`,
-        `${SONG}.abcdefabcdef.json`,
-        'work',
+        `${SONG}.abcdefabcdef.${BARE}.h264`,
+        `${SONG}.abcdefabcdef.${BARE}.json`,
       ])
-      expect(readdirSync(join(directory, 'work'))).toEqual([])
+      expect(readdirSync(workDirectory)).toEqual([])
+    } finally {
+      await again.dispose()
+    }
+  }, 60_000)
+
+  test('drops a film that a power cut left short of its index', async () => {
+    const { directory, saved, film, dispose: first } = setUp('cut-short', 2)
+    try {
+      await waitFor(async () =>
+        (await film(SONG)).status === 'Ready' ? true : undefined,
+      )
+      await saved()
+    } finally {
+      await first()
+    }
+    const stream = join(directory, `${SONG}.abcdefabcdef.${BARE}.h264`)
+    truncateSync(stream, 100)
+    const again = setUp('cut-short', 2)
+    try {
+      expect((await again.film(SONG)).status).not.toBe('Ready')
     } finally {
       await again.dispose()
     }

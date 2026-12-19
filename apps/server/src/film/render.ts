@@ -29,8 +29,10 @@ export interface FilmSettings {
   readonly keyframeEvery: number
   /** `music-film --quality`. */
   readonly quality: string
-  /** The GPU `music-film` draws on (`--gpu`). */
+  /** The GPU `music-film` draws on (`--gpu`), for songs up next. */
   readonly renderGpu: number
+  /** The one it draws on for a song someone waits for: the fastest. */
+  readonly urgentGpu: number
   /** The encoder: NVENC on `encodeGpu`, or libx264 on the CPU. */
   readonly encoder: 'nvenc' | 'x264'
   /** The GPU NVENC runs on, as `nvidia-smi` numbers them. */
@@ -52,6 +54,8 @@ export interface FilmInputFiles {
   readonly pcm: string
   /** The song's analysis, as `/tv/analysis` serves it. */
   readonly analysis: string
+  /** What the film is told beyond them (`script.ts`). */
+  readonly script: string
   readonly cover: Option.Option<string>
   readonly depth: Option.Option<string>
   readonly montage: Option.Option<{
@@ -96,6 +100,8 @@ export const rendererArgs = (
   files.pcm,
   '--analysis',
   files.analysis,
+  '--script',
+  files.script,
   ...Option.match(files.cover, {
     onNone: () => [],
     onSome: cover => ['--cover', cover],
@@ -378,7 +384,6 @@ export const renderFilm = (options: {
         `the render exited ${exitCode}: ${log.join(' | ').slice(-800)}`,
       )
     }
-    yield* file.sync
     indexer.finish()
     const frames = indexer.frames
     if (frames.length === 0) {

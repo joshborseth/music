@@ -1,6 +1,8 @@
 import { Database } from 'bun:sqlite'
 import { Array, Option, Schema } from 'effect'
 
+import { commitWithoutWaiting } from '../sqlite.ts'
+
 /*
  * Covers' depth maps, as the PNGs the TV gets, kept in a SQLite file by
  * artwork URL. Songs from one album share a cover, so most songs find
@@ -53,7 +55,7 @@ export const makeDepthCache = (
   capBytes: number = DEFAULT_CAP_BYTES,
   version: number = DEPTH_VERSION,
 ): DepthCache => {
-  db.run('PRAGMA journal_mode = WAL')
+  commitWithoutWaiting(db, 'Cache')
   const schemaVersion = Option.match(
     decodeVersionRow(db.query('PRAGMA user_version').get()),
     { onNone: () => 0, onSome: row => row.user_version },

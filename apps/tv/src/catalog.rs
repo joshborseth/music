@@ -180,8 +180,9 @@ pub enum FilmStatus {
 /// `n / fps` seconds, an IDR every `keyframe_every` frames. `offsets` has
 /// where frames `offsets_from` to `ready_frames - 1` start in the stream,
 /// then where the last of them ends; empty past `ready_frames`. A new
-/// `engine` or `render` is a different stream. Mirrors `Tv.TvFilm`; the
-/// player is `visuals/film.rs`.
+/// `engine` or `render` is a different stream. With `lyrics`, the song's
+/// lyrics are drawn into it, so the app shows none over it. Mirrors
+/// `Tv.TvFilm`; the player is `visuals/film.rs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TvFilm {
@@ -193,6 +194,8 @@ pub struct TvFilm {
     pub width: u32,
     pub height: u32,
     pub keyframe_every: u32,
+    #[serde(default)]
+    pub lyrics: bool,
     /// How many frames the film will have; null until its render starts.
     pub frames: Option<u64>,
     pub ready_frames: u64,
@@ -688,14 +691,20 @@ impl Client {
             .ok_or(DepthMissing::Never)
     }
 
-    /// The song's film, its index from frame `from` on; `None` when no
-    /// film is coming for it (404: films are off, or its render failed).
-    /// Asking for a song with no film queues it on the server.
-    pub async fn film(&self, video_id: &str, from: u64) -> Result<Option<TvFilm>, String> {
+    /// The song's film, with its `lyrics` drawn into it or without, its
+    /// index from frame `from` on; `None` when no film is coming for it
+    /// (404: films are off, or its render failed). Asking for a song with no
+    /// film queues it on the server.
+    pub async fn film(
+        &self,
+        video_id: &str,
+        from: u64,
+        lyrics: bool,
+    ) -> Result<Option<TvFilm>, String> {
         let response = self
             .http
             .get(format!(
-                "{}/tv/film?videoId={}&from={from}",
+                "{}/tv/film?videoId={}&from={from}&lyrics={lyrics}",
                 self.server,
                 crate::view::percent_encode(video_id)
             ))
@@ -937,6 +946,7 @@ mod tests {
         assert_eq!(rendering.status, FilmStatus::Rendering);
         assert_eq!(rendering.fps, 60);
         assert_eq!(rendering.keyframe_every, 60);
+        assert!(rendering.lyrics);
         assert_eq!(rendering.frames, Some(600));
         assert_eq!(rendering.ready_frames, 150);
         assert_eq!(rendering.render_fps, Some(441.2));
@@ -949,6 +959,7 @@ mod tests {
 
         let ready: TvFilm = fixture("film-ready.json");
         assert_eq!(ready.status, FilmStatus::Ready);
+        assert!(!ready.lyrics);
         assert_eq!(ready.ready_frames, 600);
         assert_eq!(ready.frames, Some(600));
         assert!(
