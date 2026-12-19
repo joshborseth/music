@@ -9,7 +9,7 @@
 //! handful of NDK calls are declared here rather than through a crate.
 
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use jni::refs::Global;
 use jni::{EnvUnowned, NativeMethod, jni_sig, jni_str};
 
 use super::{
-    FETCH_TRIES, FilmClock, FilmFrames, FilmSource, Pacer, Schedule, Slots, WAITING, frame_of,
+    FETCH_TRIES, FilmClock, FilmFrames, FilmSource, Pacer, READ_AHEAD, Schedule, Slots, WAITING, frame_of,
     ideal_frame, micros_of, next_read, split_frames,
 };
 use crate::android_jni::{new_app_object, with_context};
@@ -520,6 +520,10 @@ struct Run {
     showing: Option<usize>,
     /// Refreshes in a row whose frame was the one due.
     steady: u32,
+    /// The frames read so far, up to this one.
+    read: Arc<AtomicUsize>,
+    /// It has been in step before.
+    opened: bool,
 }
 
 impl Run {
@@ -538,13 +542,17 @@ impl Run {
             due: None,
             showing: None,
             steady: 0,
+            read: Arc::default(),
+            opened: false,
         }
     }
 
-    /// A refresh has the frame due.
-    fn steady(&mut self, shared: &Shared) {
+    /// A refresh has the frame due, `target`.
+    fn steady(&mut self, shared: &Shared, target: usize) {
         self.steady = self.steady.saturating_add(1);
-        if self.steady >= STEADY {
+        let enough = self.schedule.clamp(target + READ_AHEAD);
+        self.opened |= self.read.load(Ordering::Relaxed) > enough;
+        if self.steady >= STEADY && self.opened {
             *lock(&shared.stepped) = Some(Instant::now());
             shared.in_step.store(self.order, Ordering::Relaxed);
         }
@@ -708,9 +716,15 @@ fn turn(
         let (at, target) = match run.due {
             Some((at, target)) if Slots::in_time(at, refresh, period) => (at, target),
             late => {
-                if late.is_some() {
-                    // Its frame wasn't decoded in time: the last one stays.
-                    lock(&shared.frames).missed += 1;
+                if let Some((_, frame)) = late {
+                    // Its frame wasn't there in time: the last one stays.
+                    let mut frames = lock(&shared.frames);
+                    if run.schedule.has_fed(frame) {
+                        frames.undecoded += 1;
+                    } else {
+                        frames.unread += 1;
+                    }
+                    drop(frames);
                     run.steady = 0;
                     run.due = None;
                 }
@@ -718,7 +732,7 @@ fn turn(
                     break;
                 };
                 if refreshes > 1 {
-                    lock(&shared.frames).missed += refreshes - 1;
+                    lock(&shared.frames).overslept += refreshes - 1;
                 }
                 // Where the song will be when that refresh is on the screen.
                 let ahead = (Slots::on_screen(at, period) - now_nanos()) as f64 / 1e9;
@@ -745,7 +759,9 @@ fn turn(
             let from = run.schedule.seek(target);
             let this = starts.fetch_add(1, Ordering::Relaxed) + 1;
             run.stamped_from = this as i64 * RUN_MICROS;
-            spawn_fetcher(run.order, &run.film, from, this, starts, sender, shared);
+            // Its own count: an earlier run's fetcher may still be reading.
+            run.read = Arc::default();
+            spawn_fetcher(run, from, this, starts, sender, shared);
             run.showing = None;
             run.steady = 0;
         }
@@ -757,7 +773,7 @@ fn turn(
                 lock(&shared.frames).repeated += 1;
             }
             run.due = None;
-            run.steady(shared);
+            run.steady(shared, target);
             continue;
         }
         // Drop what comes before it, and show it if it is decoded.
@@ -798,7 +814,7 @@ fn turn(
                 run.schedule.showed(frame);
                 run.showing = Some(frame);
                 run.due = None;
-                run.steady(shared);
+                run.steady(shared, target);
             }
             // Decoded past it (the target went back a little): hold still.
             Some(_) => run.due = None,
@@ -861,15 +877,16 @@ fn next_packet(packets: &Receiver<Packet>, run: u64, frame: usize) -> Option<Pac
 /// index stale, so the UI asks for it again), or after failing
 /// `FETCH_TRIES` times in a row (the player then fails).
 fn spawn_fetcher(
-    order: u64,
-    film: &Film,
+    playing: &Run,
     from: usize,
     this_run: u64,
     run: &Arc<AtomicU64>,
     sender: &SyncSender<Packet>,
     shared: &Arc<Shared>,
 ) {
-    let film = film.clone();
+    let order = playing.order;
+    let film = playing.film.clone();
+    let read_to = playing.read.clone();
     let source = film.source.clone();
     let run = run.clone();
     let sender = sender.clone();
@@ -881,7 +898,7 @@ fn spawn_fetcher(
             let current =
                 || run.load(Ordering::Relaxed) == this_run && !shared.stop.load(Ordering::Relaxed);
             let mut next = from;
-            let mut first = true;
+            let mut reads = 0u32;
             let mut failures = 0u32;
             while current() {
                 // What to read, from the index as it is now.
@@ -893,7 +910,7 @@ fn spawn_fetcher(
                     if index.frames.is_some_and(|frames| next >= frames) {
                         return;
                     }
-                    next_read(next, index.ready(), first, film.key_every).map(|end| {
+                    next_read(next, index.ready(), reads, film.key_every).map(|end| {
                         (
                             end,
                             index.stream_path.clone(),
@@ -909,7 +926,8 @@ fn spawn_fetcher(
                 match (source.fetch)(&path, start, stop) {
                     Ok(bytes) => {
                         failures = 0;
-                        first = false;
+                        reads += 1;
+                        read_to.store(end, Ordering::Relaxed);
                         let frames = split_frames(&offsets, 0, end - next, &bytes);
                         for (frame, bytes) in (next..end).zip(frames) {
                             if !current()

@@ -86,6 +86,9 @@ pub(super) const AHEAD: usize = 12;
 /// 3.5 MB at the server's 14 Mbit/s cap. The first read after a seek is one
 /// keyframe's worth (`keyframe_every`), so a start waits for less.
 pub(super) const BATCH: usize = 120;
+/// A film takes over with this many frames read past the one due: shown on
+/// its first second alone, it froze until the next one came.
+pub(super) const READ_AHEAD: usize = 60;
 /// Frames that wait between the fetcher and the decoder: eight seconds at
 /// 60 fps. The server's disk has gone two seconds without an answer, and
 /// this is what plays on meanwhile.
@@ -389,6 +392,11 @@ impl Schedule {
         (self.started && self.fed < self.frames && self.fed <= target + AHEAD).then_some(self.fed)
     }
 
+    /// Whether the decoder has been given `frame`.
+    pub(super) fn has_fed(&self, frame: usize) -> bool {
+        self.fed > frame
+    }
+
     pub(super) fn fed(&mut self) {
         self.fed += 1;
     }
@@ -421,10 +429,11 @@ pub(super) fn split_frames(offsets: &[u64], from: usize, to: usize, bytes: &[u8]
 }
 
 /// The frames the next read takes, `from` up to the end: a batch (one
-/// keyframe's worth first after a seek), never past the ready frames.
-/// `None` while the frame `from` isn't rendered yet.
-pub(super) fn next_read(from: usize, ready: usize, first: bool, key_every: usize) -> Option<usize> {
-    let batch = if first {
+/// keyframe's worth for the first two reads after a seek, `reads` so far),
+/// never past the ready frames. `None` while the frame `from` isn't
+/// rendered yet.
+pub(super) fn next_read(from: usize, ready: usize, reads: u32, key_every: usize) -> Option<usize> {
+    let batch = if reads < 2 {
         key_every.clamp(1, BATCH)
     } else {
         BATCH
@@ -589,8 +598,12 @@ pub struct FilmFrames {
     pub dropped: u32,
     /// Refreshes that kept the last frame on purpose, the film being ahead.
     pub repeated: u32,
-    /// Refreshes whose frame came too late, or that went by unfilled.
-    pub missed: u32,
+    /// Refreshes that went by unfilled, the film's thread asleep.
+    pub overslept: u32,
+    /// Refreshes whose frame was not decoded in time.
+    pub undecoded: u32,
+    /// Refreshes whose frame had not even come from the server.
+    pub unread: u32,
 }
 
 impl FilmFrames {
@@ -598,7 +611,9 @@ impl FilmFrames {
         self.shown += more.shown;
         self.dropped += more.dropped;
         self.repeated += more.repeated;
-        self.missed += more.missed;
+        self.overslept += more.overslept;
+        self.undecoded += more.undecoded;
+        self.unread += more.unread;
     }
 }
 
@@ -676,7 +691,7 @@ impl FilmShow {
             .as_ref()
             .is_none_or(|song| song.entry_id != scene.entry_id)
         {
-            self.new_song(scene.entry_id, now);
+            self.new_song(scene.entry_id, now, lines);
         }
         let source = scene.source.filter(|source| {
             self.failed
@@ -761,6 +776,10 @@ impl FilmShow {
             };
             self.holding = None;
             self.showing = true;
+            // Count what is seen, not how it got going behind the cover.
+            self.frames = FilmFrames::default();
+            self.counted = Some(now);
+            self.told = 0;
             if !song.took_over {
                 song.took_over = true;
                 let after = now - song.started;
@@ -854,23 +873,33 @@ impl FilmShow {
         } else {
             FRAMES_REPORT_EVERY
         };
-        if now - since < every {
-            return;
+        if now - since >= every {
+            self.report(now, lines);
         }
+    }
+
+    /// Say how the frames counted so far went, and count anew.
+    fn report(&mut self, now: Instant, lines: &mut Lines) {
+        let Some(since) = self.counted.replace(now) else {
+            return;
+        };
         let FilmFrames {
             shown,
             dropped,
             repeated,
-            missed,
+            overslept,
+            undecoded,
+            unread,
         } = std::mem::take(&mut self.frames);
-        self.counted = Some(now);
         self.told += 1;
         lines.push((
             log::Level::Info,
             format!(
-                "visuals: film {shown} frames shown in {:.0} s; {missed} refreshes missed, \
-                 {dropped} frames dropped, {repeated} repeated",
-                (now - since).as_secs_f64()
+                "visuals: film {shown} frames shown in {:.0} s; {} refreshes missed ({overslept} \
+                 overslept, {undecoded} not decoded, {unread} not read), {dropped} frames \
+                 dropped, {repeated} repeated",
+                (now - since).as_secs_f64(),
+                overslept + undecoded + unread
             ),
         ));
     }
@@ -888,7 +917,14 @@ impl FilmShow {
         self.frames = FilmFrames::default();
     }
 
-    fn new_song(&mut self, entry_id: &str, now: Instant) {
+    fn new_song(&mut self, entry_id: &str, now: Instant, lines: &mut Lines) {
+        // How the last song's film went, if there was much of it.
+        if self
+            .counted
+            .is_some_and(|since| now - since >= FIRST_FRAMES_REPORT)
+        {
+            self.report(now, lines);
+        }
         // The film showing holds its last frame over the change.
         self.holding = self.showing.then_some(0.0);
         self.failed = None;
@@ -1121,11 +1157,11 @@ mod tests {
     #[test]
     fn reads_only_frames_that_are_rendered() {
         // After a seek, a keyframe's worth first; then two seconds.
-        assert_eq!(next_read(120, 1000, true, 60), Some(180));
-        assert_eq!(next_read(180, 1000, false, 60), Some(300));
+        assert_eq!(next_read(120, 1000, 0, 60), Some(180));
+        assert_eq!(next_read(180, 1000, 2, 60), Some(300));
         // Never past the ready frames, and nothing while there are none.
-        assert_eq!(next_read(900, 950, false, 60), Some(950));
-        assert_eq!(next_read(950, 950, false, 60), None);
+        assert_eq!(next_read(900, 950, 2, 60), Some(950));
+        assert_eq!(next_read(950, 950, 2, 60), None);
     }
 
     fn answer(
