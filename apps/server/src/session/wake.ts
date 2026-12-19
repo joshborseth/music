@@ -11,17 +11,22 @@ import {
 /*
  * Wakes the TV and opens the Joshify app on it through Home Assistant, which
  * is already paired with the TV's built-in Android TV Remote service.
- * `remote.turn_on` with an `activity` turns the TV on and opens that deep
- * link; the TV app registers `music://`.
+ * `remote.turn_on` presses the power key of a TV that is off, and with an
+ * `activity` opens that deep link; the TV app registers `music://`. The two
+ * are asked for apart: a TV that was just turned on opens its home screen
+ * last, over whatever was opened as it woke, and the app closes itself when
+ * it is covered. The power key toggles, and this TV ignores the key that
+ * only wakes, so it is never pressed again until the first press had time
+ * to work.
  *
- * That only works while the TV is on the network. A minute or so after it
- * turns off, this TV (a Skyworth SW-22NA) drops its Wi-Fi, and then nothing
- * sent over the network wakes it: not Wake-on-LAN, not a Cast (mDNS) query,
- * not a connection (tried on 2026-12-18). Home Assistant skips an entity it
- * can't reach and still answers 200, so this asks for the entity's state
- * first and says when the TV is out of reach. `TV_POWER_HA_ENTITY` names
- * something that can turn it on without the network, such as a script that
- * sends the remote's power code from an infrared blaster.
+ * All of it needs the TV on the network. This TV (a Skyworth SW-22NA) stays
+ * on it while it sleeps only with "WOW, Wake on wireless network" on
+ * (Settings > Network & Internet > Wake configs), and even then drops off
+ * for up to half a minute at a time. Home Assistant skips an entity it can't
+ * reach and still answers 200, so this asks for the entity's state first and
+ * says when the TV is out of reach. `TV_POWER_HA_ENTITY` names something
+ * that can turn it on without the network, such as a script that sends the
+ * remote's power code from an infrared blaster.
  */
 
 export class WakeError extends Schema.TaggedError<WakeError>()('WakeError', {
@@ -159,6 +164,13 @@ const POWER_LOOKS = 40
  * remote's power key would turn it straight off again.
  */
 const OFF_LOOKS = 8
+/** How many looks a TV on the network gets to turn on; it takes about 3. */
+const ON_LOOKS = 12
+/**
+ * How long a TV that just turned on gets to open its home screen, which it
+ * does within a second, before the app is opened over it.
+ */
+const SETTLE = '3 seconds'
 
 /**
  * The service that runs a Home Assistant entity once: a button is pressed,
@@ -187,28 +199,39 @@ export const makeTvWaker = (
   const { device, entityId, launchUrl } = settings
   const power = Effect.map(home.stateOf(entityId), powerFromState)
 
-  /** Wait for a TV whose power button was just pressed; whether it came. */
+  /** Wait for a TV whose power button was just pressed to join the network. */
   const waitForTv = Effect.gen(function* () {
     let offLooks = 0
     for (let look = 0; look < POWER_LOOKS; look++) {
       yield* Effect.sleep(POWER_POLL)
       const maybeOn = yield* power
-      if (Option.contains(maybeOn, true)) return true
+      if (Option.contains(maybeOn, true)) return maybeOn
       offLooks = Option.isSome(maybeOn) ? offLooks + 1 : 0
-      if (offLooks >= OFF_LOOKS) return true
+      if (offLooks >= OFF_LOOKS) return maybeOn
     }
-    return false
+    return Option.none<boolean>()
   })
 
-  /** Whether the TV can be reached, after turning it on if need be. */
+  /** Press the power entity, when there is one, for a TV out of reach. */
   const reach = Effect.gen(function* () {
-    if (Option.isSome(yield* power)) return true
-    if (Option.isNone(settings.maybePowerEntityId)) return false
+    if (Option.isNone(settings.maybePowerEntityId)) {
+      return Option.none<boolean>()
+    }
     const powerEntityId = settings.maybePowerEntityId.value
     yield* home.callService(powerService(powerEntityId), {
       entity_id: powerEntityId,
     })
     return yield* waitForTv
+  })
+
+  /** Turn on a TV that is off but on the network; whether it came on. */
+  const turnOn = Effect.gen(function* () {
+    yield* home.callService('remote/turn_on', { entity_id: entityId })
+    for (let look = 0; look < ON_LOOKS; look++) {
+      yield* Effect.sleep(POWER_POLL)
+      if (Option.contains(yield* power, true)) return true
+    }
+    return false
   })
 
   const failed = (deviceId: string, message: string, isUnreachable = false) =>
@@ -224,13 +247,21 @@ export const makeTvWaker = (
       id !== device.id
         ? Effect.fail(failed(id, 'Unknown device'))
         : Effect.gen(function* () {
-            if (!(yield* reach)) {
+            const maybeWasOn = yield* power
+            const maybeOn = Option.isSome(maybeWasOn)
+              ? maybeWasOn
+              : yield* reach
+            if (Option.isNone(maybeOn)) {
               return yield* failed(
                 id,
                 'The TV is asleep and off the network.',
                 true,
               )
             }
+            // Opening the app would press power again, so a TV that did not
+            // come on is left for the next time it is asked.
+            if (!maybeOn.value && !(yield* turnOn)) return
+            if (!Option.contains(maybeWasOn, true)) yield* Effect.sleep(SETTLE)
             yield* home.callService('remote/turn_on', {
               entity_id: entityId,
               activity: launchUrl,
@@ -247,12 +278,17 @@ export const makeTvWaker = (
 const ASK_AGAIN_AFTER = '20 seconds'
 /** How often an unreachable TV is looked for. */
 const REACH_POLL = '2 seconds'
+/**
+ * How many looks an unreachable TV gets before anyone is told: a sleeping TV
+ * drops off the network for up to half a minute and comes back by itself.
+ */
+const LOOKS_BEFORE_TELLING = 12
 
 /**
  * Wake a TV until something stops this: the caller does, once the app
  * connects or time is up. The TV is asked again while the app stays away,
  * which only opens the app when the TV is on. `onUnreachable` runs once when
- * the TV is off the network, and then it is asked as soon as it is back, so
+ * the TV stays off the network, and it is asked as soon as it is back, so
  * turning it on by hand is enough for the music to start.
  */
 export const keepWaking = (options: {
@@ -274,13 +310,17 @@ export const keepWaking = (options: {
         yield* Effect.sleep(ASK_AGAIN_AFTER)
         continue
       }
-      if (!hasTold) {
-        hasTold = true
-        yield* options.onUnreachable
-      }
+      let looks = 0
       while (!(yield* options.isReachable)) {
+        if (!hasTold && looks >= LOOKS_BEFORE_TELLING) {
+          hasTold = true
+          yield* options.onUnreachable
+        }
+        looks += 1
         yield* Effect.sleep(REACH_POLL)
       }
+      // Someone may have just turned it on by hand.
+      yield* Effect.sleep(SETTLE)
     }
   })
 
