@@ -245,6 +245,12 @@ impl AndroidWindowAdapter {
                 self.do_render()?;
             }
             PollEvent::Main(MainEvent::GainedFocus) => {
+                // Patched: Android opens the keyboard for Slint's input view
+                // when the window gets its focus back, with nothing to type in.
+                #[cfg(feature = "native-activity")]
+                self.java_helper
+                    .show_or_hide_soft_input(false)
+                    .unwrap_or_else(|e| print_jni_error(&self.app, e));
                 self.window.dispatch_event_with_result(WindowEvent::WindowActiveChanged(true))?;
             }
             PollEvent::Main(MainEvent::LostFocus) => {

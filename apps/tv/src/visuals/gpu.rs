@@ -47,7 +47,6 @@ use glow::HasContext;
 
 use super::diorama::{self, Camera, Depth, Shatter};
 use super::director::{MONTAGE, SCENES, Shot, Showing, scene_index};
-use super::film::{Picture, Player};
 use super::look::{COVER_SIDE, Cover, Mood, Palette};
 use super::montage::{Cutter, MontageAtlas, MontageShot};
 use super::motion::{Motion, Screen, hash, hit, unit};
@@ -95,16 +94,6 @@ const STEADY_AFTER: u32 = 3;
 /// (`uDepth` on 8, `uMontage` on 9, `particles::STATE_UNIT` and
 /// `STATE2_UNIT`).
 const UNITS: usize = 13;
-/// The unit the film's external texture binds to (`film.glsl`): past the
-/// scenes' units, and only its external target is touched, saved and put
-/// back by `film_frame` itself (querying that binding needs the extension).
-const FILM_UNIT: u32 = UNITS as u32;
-/// `GL_TEXTURE_EXTERNAL_OES` and its binding, for the film.
-const TEXTURE_EXTERNAL: u32 = 0x8D65;
-const TEXTURE_BINDING_EXTERNAL: u32 = 0x8D67;
-/// The extension the film's shader needs.
-const FILM_EXTENSION: &str = "GL_OES_EGL_image_external_essl3";
-
 pub(super) type Gl = glow::Context;
 
 /// A program and its uniforms by name.
@@ -138,6 +127,11 @@ impl Quality {
     }
 }
 
+/// A whole fragment shader: what they all share, then `body`.
+fn fragment_source(body: &str) -> String {
+    format!("#version 300 es\n{COMMON}\n{FRAGMENT}\n{HELPERS}\n#line 1\n{body}")
+}
+
 /// A scene's programs: its full-screen pass (none for a scene of layers
 /// alone, `SceneSpec::shader`) and each of its layers', in order.
 struct ScenePrograms {
@@ -168,7 +162,7 @@ struct Slot {
 
 /// How much of each shade the app's words need shows, 0 to 1: see
 /// `helpers.glsl`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Shade {
     /// The shallow strip along the top bar.
     pub top: f32,
@@ -178,18 +172,62 @@ pub struct Shade {
     pub full_lyrics: f32,
 }
 
-/// How a frame shows the film (`Renderer::film_frame`).
-#[derive(Debug, Clone, Copy)]
-pub(super) struct FilmLook {
-    pub(super) picture: Picture,
-    /// How much it covers the scenes, 0 to 1.
-    pub(super) mix: f32,
-    /// The visuals' own fade in, as `uKeep` is for the scenes.
-    pub(super) fade: f32,
-    pub(super) shade: Shade,
-    /// The screen's size.
-    pub(super) width: u32,
-    pub(super) height: u32,
+/// What the app's window draws while the song's film plays under it
+/// (`film.rs`): nothing but a shade where the words run (`veil.glsl`). On
+/// its own, so a TV that only plays films never compiles the scenes.
+pub(super) struct Veil {
+    program: Program,
+    vao: glow::VertexArray,
+}
+
+impl Veil {
+    pub(super) fn new(gl: &Gl) -> Result<Self, String> {
+        if gl.version().major < 3 {
+            return Err("OpenGL ES 3 is needed".to_owned());
+        }
+        let vertex = format!("#version 300 es\n{FULLSCREEN}");
+        let fragment = fragment_source(include_str!("shaders/veil.glsl"));
+        unsafe {
+            Ok(Self {
+                program: program(gl, &vertex, &fragment)?,
+                vao: gl.create_vertex_array()?,
+            })
+        }
+    }
+
+    /// Clear the window, so the film shows, and shade it for the words.
+    pub(super) fn draw(&self, gl: &Gl, shade: Shade, (width, height): (u32, u32)) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let saved = Saved::save(gl);
+        unsafe {
+            set_pass_state(gl, self.vao);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, saved.framebuffer);
+            gl.viewport(0, 0, width as i32, height as i32);
+            // All of it, so a tiled GPU reads nothing back.
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.depth_mask(true);
+            gl.clear_depth_f32(1.0);
+            gl.stencil_mask(!0);
+            gl.clear_stencil(0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
+            gl.use_program(Some(self.program.program));
+            set_vec2(gl, &self.program, "uRes", width as f32, height as f32);
+            set_f32(gl, &self.program, "uTop", shade.top);
+            set_f32(gl, &self.program, "uSubtitles", shade.subtitles);
+            set_f32(gl, &self.program, "uFullLyrics", shade.full_lyrics);
+            fullscreen(gl);
+        }
+        saved.restore(gl);
+    }
+
+    pub(super) fn delete(self, gl: &Gl) {
+        unsafe {
+            gl.delete_program(self.program.program);
+            gl.delete_vertex_array(self.vao);
+        }
+    }
 }
 
 /// How the renderer draws while the bench runs (`bench.rs`).
@@ -232,9 +270,6 @@ pub struct Renderer {
     /// Which buffers it draws is its own state, not Skia's.
     mosh: glow::Framebuffer,
     present: Program,
-    /// The song's film in place of the scenes (`film.glsl`, `film.rs`),
-    /// when the GPU can sample the video decoder's pictures.
-    film: Option<Program>,
     slots: [Slot; 2],
     /// The finished picture, the scenes' size, before `present` stretches it.
     picture: Target,
@@ -321,9 +356,7 @@ impl Renderer {
 
     unsafe fn build(gl: &Gl, quality: Quality, errors: &mut Vec<String>) -> Option<Self> {
         unsafe {
-            let fragment = |body: &str| {
-                format!("#version 300 es\n{COMMON}\n{FRAGMENT}\n{HELPERS}\n#line 1\n{body}")
-            };
+            let fragment = fragment_source;
             let vertex = format!("#version 300 es\n{FULLSCREEN}");
             // Every program goes through here, so a film's `FILM` reaches
             // them all, the simulations' too.
@@ -409,25 +442,6 @@ impl Renderer {
                 &vertex,
                 &fragment(include_str!("shaders/present.glsl")),
             );
-            // The song's film (`film.rs`) samples the video decoder's
-            // pictures as an external texture, which needs an extension in
-            // the shader. Only the TV plays films.
-            let film = (quality == Quality::Live
-                && gl.supported_extensions().contains(FILM_EXTENSION))
-            .then(|| {
-                compile(
-                    "film.glsl",
-                    &vertex,
-                    &format!(
-                        "#version 300 es\n#extension {FILM_EXTENSION} : require\n\
-                         precision mediump samplerExternalOES;\n\
-                         #define FILM_SAMPLER samplerExternalOES\n\
-                         {COMMON}\n{FRAGMENT}\n{HELPERS}\n#line 1\n{}",
-                        include_str!("shaders/film.glsl")
-                    ),
-                )
-            })
-            .flatten();
             // The shatter reads its shards from a texture this works out;
             // without it, a shatter cuts.
             let shards = compile(
@@ -490,7 +504,6 @@ impl Renderer {
                 bright,
                 blur,
                 present,
-                film,
                 slots,
                 final_pass,
                 changes,
@@ -692,7 +705,7 @@ impl Renderer {
         }
         let saved = Saved::save(gl);
         unsafe {
-            self.set_pass_state(gl);
+            set_pass_state(gl, self.vao);
             if split {
                 let tiny = &self.bloom[1];
                 bind_target(gl, tiny);
@@ -702,26 +715,6 @@ impl Renderer {
             self.present(gl, saved.framebuffer, (width, height));
         }
         saved.restore(gl);
-    }
-
-    /// The state every pass of ours starts from.
-    unsafe fn set_pass_state(&self, gl: &Gl) {
-        unsafe {
-            gl.bind_vertex_array(Some(self.vao));
-            gl.disable(glow::BLEND);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::STENCIL_TEST);
-            gl.disable(glow::CULL_FACE);
-            gl.disable(glow::DITHER);
-            gl.color_mask(true, true, true, true);
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-            for unit in 0..UNITS as u32 {
-                gl.bind_sampler(unit, None);
-            }
-        }
     }
 
     /// The screen: the picture stretched over it, with a fine grain.
@@ -921,7 +914,7 @@ impl Renderer {
             .hear(music, shot.current.scene == DIORAMA && shot.next.is_none());
         let saved = Saved::save(gl);
         unsafe {
-            self.set_pass_state(gl);
+            set_pass_state(gl, self.vao);
 
             // The montage's cut, once a frame, while it may show.
             if self.montage_fits
@@ -1033,129 +1026,6 @@ impl Renderer {
             }
 
             self.present(gl, saved.framebuffer, (width, height));
-        }
-        saved.restore(gl);
-    }
-
-    /// Whether this GPU can show a song's film.
-    pub fn can_draw_film(&self) -> bool {
-        self.film.is_some()
-    }
-
-    /// The film's first part of a frame, before the scenes: take the
-    /// `current` player's newest frame into its texture (every frame, or
-    /// its decoder stalls with nowhere to put the next). Returns the frame
-    /// the texture holds, once it holds one. First, since the texture's
-    /// update flushes the GL commands so far (`updateTexImage`): before
-    /// anything is drawn on the screen, that ends a pass that holds nothing
-    /// worth keeping (`discard_screen`); after, it would end the screen's
-    /// pass midway, and the film drawn over the scenes would read the
-    /// whole screen back in.
-    pub(super) fn film_latch(&mut self, gl: &Gl, current: Option<&mut Player>) -> Option<usize> {
-        let (Some(_), Some(current)) = (&self.film, current) else {
-            return None;
-        };
-        let saved = Saved::save(gl);
-        let latched = unsafe {
-            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
-            let bound = gl.get_parameter_texture(TEXTURE_BINDING_EXTERNAL);
-            // Taking the newest frame binds its texture to this unit's
-            // external target.
-            let latched = current.latch();
-            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
-            gl.bind_texture(TEXTURE_EXTERNAL, bound);
-            latched
-        };
-        saved.restore(gl);
-        latched
-    }
-
-    /// The film's last part of a frame, after the scenes (if they drew):
-    /// draw a film picture over the whole screen (`film.glsl`), over the
-    /// scenes at `look.mix`, or alone.
-    pub(super) fn film_frame(
-        &mut self,
-        gl: &Gl,
-        current: Option<&Player>,
-        leaving: Option<&Player>,
-        look: Option<FilmLook>,
-    ) {
-        let Some(film) = &self.film else {
-            return;
-        };
-        let Some(look) = look else {
-            return;
-        };
-        let saved = Saved::save(gl);
-        unsafe {
-            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
-            let bound = gl.get_parameter_texture(TEXTURE_BINDING_EXTERNAL);
-            let sampler = gl.get_parameter_sampler(glow::SAMPLER_BINDING);
-            gl.bind_sampler(FILM_UNIT, None);
-            let picture = Some(look).and_then(|look| {
-                let player = match look.picture {
-                    Picture::Current => current,
-                    Picture::Leaving => leaving,
-                }?;
-                Some((look, player.texture(), player.transform()?))
-            });
-            if let Some((look, texture, transform)) = picture
-                && look.width > 0
-                && look.height > 0
-            {
-                let (width, height) = (look.width as i32, look.height as i32);
-                gl.bind_vertex_array(Some(self.vao));
-                gl.disable(glow::SCISSOR_TEST);
-                gl.disable(glow::DEPTH_TEST);
-                gl.disable(glow::STENCIL_TEST);
-                gl.disable(glow::CULL_FACE);
-                gl.disable(glow::DITHER);
-                gl.color_mask(true, true, true, true);
-                gl.bind_framebuffer(glow::FRAMEBUFFER, saved.framebuffer);
-                gl.viewport(0, 0, width, height);
-                if look.mix >= 1.0 {
-                    // The film alone: the screen as `draw` leaves it for a
-                    // tiled GPU, cleared so nothing is read back.
-                    self.covered = true;
-                    gl.disable(glow::BLEND);
-                    gl.clear_color(0.0, 0.0, 0.0, 1.0);
-                    gl.depth_mask(true);
-                    gl.clear_depth_f32(1.0);
-                    gl.stencil_mask(!0);
-                    gl.clear_stencil(0);
-                    gl.clear(
-                        glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT,
-                    );
-                } else {
-                    // Over the scenes, keeping the screen's alpha.
-                    gl.enable(glow::BLEND);
-                    gl.blend_equation(glow::FUNC_ADD);
-                    gl.blend_func_separate(
-                        glow::SRC_ALPHA,
-                        glow::ONE_MINUS_SRC_ALPHA,
-                        glow::ZERO,
-                        glow::ONE,
-                    );
-                }
-                gl.use_program(Some(film.program));
-                gl.bind_texture(TEXTURE_EXTERNAL, Some(texture));
-                if let Some(at) = film.uniforms.get("uFilm") {
-                    gl.uniform_1_i32(Some(at), FILM_UNIT as i32);
-                }
-                if let Some(at) = film.uniforms.get("uFilmTransform") {
-                    gl.uniform_matrix_4_f32_slice(Some(at), false, &transform);
-                }
-                set_vec2(gl, film, "uRes", width as f32, height as f32);
-                set_f32(gl, film, "uMix", look.mix.clamp(0.0, 1.0));
-                set_f32(gl, film, "uKeep", look.fade);
-                set_f32(gl, film, "uTop", look.shade.top);
-                set_f32(gl, film, "uSubtitles", look.shade.subtitles);
-                set_f32(gl, film, "uFullLyrics", look.shade.full_lyrics);
-                fullscreen(gl);
-            }
-            gl.active_texture(glow::TEXTURE0 + FILM_UNIT);
-            gl.bind_texture(TEXTURE_EXTERNAL, bound);
-            gl.bind_sampler(FILM_UNIT, sampler);
         }
         saved.restore(gl);
     }
@@ -1875,8 +1745,7 @@ impl Renderer {
                 .flatten()
                 .flat_map(|programs| programs.main.into_iter().chain(programs.layers))
                 .chain(self.relief)
-                .chain([self.bright, self.blur, self.final_pass, self.present])
-                .chain(self.film);
+                .chain([self.bright, self.blur, self.final_pass, self.present]);
             let programs = programs
                 .chain(self.changes.into_iter().flatten())
                 .chain(self.shards);
@@ -2084,6 +1953,26 @@ impl Saved {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, self.unpack_alignment);
             gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, self.unpack_row_length);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, self.pack_alignment);
+        }
+    }
+}
+
+/// The state every pass of ours starts from.
+unsafe fn set_pass_state(gl: &Gl, vao: glow::VertexArray) {
+    unsafe {
+        gl.bind_vertex_array(Some(vao));
+        gl.disable(glow::BLEND);
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::DEPTH_TEST);
+        gl.disable(glow::STENCIL_TEST);
+        gl.disable(glow::CULL_FACE);
+        gl.disable(glow::DITHER);
+        gl.color_mask(true, true, true, true);
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+        for unit in 0..UNITS as u32 {
+            gl.bind_sampler(unit, None);
         }
     }
 }

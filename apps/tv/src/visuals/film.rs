@@ -7,23 +7,23 @@
 //! demuxer. The film is served while it renders: the index grows, and the
 //! UI asks for the new part about once a second (`FilmIndex::merge`). A
 //! fetcher thread reads the stream a couple of seconds at a time with byte
-//! ranges, only frames the index says are ready, and a decoder thread
-//! feeds Android's hardware decoder (`AMediaCodec`, `android.rs`), which
-//! draws into a `SurfaceTexture`: the picture reaches the GPU as an
-//! external texture without a copy (`film.glsl`).
+//! ranges, only frames the index says are ready, for the film's own thread
+//! (`android.rs`), which feeds Android's hardware decoder.
 //!
-//! The UI thread says which frame the next refresh shows (`Pacer`: one
-//! frame a refresh, counted by `Refreshes` from the frames' start times,
-//! against `FilmClock`, the song's clock smoothed through the jumps the
-//! play clock makes as it re-anchors; it drops or repeats a frame only when
-//! that clock drifts away, or the screen's rate differs from the film's),
-//! and hands it over only once this refresh's frame has latched, so the
-//! decoder never releases a frame early. The decoder keeps a few frames
-//! ahead and releases each one when its turn comes (`Schedule`), so a
-//! pause holds the frame and a seek restarts from the keyframe before it.
-//! `FilmShow` decides when the film shows (`Takeover`): live scenes first,
-//! the film once it is in step at the song's position and far enough
-//! ahead of it, and the live scenes again if playback catches the render.
+//! The decoder plays onto a layer of its own under the app's window, which
+//! the TV's video hardware shows without the GPU, the way it shows any
+//! video. The film's thread wakes on each of the screen's refreshes and
+//! fills the ones to come (`Slots`): the frame each shows is the next one
+//! (`Pacer`), as long as `FilmClock`, the song's clock smoothed through
+//! the jumps the play clock makes as it re-anchors, agrees within a frame
+//! or so. `Schedule` says what to feed, so a pause holds the frame and a
+//! seek restarts from the keyframe before it.
+//!
+//! The UI thread only decides what shows (`FilmShow`): the film once it is
+//! in step at the song's position, and until then the cover, still, which
+//! costs the TV nothing. The live scenes draw only for a song no film is
+//! coming for. The window is clear while the film shows, and is drawn again
+//! only when something on it changes.
 //!
 //! Everything but the decoder is here, without Android, so the tests drive
 //! it on the host.
@@ -32,14 +32,15 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::catalog::{FilmStatus, StreamError, TvFilm};
+use crate::view::PlayClock;
 
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
-pub use android::Player;
+pub use android::{Player, prepare};
 
 /// Reads bytes `start` up to `end` of the stream at `path`. Called on the
 /// fetcher thread, so it may block.
@@ -80,56 +81,32 @@ pub(super) const WAITING: usize = 2 * BATCH;
 /// Times in a row a read of the stream may fail before the film gives up.
 pub(super) const FETCH_TRIES: u32 = 5;
 
-/// How far ahead of the song's clock the film's frame is picked, for a
-/// screen refreshing every `period` seconds whose frames take `show_ahead`
-/// to reach it (what `music.rs` reads the live scenes ahead by): the frame
-/// asked for now reaches the texture by the next refresh, and shows
-/// `show_ahead` after that is drawn. A film's frame `n` is the song at
-/// exactly `n / fps` (`offline/`), so this is the film's whole lead; the
-/// frame picked is the nearest, not the one before (`ideal_frame`).
-pub(super) fn film_lead(period: f64, show_ahead: f64) -> f64 {
-    period + show_ahead
+/// The film's frame, fractional, for the song at `seconds`, half a frame
+/// on, so the `Pacer`'s whole frames round to the nearest. A film's frame
+/// `n` is the song at exactly `n / fps` (`offline/`).
+pub(super) fn ideal_frame(seconds: f64, fps: f64) -> f64 {
+    seconds * fps + 0.5
 }
-
-/// The film's frame, fractional, for the song's clock at `seconds`, half a
-/// frame on, so the `Pacer`'s whole frames round to the nearest.
-pub(super) fn ideal_frame(seconds: f64, lead: f64, fps: f64) -> f64 {
-    (seconds + lead) * fps + 0.5
-}
-/// While a film renders, it takes over once this many seconds of it are
-/// ready beyond the song's position...
-const TAKE_OVER_AHEAD: f64 = 10.0;
+/// While a film renders, it starts once this many seconds of it are ready
+/// beyond the song's position...
+const START_SLOW: f64 = 10.0;
 /// ...or this many, if the render runs this many times faster than real time.
-const FAST_AHEAD: f64 = 4.0;
+const START_FAST: f64 = 2.0;
 const FAST_RENDER: f64 = 1.5;
-/// It gives way to the live scenes when playback comes this close to the
-/// render: the fade out still has frames to show.
-const FALL_BACK_AHEAD: f64 = 2.0;
+/// It gives way to the cover when playback comes this close to the render.
+const FALL_BACK_AHEAD: f64 = 0.7;
 /// The player starts this far ahead of the render's reach, so it is in
 /// step by the time the film may show.
-const START_AHEAD: f64 = 2.0;
-/// Seconds the film takes to fade in or out over the live scenes...
-const FILM_FADE: f32 = 0.8;
-/// ...and quickly: at a song's start, or when the film lost its step.
-const QUICK_FADE: f32 = 0.25;
-/// Frames the picture may be from the one due and still count as in step.
-const SYNC_SLACK: usize = 3;
+const PLAYER_AHEAD: f64 = 1.0;
 /// Seconds a showing film may be out of step (a seek: the decoder catches
-/// up from the keyframe) before it gives way to the live scenes. Its last
-/// frame holds meanwhile.
+/// up from the keyframe) before the cover shows instead. Its last frame
+/// holds meanwhile.
 const HOLD_UNSYNCED: f32 = 1.0;
-/// A take-over waits for a bar to start, at most this long; then a beat...
-const BAR_WAIT: f32 = 2.6;
-/// ...then goes anyway.
-const BEAT_WAIT: f32 = 3.5;
-/// A film that can take over within the song's first seconds comes in
-/// quickly instead of on a bar.
-const SONG_START: f64 = 1.5;
 /// At a change of song, the last film's last frame holds this long at most
-/// for the next song's film to come up in step; then the live scenes.
+/// for the next song's film to come up in step; then the cover shows.
 const LEAVING_HOLD: f32 = 1.0;
 /// A jump of more frames than this is a seek, not a drop.
-const SEEK_FRAMES: usize = 30;
+pub(super) const SEEK_FRAMES: usize = 30;
 
 /// A song's film index as the TV knows it: the server's answers to
 /// `/tv/film`, merged. `offsets[n]` is where frame `n` starts, and
@@ -316,25 +293,14 @@ impl IndexView {
         let fast = self
             .render_fps
             .is_some_and(|rate| rate >= FAST_RENDER * f64::from(self.fps));
-        ahead >= TAKE_OVER_AHEAD || (fast && ahead >= FAST_AHEAD)
+        ahead >= START_SLOW || (fast && ahead >= START_FAST)
     }
 
     /// Whether a player is worth starting at `frame`: the film may show
     /// soon.
     pub(super) fn near(&self, frame: usize) -> bool {
-        self.complete || (self.status != FilmStatus::Queued && self.ahead(frame) >= START_AHEAD)
+        self.complete || (self.status != FilmStatus::Queued && self.ahead(frame) >= PLAYER_AHEAD)
     }
-}
-
-/// What to do with a decoded frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Release {
-    /// Its time has come: show it.
-    Show,
-    /// Its time has passed (catching up after a seek): drop it unseen.
-    Drop,
-    /// Its time hasn't come: keep it until it does.
-    Hold,
 }
 
 /// Which frames go to the decoder, and when each decoded one shows.
@@ -407,17 +373,6 @@ impl Schedule {
         self.fed += 1;
     }
 
-    /// What to do with decoded `frame` while the clock is at `target`.
-    pub(super) fn release(&self, frame: usize, target: usize) -> Release {
-        if frame + 1 < target {
-            Release::Drop
-        } else if frame <= target {
-            Release::Show
-        } else {
-            Release::Hold
-        }
-    }
-
     pub(super) fn showed(&mut self, frame: usize) {
         self.shown = Some(frame);
     }
@@ -457,61 +412,50 @@ pub(super) fn next_read(from: usize, ready: usize, first: bool, key_every: usize
     (from < ready).then(|| (from + batch).min(ready))
 }
 
-/// Counts the screen's refreshes from one frame to the next, from when
-/// each frame began on the CPU. Those times jitter by milliseconds against
-/// the screen (the app may draw two frames close together and then wait),
-/// so the count follows a vsync-aligned time that steps a whole refresh at
-/// a time and is pulled gently toward the CPU's: a frame that comes 5 ms
-/// after the last and one 28 ms after are each one refresh, while a frame
-/// that really took two refreshes counts two.
+/// Refreshes filled ahead of the one under way: the film's thread may be
+/// held up this long, less one, before a frame comes late.
+const REFRESHES_AHEAD: i64 = 4;
+/// A gap of more refreshes than this is a stall, not frames to make up.
+const MOST_REFRESHES: i64 = 60;
+
+/// Which of the screen's refreshes have their frame. Each frame is stamped
+/// with a time halfway between two refreshes, so that it shows at the
+/// second of them however the screen's clock trembles, and never shares a
+/// refresh with the next. Times are nanoseconds of the monotonic clock.
 #[derive(Debug, Default, Clone)]
-pub(super) struct Refreshes {
-    at: Option<Instant>,
+pub(super) struct Slots {
+    /// The stamp of the last refresh filled.
+    last: Option<i64>,
 }
 
-/// How much of the gap between the vsync-aligned time and the CPU's is
-/// closed each frame.
-const PHASE_PULL: f64 = 0.1;
-/// A gap longer than this between frames (the app stalled, or the visuals
-/// stopped) starts the count over.
-const STALL: f64 = 0.25;
-
-impl Refreshes {
-    /// Refreshes since the last frame (at least one), for a frame
-    /// beginning `now` on a screen refreshing every `period` seconds.
-    pub(super) fn advance(&mut self, now: Instant, period: f64) -> u32 {
-        let Some(at) = self.at else {
-            self.at = Some(now);
-            return 1;
-        };
-        let elapsed = if now >= at {
-            (now - at).as_secs_f64()
-        } else {
-            -(at - now).as_secs_f64()
-        };
-        if !(-period..=STALL).contains(&elapsed) {
-            self.at = Some(now);
-            return (elapsed / period).round().clamp(1.0, 60.0) as u32;
-        }
-        let refreshes = (elapsed / period).round().max(1.0);
-        let predicted = at + std::time::Duration::from_secs_f64(refreshes * period);
-        // Pull toward the CPU's time, a tenth of the way.
-        let gap = if now >= predicted {
-            (now - predicted).as_secs_f64()
-        } else {
-            -(predicted - now).as_secs_f64()
-        };
-        let pull = gap * PHASE_PULL;
-        self.at = Some(if pull >= 0.0 {
-            predicted + std::time::Duration::from_secs_f64(pull)
-        } else {
-            predicted - std::time::Duration::from_secs_f64(-pull)
+impl Slots {
+    /// The next refresh to fill, as of the refresh that began at `refresh`:
+    /// its stamp, and how many refreshes after the last one filled it
+    /// comes (more than one when some went by unfilled). `None` once those
+    /// ahead are all filled.
+    pub(super) fn next(&mut self, refresh: i64, period: f64) -> Option<(i64, u32)> {
+        let nanos = period * 1e9;
+        // Counted from `refresh`: 1 is the first that can still be met.
+        let after = self.last.map_or(1, |last| {
+            ((last - refresh) as f64 / nanos - 0.5).round() as i64 + 1
         });
-        refreshes as u32
+        let slot = after.max(1);
+        if slot > REFRESHES_AHEAD {
+            return None;
+        }
+        let at = refresh + ((slot as f64 + 0.5) * nanos) as i64;
+        self.last = Some(at);
+        Some((at, (slot - after + 1).min(MOST_REFRESHES) as u32))
     }
 
-    pub(super) fn reset(&mut self) {
-        self.at = None;
+    /// Whether a frame stamped `at` can still be handed over in time.
+    pub(super) fn in_time(at: i64, refresh: i64, period: f64) -> bool {
+        (at - refresh) as f64 > period * 1e9
+    }
+
+    /// When a frame stamped `at` reaches the screen.
+    pub(super) fn on_screen(at: i64, period: f64) -> i64 {
+        at + (period * 0.5e9) as i64
     }
 }
 
@@ -566,11 +510,14 @@ impl FilmClock {
         self.seconds = Some(next);
         Some(next)
     }
-
-    pub(super) fn reset(&mut self) {
-        self.seconds = None;
-    }
 }
+
+/// How far the film's clock may be from the frame stepped to, in frames,
+/// before a frame is repeated or dropped to mend it: a frame and a half
+/// either side of the frame's middle (0.5), 25 ms, too little to see.
+/// The first reading of the song's clock alone can be most of a frame off,
+/// and mending that cost a repeated frame a second into each film.
+const EARLIEST_LATEST: std::ops::Range<f64> = -1.0..2.0;
 
 /// Picks the frame each refresh shows: the next one (as many on as the
 /// refreshes since the last frame cover), as long as the film's clock
@@ -597,12 +544,14 @@ impl Pacer {
                 let drift = ideal - step as f64;
                 if drift.abs() > SEEK_FRAMES as f64 {
                     floor
-                } else if (-0.5..1.5).contains(&drift) {
+                } else if EARLIEST_LATEST.contains(&drift) {
                     step
+                } else if (-2.0..3.0).contains(&drift) {
+                    // Drifting: one frame mends it, and evenly.
+                    if drift > 0.0 { step + 1 } else { last.max(step - 1) }
                 } else {
-                    // Ahead by more than a frame and a half: catch up.
-                    // Early by more than half a frame: hold back, never
-                    // further back than the frame showing.
+                    // Far off: straight there, but never further back than
+                    // the frame showing.
                     floor.max(last)
                 }
             }
@@ -610,183 +559,39 @@ impl Pacer {
         self.last = Some(chosen);
         chosen
     }
-
-    /// The frame last asked for.
-    pub(super) fn last(&self) -> Option<usize> {
-        self.last
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.last = None;
-    }
 }
 
-/// The film's frames as they reached the screen, between two pace reports.
+/// The film's frames as the screen was given them, between two reports.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FilmFrames {
     pub shown: u32,
-    /// Frames skipped between two refreshes.
+    /// Frames left out to stay in time.
     pub dropped: u32,
-    /// Refreshes that showed the same frame again while the song played.
+    /// Refreshes that kept the last frame on purpose, the film being ahead.
     pub repeated: u32,
-    /// Refreshes the app missed while the film showed: each makes the film
-    /// skip a frame to stay in time, counted in `dropped` too.
+    /// Refreshes whose frame came too late, or that went by unfilled.
     pub missed: u32,
 }
 
-/// Counts what the screen showed of the film.
-#[derive(Debug, Default, Clone)]
-struct FrameCount {
-    last: Option<usize>,
-    counts: FilmFrames,
-}
-
-impl FrameCount {
-    fn saw(&mut self, frame: usize, playing: bool) {
-        if let Some(last) = self.last {
-            match frame.checked_sub(last) {
-                Some(0) if playing => self.counts.repeated += 1,
-                Some(step) if (2..=SEEK_FRAMES).contains(&step) => {
-                    self.counts.dropped += (step - 1) as u32;
-                }
-                _ => {}
-            }
-        }
-        self.counts.shown += 1;
-        self.last = Some(frame);
-    }
-
-    fn forget_last(&mut self) {
-        self.last = None;
+impl FilmFrames {
+    fn add(&mut self, more: Self) {
+        self.shown += more.shown;
+        self.dropped += more.dropped;
+        self.repeated += more.repeated;
+        self.missed += more.missed;
     }
 }
 
-/// What the take-over hears each frame.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Cue {
-    /// The index lets the film show here (`IndexView::may_show`).
-    pub wanted: bool,
-    /// The picture is the frame due (within `SYNC_SLACK`).
-    pub synced: bool,
-    pub beat: bool,
-    pub downbeat: bool,
-    /// Come in quickly, not on a bar: the song has only just started.
-    pub quick: bool,
-}
-
-/// What a frame of the take-over did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Turn {
-    None,
-    TookOver,
-    /// The render is too close behind playback.
-    FellBehind,
-    /// The picture stayed out of step too long (a seek it didn't catch).
-    LostStep,
-}
-
-/// Between the live scenes (0) and the film (1).
-#[derive(Debug, Clone, Default)]
-pub(super) struct Takeover {
-    pub mix: f32,
-    /// The film is meant to show (fading in, or in).
-    showing: bool,
-    /// Seconds it has shown out of step.
-    unsynced: f32,
-    /// Seconds a take-over has waited for its bar.
-    waited: f32,
-    /// Seconds the fade under way takes.
-    fade: f32,
-}
-
-impl Takeover {
-    pub(super) fn showing(&self) -> bool {
-        self.showing
-    }
-
-    pub(super) fn step(&mut self, dt: f32, cue: Cue) -> Turn {
-        let mut turn = Turn::None;
-        if self.showing {
-            if !cue.wanted {
-                self.showing = false;
-                self.fade = if cue.synced { FILM_FADE } else { QUICK_FADE };
-                turn = Turn::FellBehind;
-            } else if cue.synced {
-                self.unsynced = 0.0;
-            } else {
-                self.unsynced += dt;
-                if self.unsynced > HOLD_UNSYNCED {
-                    self.showing = false;
-                    self.fade = QUICK_FADE;
-                    turn = Turn::LostStep;
-                }
-            }
-        } else if cue.wanted && cue.synced {
-            self.waited += dt;
-            let due = cue.quick
-                || cue.downbeat
-                || (cue.beat && self.waited >= BAR_WAIT)
-                || self.waited >= BEAT_WAIT;
-            if due {
-                self.showing = true;
-                self.unsynced = 0.0;
-                self.waited = 0.0;
-                self.fade = if cue.quick { QUICK_FADE } else { FILM_FADE };
-                turn = Turn::TookOver;
-            }
-        } else {
-            self.waited = 0.0;
-        }
-        let step = dt / self.fade.max(1e-3);
-        if self.showing && self.unsynced == 0.0 {
-            self.mix = (self.mix + step).min(1.0);
-        } else if !self.showing {
-            self.mix = (self.mix - step).max(0.0);
-        }
-        turn
-    }
-
-    /// Show the film at once (a cut from the last song's film).
-    pub(super) fn cut_in(&mut self) {
-        *self = Self {
-            mix: 1.0,
-            showing: true,
-            fade: FILM_FADE,
-            ..Self::default()
-        };
-    }
-
-    /// Fade out what shows now, over `fade` seconds.
-    pub(super) fn let_go(&mut self, fade: f32) {
-        self.showing = false;
-        self.unsynced = 0.0;
-        self.waited = 0.0;
-        self.fade = fade;
-    }
-}
-
-/// Which film picture a frame draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Picture {
-    /// The song's own film.
-    Current,
-    /// The last song's last frame, held while this song's film comes up.
-    Leaving,
-}
-
-/// What `FilmShow::update` decided for this frame.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Plan {
-    /// 0 to 1: how much of the film covers the live scenes.
-    pub mix: f32,
-    pub picture: Option<Picture>,
-}
-
-impl Plan {
-    /// The live scenes are needed under (or instead of) the film.
-    pub(super) fn live(&self) -> bool {
-        self.picture.is_none() || self.mix < 1.0
-    }
+/// What shows now, as `FilmShow::update` decides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Shows {
+    /// The song's film, or the last song's last frame until it starts.
+    Film,
+    /// The cover, still: the song's film is on its way.
+    #[default]
+    Cover,
+    /// The live scenes: no film is coming.
+    Live,
 }
 
 /// The song the show is on, for its reports.
@@ -795,401 +600,284 @@ struct SongNow {
     started: Instant,
     took_over: bool,
     fell_back: u32,
-    told_cannot: bool,
 }
 
 /// Reports from the film to the server's log: (level, line).
 pub(super) type Lines = Vec<(log::Level, String)>;
 
-/// The film's side of the visuals: its player, the last song's frame held
-/// over a change of song, and when the film shows. Lives on the UI thread.
+/// The song and its film as they stand, for `FilmShow::update`.
+pub(super) struct Scene<'a> {
+    pub entry_id: &'a str,
+    pub source: Option<&'a Arc<FilmSource>>,
+    /// A film may come: the server hasn't said that none will.
+    pub coming: bool,
+    /// The song's position, once its clock runs.
+    pub seconds: Option<f64>,
+    pub playing: bool,
+    /// The screen's seconds a refresh.
+    pub period: f64,
+}
+
+/// The film's side of the visuals: its player, and when the film shows.
+/// Lives on the UI thread.
 #[derive(Default)]
 pub(super) struct FilmShow {
     player: Option<Player>,
-    /// The last song's player, stopped, its last frame still in its
-    /// texture, and how long it has held.
-    leaving: Option<(Player, f32)>,
-    takeover: Takeover,
-    pacer: Pacer,
-    /// The screen's refreshes between frames, and the song's position as
-    /// the film plays it: see `Refreshes` and `FilmClock`.
-    refreshes: Refreshes,
-    clock: FilmClock,
-    /// Refreshes since the last frame, as of this frame.
-    refreshes_now: u32,
-    /// The frame the next refresh should show, asked of the player only
-    /// after this frame took its picture (`latched`): asked before, the
-    /// decoder raced the picture, which sometimes got the new frame and
-    /// sometimes the last, showing one twice and skipping the next.
-    next_target: Option<usize>,
-    frames: FrameCount,
-    /// The film that failed to play this song: (video, why).
-    failed: Option<(String, String)>,
+    /// The film is on the screen.
+    showing: bool,
+    /// Seconds it has shown out of step.
+    unsynced: f32,
+    /// The last song's film stays up while this song's comes: for so long.
+    holding: Option<f32>,
+    /// The film that failed to play this song.
+    failed: Option<String>,
     song: Option<SongNow>,
-    /// The frame the picture showed last, as the player latched it.
-    latched: Option<usize>,
+    updated: Option<Instant>,
+    frames: FilmFrames,
+    /// When the counting of `frames` began, and how often it was told.
+    counted: Option<Instant>,
+    told: u32,
 }
 
+/// The first report of the film's frames comes this soon, the next later.
+const FIRST_FRAMES_REPORT: Duration = Duration::from_secs(20);
+const FRAMES_REPORT_EVERY: Duration = Duration::from_secs(300);
+
 impl FilmShow {
-    /// Decide this frame: start and stop the player as songs and renders
-    /// come and go, pick the frame due next, and move between the live
-    /// scenes and the film. `can_draw`: the GPU can sample video. `period`:
-    /// the screen's seconds a refresh. `show_ahead`: how long a frame takes
-    /// to reach the screen (`Listener::show_ahead`).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn update(
-        &mut self,
-        gl: &glow::Context,
-        can_draw: bool,
-        entry_id: &str,
-        source: Option<&Arc<FilmSource>>,
-        seconds: Option<f64>,
-        playing: bool,
-        beat: (bool, bool),
-        dt: f32,
-        period: f64,
-        show_ahead: f64,
-        lines: &mut Lines,
-    ) -> Plan {
+    /// Decide what shows now, and give the player its film as songs and
+    /// renders come and go. Called a few times a second, and each frame the
+    /// live scenes draw.
+    pub(super) fn update(&mut self, clock: &PlayClock, scene: &Scene, lines: &mut Lines) -> Shows {
         let now = Instant::now();
-        self.next_target = None;
-        self.refreshes_now = self.refreshes.advance(now, period);
+        let dt = self
+            .updated
+            .replace(now)
+            .map_or(0.0, |last| (now - last).as_secs_f32());
         if self
             .song
             .as_ref()
-            .is_none_or(|song| song.entry_id != entry_id)
+            .is_none_or(|song| song.entry_id != scene.entry_id)
         {
-            self.new_song(gl, entry_id, now);
+            self.new_song(scene.entry_id, now);
         }
-        let song = self.song.as_mut().expect("set above");
-        if let Some(source) = source
-            && !can_draw
-            && !song.told_cannot
-        {
-            song.told_cannot = true;
-            let video_id = source.index().video_id.clone();
-            lines.push((
-                log::Level::Warn,
-                format!(
-                    "visuals: no film for {video_id}: this GPU can't sample video \
-                     (no GL_OES_EGL_image_external_essl3)"
-                ),
-            ));
-        }
-        let source = source.filter(|_| can_draw).filter(|source| {
-            let video_id = &source.index().video_id;
+        let source = scene.source.filter(|source| {
             self.failed
                 .as_ref()
-                .is_none_or(|(failed, _)| failed != video_id)
+                .is_none_or(|failed| *failed != source.index().video_id)
         });
         let view = source.map(|source| {
             let index = source.index();
             (index.video_id.clone(), index.view())
         });
-        // A player of another film, or of an older render, stops.
-        if let Some(player) = &self.player
-            && view.as_ref().is_none_or(|(video_id, view)| {
-                video_id != player.video_id() || view.generation != player.generation()
-            })
-        {
-            self.retire(gl);
-        }
-        let smooth = self
-            .clock
-            .tick(self.refreshes_now, period, seconds, playing);
-        let fps = view.as_ref().map_or(0.0, |(_, view)| f64::from(view.fps));
-        let ideal = smooth
-            .filter(|_| view.is_some())
-            .map(|seconds| ideal_frame(seconds, film_lead(period, show_ahead), fps));
-        let due = ideal.map(|ideal| ideal.max(0.0).floor() as usize);
+        // Where the film is due, once the song's clock runs.
+        let due = scene.seconds.zip(view.as_ref()).map(|(seconds, (_, view))| {
+            ideal_frame(seconds, f64::from(view.fps)).max(0.0) as usize
+        });
 
-        // Start the player once the film is near.
-        if self.player.is_none()
-            && let (Some(source), Some((video_id, view)), Some(due)) = (source, &view, due)
+        // Give the player the film once it is near.
+        if let (Some(source), Some((video_id, view)), Some(due)) = (source, &view, due)
             && view.near(due)
+            && self
+                .player
+                .as_ref()
+                .is_none_or(|player| !player.plays(video_id, scene.entry_id, view.generation))
         {
-            match Player::start(gl, source) {
-                Ok(player) => {
-                    log::info!(
-                        "visuals: playing the film of {video_id} ({}, {} of {} frames ready)",
-                        view.status_name(),
-                        view.ready,
-                        view.frames
-                            .map_or("?".to_owned(), |frames| frames.to_string())
-                    );
-                    self.player = Some(player);
-                    self.pacer.reset();
-                    self.frames.forget_last();
-                    self.latched = None;
-                }
-                Err(error) => {
-                    lines.push((
-                        log::Level::Warn,
-                        format!("visuals: no film for {video_id}: {error}"),
-                    ));
-                    self.failed = Some((video_id.clone(), error));
-                }
+            log::info!(
+                "visuals: playing the film of {video_id} ({}, {} of {} frames ready)",
+                view.status_name(),
+                view.ready,
+                view.frames
+                    .map_or("?".to_owned(), |frames| frames.to_string())
+            );
+            if let Err(error) = self.give(clock, source, scene.entry_id) {
+                lines.push((
+                    log::Level::Warn,
+                    format!("visuals: no film for {video_id}: {error}"),
+                ));
+                self.failed = Some(video_id.clone());
             }
         }
-        if let Some(player) = &self.player
-            && let Some(error) = player.failure()
-        {
+        if let Some((video_id, error)) = self.player.as_ref().and_then(|player| {
+            let video_id = view.as_ref().map(|(video_id, _)| video_id.clone())?;
+            Some((video_id, player.failure()?))
+        }) {
             lines.push((
                 log::Level::Warn,
                 format!(
-                    "visuals: the film of {} stopped: {error}; live scenes for the rest of the song",
-                    player.video_id()
+                    "visuals: the film of {video_id} stopped: {error}; live scenes for the rest \
+                     of the song"
                 ),
             ));
-            self.failed = Some((player.video_id().to_owned(), error));
-            self.retire(gl);
+            self.failed = Some(video_id);
+            if let Some(player) = &mut self.player {
+                player.rest();
+            }
         }
-
-        // The frame the next refresh shows, and whether the picture is in
-        // step with the one asked for last.
-        let asked = self.pacer.last();
-        let synced = self.player.is_some()
-            && self
-                .latched
-                .zip(asked)
-                .is_some_and(|(latched, asked)| latched.abs_diff(asked) <= SYNC_SLACK);
-        if let (Some(player), Some(ideal)) = (&self.player, ideal) {
-            let expected = f64::from(self.refreshes_now) * period * fps;
-            let target = self.pacer.next(ideal, expected);
-            self.next_target = Some(player.clamp(target));
-        }
+        let synced = self.player.as_ref().is_some_and(|player| {
+            player.set_playing(scene.playing, scene.period);
+            player.in_step()
+                && view.as_ref().is_some_and(|(video_id, view)| {
+                    player.plays(video_id, scene.entry_id, view.generation)
+                })
+        });
+        self.count(now, lines);
 
         // Held over from the last song, this song's film isn't showing yet:
-        // it must be as far ahead as any take-over.
-        let showing = self.takeover.showing() && self.leaving.is_none();
-        let wanted = self.player.is_some()
-            && view
-                .as_ref()
-                .zip(due)
-                .is_some_and(|((_, view), due)| view.may_show(due, showing));
-        let song_seconds = seconds.unwrap_or(0.0);
-
-        // The last song's frame holds until this song's film is in step,
-        // briefly; then it fades into the live scenes.
-        if let Some((_, held)) = &mut self.leaving {
-            *held += dt;
-            let held = *held;
-            if wanted && synced {
-                if let Some((player, _)) = self.leaving.take() {
-                    player.stop(gl);
-                }
-                self.takeover.cut_in();
-                let song = self.song.as_mut().expect("set above");
-                song.took_over = true;
-                lines.push((
-                    log::Level::Info,
-                    took_over_line(
-                        view.as_ref(),
-                        song_seconds,
-                        now - song.started,
-                        "cut from the last song's film",
-                    ),
-                ));
-            } else {
-                // Until its first answer, the song's film may yet come.
-                let coming = view
-                    .as_ref()
-                    .is_none_or(|(_, view)| view.near(due.unwrap_or(0)));
-                if self.takeover.showing() && (!coming || held > LEAVING_HOLD) {
-                    self.takeover.let_go(QUICK_FADE * 2.0);
-                }
-                if !self.takeover.showing() {
-                    self.takeover.step(dt, Cue::default());
-                }
-                let framed = self
-                    .leaving
-                    .as_ref()
-                    .is_some_and(|(player, _)| player.transform().is_some());
-                if self.takeover.mix > 0.0 && framed {
-                    return Plan {
-                        mix: self.takeover.mix,
-                        picture: Some(Picture::Leaving),
-                    };
-                }
-                self.drop_leaving(gl);
-            }
-        }
-        let song = self.song.as_mut().expect("set above");
-
-        let cue = Cue {
-            wanted,
-            synced,
-            beat: beat.0,
-            downbeat: beat.1,
-            quick: song_seconds < SONG_START,
+        // it must be as far ahead as any start. A song whose clock hasn't
+        // started changes nothing.
+        let shown = self.showing && self.holding.is_none();
+        let wanted = match (&view, due) {
+            (Some((_, view)), Some(due)) => view.may_show(due, shown),
+            (Some(_), None) => shown,
+            _ => false,
         };
-        match self.takeover.step(dt, cue) {
-            Turn::TookOver if !song.took_over => {
+        let seconds = scene.seconds.unwrap_or(0.0);
+        let song = self.song.as_mut().expect("set above");
+        let live = self.failed.is_some() || !scene.coming;
+
+        if !shown && wanted && synced {
+            let how = if self.holding.is_some() {
+                "cut from the last song's film"
+            } else {
+                "from its cover"
+            };
+            self.holding = None;
+            self.showing = true;
+            self.unsynced = 0.0;
+            if !song.took_over {
                 song.took_over = true;
+                let after = now - song.started;
                 lines.push((
                     log::Level::Info,
-                    took_over_line(
-                        view.as_ref(),
-                        song_seconds,
-                        now - song.started,
-                        if cue.quick {
-                            "at the song's start"
-                        } else {
-                            "on a bar"
-                        },
-                    ),
+                    took_over_line(view.as_ref(), seconds, after, how),
                 ));
             }
-            turn @ (Turn::FellBehind | Turn::LostStep) => {
+        } else if let Some(held) = &mut self.holding {
+            // The last song's frame holds for this song's film, briefly.
+            *held += dt;
+            if live || *held > LEAVING_HOLD {
+                self.holding = None;
+                self.showing = false;
+            }
+        } else if shown {
+            self.unsynced = if synced { 0.0 } else { self.unsynced + dt };
+            let why = if !wanted {
+                Some("playback came too close to the render")
+            } else if self.unsynced > HOLD_UNSYNCED {
+                Some("the picture fell out of step")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                self.showing = false;
                 song.fell_back += 1;
                 if song.fell_back <= 3 {
-                    let why = if turn == Turn::FellBehind {
-                        "playback came too close to the render"
-                    } else {
-                        "the picture fell out of step"
-                    };
                     let ready = view.as_ref().map_or(0.0, |(_, view)| {
                         view.ready as f64 / f64::from(view.fps.max(1))
                     });
                     lines.push((
                         log::Level::Info,
                         format!(
-                            "visuals: live scenes again at {song_seconds:.1} s: {why} \
+                            "visuals: the cover again at {seconds:.1} s: {why} \
                              ({ready:.1} s of film ready)"
                         ),
                     ));
                 }
             }
-            _ => {}
         }
-        Plan {
-            mix: self.takeover.mix,
-            // Never a picture without a frame in it: the scenes draw then.
-            picture: (self.takeover.mix > 0.0
-                && self
-                    .player
-                    .as_ref()
-                    .is_some_and(|player| player.transform().is_some()))
-            .then_some(Picture::Current),
-        }
-    }
-
-    /// The current player, to take its newest frame each frame.
-    pub(super) fn current(&mut self) -> Option<&mut Player> {
-        self.player.as_mut()
-    }
-
-    /// The current player and the last song's, whose pictures a frame may
-    /// draw.
-    pub(super) fn players(&self) -> (Option<&Player>, Option<&Player>) {
-        (
-            self.player.as_ref(),
-            self.leaving.as_ref().map(|(player, _)| player),
-        )
-    }
-
-    /// The current player latched `frame` (or nothing new) into its
-    /// texture: now it may decode toward the frame the next refresh shows.
-    pub(super) fn latched(&mut self, frame: Option<usize>, drawn: bool, playing: bool) {
-        if let (Some(player), Some(target)) = (&self.player, self.next_target.take()) {
-            player.set_target(target);
-        }
-        if let Some(frame) = frame {
-            self.latched = Some(frame);
-            if drawn {
-                self.frames.saw(frame, playing);
-                self.frames.counts.missed += self.refreshes_now.saturating_sub(1);
-            }
-        }
-        if !drawn {
-            self.frames.forget_last();
-        }
-    }
-
-    /// How much the film covered the scenes, as of the last frame.
-    pub(super) fn mix(&self) -> f32 {
-        self.takeover.mix
-    }
-
-    /// The counts since the last call.
-    pub(super) fn take_frames(&mut self) -> FilmFrames {
-        std::mem::take(&mut self.frames.counts)
-    }
-
-    /// Stop everything (the visuals stop). Without `gl` (the context is
-    /// gone), the players are dropped without GL calls.
-    pub(super) fn stop(&mut self, gl: Option<&glow::Context>) {
-        for player in self
-            .player
-            .take()
-            .into_iter()
-            .chain(self.leaving.take().map(|(player, _)| player))
+        // With nothing of the film on the screen and none near, its decoder
+        // and its layer can go.
+        if !self.showing
+            && !view
+                .as_ref()
+                .zip(due)
+                .is_some_and(|((_, view), due)| view.near(due))
+            && let Some(player) = &mut self.player
         {
-            // Without the context, it is dropped here, without GL calls.
-            if let Some(gl) = gl {
-                player.stop(gl);
-            }
+            player.rest();
         }
-        self.takeover = Takeover::default();
-        self.song = None;
-        self.latched = None;
-        self.next_target = None;
-        self.refreshes.reset();
-        self.clock.reset();
+        match (self.showing, live) {
+            (true, _) => Shows::Film,
+            (false, false) => Shows::Cover,
+            (false, true) => Shows::Live,
+        }
     }
 
-    fn new_song(&mut self, gl: &glow::Context, entry_id: &str, now: Instant) {
-        // The film showing holds its last frame over the change.
-        self.drop_leaving(gl);
-        if self.takeover.mix > 0.0 && self.latched.is_some() {
-            if let Some(mut player) = self.player.take() {
-                player.halt();
-                self.leaving = Some((player, 0.0));
-            }
+    /// Give the player a film to play, making the player the first time.
+    fn give(
+        &mut self,
+        clock: &PlayClock,
+        source: &Arc<FilmSource>,
+        entry_id: &str,
+    ) -> Result<(), String> {
+        let player = match &mut self.player {
+            Some(player) => player,
+            none => none.insert(Player::new(clock)?),
+        };
+        player.play(source, entry_id)
+    }
+
+    /// Count what the screen was given, and say so now and then.
+    fn count(&mut self, now: Instant, lines: &mut Lines) {
+        if let Some(player) = &self.player {
+            self.frames.add(player.take_frames());
+        }
+        if self.frames.shown == 0 {
+            self.counted = None;
+            return;
+        }
+        let since = *self.counted.get_or_insert(now);
+        let every = if self.told == 0 {
+            FIRST_FRAMES_REPORT
         } else {
-            self.takeover = Takeover::default();
+            FRAMES_REPORT_EVERY
+        };
+        if now - since < every {
+            return;
         }
-        if let Some(player) = self.player.take() {
-            player.stop(gl);
+        let FilmFrames {
+            shown,
+            dropped,
+            repeated,
+            missed,
+        } = std::mem::take(&mut self.frames);
+        self.counted = Some(now);
+        self.told += 1;
+        lines.push((
+            log::Level::Info,
+            format!(
+                "visuals: film {shown} frames shown in {:.0} s; {missed} refreshes missed, \
+                 {dropped} frames dropped, {repeated} repeated",
+                (now - since).as_secs_f64()
+            ),
+        ));
+    }
+
+    /// Stop everything (the visuals stop).
+    pub(super) fn stop(&mut self) {
+        if let Some(player) = &mut self.player {
+            player.rest();
         }
-        if self.leaving.is_some() {
-            self.takeover.cut_in();
-        }
-        self.pacer.reset();
-        self.frames.forget_last();
-        self.latched = None;
+        self.showing = false;
+        self.unsynced = 0.0;
+        self.holding = None;
+        self.song = None;
+        self.updated = None;
+        self.counted = None;
+        self.frames = FilmFrames::default();
+    }
+
+    fn new_song(&mut self, entry_id: &str, now: Instant) {
+        // The film showing holds its last frame over the change.
+        self.holding = self.showing.then_some(0.0);
+        self.unsynced = 0.0;
         self.failed = None;
         self.song = Some(SongNow {
             entry_id: entry_id.to_owned(),
             started: now,
             took_over: false,
             fell_back: 0,
-            told_cannot: false,
         });
-    }
-
-    /// The player stops: its last frame holds while the film fades out.
-    fn retire(&mut self, gl: &glow::Context) {
-        let Some(mut player) = self.player.take() else {
-            return;
-        };
-        self.latched = None;
-        self.pacer.reset();
-        self.frames.forget_last();
-        if self.takeover.mix > 0.0 && self.leaving.is_none() {
-            player.halt();
-            self.leaving = Some((player, LEAVING_HOLD));
-            self.takeover.let_go(QUICK_FADE * 2.0);
-        } else {
-            player.stop(gl);
-            self.takeover = Takeover::default();
-        }
-    }
-
-    fn drop_leaving(&mut self, gl: &glow::Context) {
-        if let Some((player, _)) = self.leaving.take() {
-            player.stop(gl);
-        }
     }
 }
 
@@ -1207,7 +895,7 @@ impl IndexView {
 fn took_over_line(
     view: Option<&(String, IndexView)>,
     seconds: f64,
-    after: std::time::Duration,
+    after: Duration,
     how: &str,
 ) -> String {
     let (video_id, state) = view.map_or(("?".to_owned(), String::new()), |(video_id, view)| {
@@ -1236,43 +924,33 @@ pub struct Player;
 
 #[cfg(not(target_os = "android"))]
 impl Player {
-    pub fn start(_gl: &glow::Context, _source: &Arc<FilmSource>) -> Result<Self, String> {
+    pub fn new(_clock: &PlayClock) -> Result<Self, String> {
         Err("no video decoder on this platform".into())
     }
 
-    pub fn video_id(&self) -> &str {
-        ""
+    pub fn play(&mut self, _source: &Arc<FilmSource>, _entry_id: &str) -> Result<(), String> {
+        unreachable!("no player is made here")
     }
 
-    pub fn generation(&self) -> u64 {
-        0
+    pub fn rest(&mut self) {}
+
+    pub fn plays(&self, _video_id: &str, _entry_id: &str, _generation: u64) -> bool {
+        false
     }
 
-    pub fn clamp(&self, target: usize) -> usize {
-        target
-    }
+    pub fn set_playing(&self, _playing: bool, _period: f64) {}
 
-    pub fn set_target(&self, _frame: usize) {}
+    pub fn in_step(&self) -> bool {
+        false
+    }
 
     pub fn failure(&self) -> Option<String> {
         None
     }
 
-    pub fn texture(&self) -> glow::Texture {
-        unreachable!("no player starts here")
+    pub fn take_frames(&self) -> FilmFrames {
+        FilmFrames::default()
     }
-
-    pub fn transform(&self) -> Option<[f32; 16]> {
-        None
-    }
-
-    pub fn latch(&mut self) -> Option<usize> {
-        None
-    }
-
-    pub fn halt(&mut self) {}
-
-    pub fn stop(self, _gl: &glow::Context) {}
 }
 
 #[cfg(test)]
@@ -1313,19 +991,21 @@ mod tests {
             self.release(target);
         }
 
+        /// As the player does: what comes before `target` is dropped
+        /// unseen, and what comes after it is held.
         fn release(&mut self, target: usize) {
             while let Some(frame) = self.held.take().or_else(|| self.decoded.pop_front()) {
-                match self.schedule.release(frame, target) {
-                    Release::Show => {
-                        self.schedule.showed(frame);
-                        self.shown.push(frame);
-                    }
-                    Release::Drop => self.dropped.push(frame),
-                    Release::Hold => {
-                        self.held = Some(frame);
-                        break;
-                    }
+                if frame < target {
+                    self.dropped.push(frame);
+                    continue;
                 }
+                if frame == target {
+                    self.schedule.showed(frame);
+                    self.shown.push(frame);
+                } else {
+                    self.held = Some(frame);
+                }
+                break;
             }
         }
     }
@@ -1360,8 +1040,8 @@ mod tests {
         let mut run = Run::new(12_000);
         run.step(2468);
         assert_eq!(run.schedule.start, 2460);
-        assert_eq!(run.dropped, (2460..2467).collect::<Vec<_>>());
-        assert_eq!(run.shown, vec![2467, 2468]);
+        assert_eq!(run.dropped, (2460..2468).collect::<Vec<_>>());
+        assert_eq!(run.shown, vec![2468]);
     }
 
     #[test]
@@ -1562,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn the_film_takes_over_well_ahead_and_falls_back_close() {
+    fn the_film_starts_well_ahead_and_gives_way_close() {
         let at = 60 * 30; // 30 s into the song.
         let s = |seconds: f64| at + (seconds * 60.0) as usize;
         // A finished film always may.
@@ -1573,123 +1253,19 @@ mod tests {
         let slow = Some(50.0);
         assert!(!view(FilmStatus::Rendering, s(9.9), slow).may_show(at, false));
         assert!(view(FilmStatus::Rendering, s(10.0), slow).may_show(at, false));
-        // A fast one (at least 1.5 × 60 fps): four.
+        // A fast one (at least 1.5 × 60 fps): two.
         let fast = Some(90.0);
-        assert!(!view(FilmStatus::Rendering, s(3.9), fast).may_show(at, false));
-        assert!(view(FilmStatus::Rendering, s(4.0), fast).may_show(at, false));
-        assert!(!view(FilmStatus::Rendering, s(4.0), Some(89.0)).may_show(at, false));
-        // Once showing, it stays until playback is two seconds from the render.
-        assert!(view(FilmStatus::Rendering, s(2.0), slow).may_show(at, true));
-        assert!(!view(FilmStatus::Rendering, s(1.9), slow).may_show(at, true));
+        assert!(!view(FilmStatus::Rendering, s(1.9), fast).may_show(at, false));
+        assert!(view(FilmStatus::Rendering, s(2.0), fast).may_show(at, false));
+        assert!(!view(FilmStatus::Rendering, s(2.0), Some(89.0)).may_show(at, false));
+        // Once showing, it stays until playback is close to the render.
+        assert!(view(FilmStatus::Rendering, s(0.8), slow).may_show(at, true));
+        assert!(!view(FilmStatus::Rendering, s(0.6), slow).may_show(at, true));
         // Past the render (a seek ahead): no.
         assert!(!view(FilmStatus::Rendering, s(0.0) - 600, fast).may_show(at, true));
-        // The player starts two seconds before the render's reach.
-        assert!(view(FilmStatus::Rendering, s(2.0), slow).near(at));
-        assert!(!view(FilmStatus::Rendering, s(1.0), slow).near(at));
-    }
-
-    fn frames(takeover: &mut Takeover, seconds: f32, cue: Cue) -> Vec<Turn> {
-        (0..(seconds * 60.0).round() as usize)
-            .map(|_| takeover.step(1.0 / 60.0, cue))
-            .filter(|turn| *turn != Turn::None)
-            .collect()
-    }
-
-    #[test]
-    fn the_film_comes_in_on_a_bar_and_fades() {
-        let ready = Cue {
-            wanted: true,
-            synced: true,
-            ..Cue::default()
-        };
-        let mut takeover = Takeover::default();
-        // In step, but waits for a bar...
-        assert!(frames(&mut takeover, 1.0, ready).is_empty());
-        assert_eq!(takeover.mix, 0.0);
-        // ...and fades in over 0.8 s from it.
-        let bar = Cue {
-            downbeat: true,
-            beat: true,
-            ..ready
-        };
-        assert_eq!(takeover.step(1.0 / 60.0, bar), Turn::TookOver);
-        frames(&mut takeover, 0.4, ready);
-        assert!((takeover.mix - 0.52).abs() < 0.03, "{}", takeover.mix);
-        frames(&mut takeover, 0.5, ready);
-        assert_eq!(takeover.mix, 1.0);
-
-        // Without a bar it goes on a beat after 2.6 s, or anyway after 3.5.
-        let mut takeover = Takeover::default();
-        assert!(frames(&mut takeover, 3.4, ready).is_empty());
-        assert_eq!(frames(&mut takeover, 0.2, ready), vec![Turn::TookOver]);
-
-        // At the song's start, at once and quickly.
-        let mut takeover = Takeover::default();
-        let start = Cue {
-            quick: true,
-            ..ready
-        };
-        assert_eq!(takeover.step(1.0 / 60.0, start), Turn::TookOver);
-        frames(&mut takeover, 0.25, start);
-        assert_eq!(takeover.mix, 1.0);
-
-        // Never before the picture is in step.
-        let mut takeover = Takeover::default();
-        let unsynced = Cue {
-            synced: false,
-            ..bar
-        };
-        assert!(frames(&mut takeover, 5.0, unsynced).is_empty());
-        assert_eq!(takeover.mix, 0.0);
-    }
-
-    #[test]
-    fn the_film_gives_way_when_the_render_is_caught_and_comes_back() {
-        let ready = Cue {
-            wanted: true,
-            synced: true,
-            downbeat: true,
-            ..Cue::default()
-        };
-        let mut takeover = Takeover::default();
-        frames(&mut takeover, 1.0, ready);
-        assert_eq!(takeover.mix, 1.0);
-        // Playback caught the render: a fade out, over 0.8 s.
-        let behind = Cue {
-            wanted: false,
-            ..ready
-        };
-        assert_eq!(frames(&mut takeover, 0.4, behind), vec![Turn::FellBehind]);
-        assert!(takeover.mix > 0.4 && takeover.mix < 0.6, "{}", takeover.mix);
-        frames(&mut takeover, 0.5, behind);
-        assert_eq!(takeover.mix, 0.0);
-        // The render got ahead again: back on the next bar.
-        assert_eq!(frames(&mut takeover, 1.0, ready), vec![Turn::TookOver]);
-        assert_eq!(takeover.mix, 1.0);
-    }
-
-    #[test]
-    fn a_seek_holds_the_frame_while_the_decoder_catches_up() {
-        let ready = Cue {
-            wanted: true,
-            synced: true,
-            downbeat: true,
-            ..Cue::default()
-        };
-        let mut takeover = Takeover::default();
-        frames(&mut takeover, 1.0, ready);
-        // Out of step for half a second: the film holds, fully.
-        let seeking = Cue {
-            synced: false,
-            ..ready
-        };
-        assert!(frames(&mut takeover, 0.5, seeking).is_empty());
-        assert_eq!(takeover.mix, 1.0);
-        assert!(frames(&mut takeover, 0.1, ready).is_empty());
-        // Out of step for longer: the live scenes, quickly.
-        assert_eq!(frames(&mut takeover, 1.1, seeking), vec![Turn::LostStep]);
-        frames(&mut takeover, 0.3, seeking);
-        assert_eq!(takeover.mix, 0.0);
+        // The player starts a second before the render's reach.
+        assert!(view(FilmStatus::Rendering, s(1.0), slow).near(at));
+        assert!(!view(FilmStatus::Rendering, s(0.9), slow).near(at));
     }
 
     #[test]
@@ -1703,7 +1279,7 @@ mod tests {
             shown.push(pacer.next(100.0 + refresh as f64 + jitter, 1.0));
         }
         let steps: Vec<usize> = shown.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        assert!(steps.iter().all(|step| *step == 1), "{steps:?}");
+        assert!(steps.iter().all(|step| *step == 1), "{}", uneven(&steps));
     }
 
     #[test]
@@ -1714,106 +1290,117 @@ mod tests {
             .map(|refresh| pacer.next(refresh as f64 * 1.01, 1.0))
             .collect();
         let dropped: usize = fast.windows(2).map(|pair| pair[1] - pair[0] - 1).sum();
-        assert!((5..=7).contains(&dropped), "{dropped}");
+        assert!((4..=7).contains(&dropped), "{dropped}");
         // 1% slow: one repeated now and then, never one shown early.
         let mut pacer = Pacer::default();
         let slow: Vec<usize> = (0..600)
             .map(|refresh| pacer.next(refresh as f64 * 0.99, 1.0))
             .collect();
         let repeated = slow.windows(2).filter(|pair| pair[0] == pair[1]).count();
-        assert!((5..=7).contains(&repeated), "{repeated}");
+        assert!((4..=7).contains(&repeated), "{repeated}");
         for (refresh, frame) in slow.iter().enumerate() {
-            assert!(*frame as f64 <= refresh as f64 * 0.99 + 0.5);
+            assert!(*frame as f64 <= refresh as f64 * 0.99 + 1.0);
         }
-        // A pause holds the frame.
+        // A pause holds the frame, give or take the one after.
         let mut pacer = Pacer::default();
         pacer.next(500.2, 1.0);
-        assert_eq!(
-            (0..30).map(|_| pacer.next(500.2, 1.0)).collect::<Vec<_>>(),
-            vec![500; 30]
-        );
+        let held: Vec<usize> = (0..30).map(|_| pacer.next(500.2, 1.0)).collect();
+        assert!(held[0] <= 501, "{held:?}");
+        assert!(held.iter().all(|frame| *frame == held[0]), "{held:?}");
         // A seek either way goes straight there.
         assert_eq!(pacer.next(2000.7, 1.0), 2000);
         assert_eq!(pacer.next(10.0, 1.0), 10);
         assert_eq!(pacer.next(11.0, 1.0), 11);
     }
 
-    /// A TV as the reports describe it: frames begin on the CPU up to a
-    /// few ms either side of the screen's refresh, sometimes two close
-    /// together; the song's clock is set again from the audio every half
-    /// second, off by up to 12 ms each time. Plays `seconds` of a 60 fps
-    /// film on a screen of `hz`, `missing` every so many refreshes (0:
-    /// none), and returns each frame picked, with the refreshes since the
-    /// last.
-    fn play(seconds: f64, hz: f64, missing: usize) -> Vec<(usize, u32)> {
+    /// The film's thread on a screen of `hz`, held up for `stall.1`
+    /// refreshes every `stall.0` (0: never); the song's clock is set again
+    /// from the audio every half second, off by up to 12 ms each time.
+    /// Returns the frame each refresh of `seconds` shows.
+    fn play(seconds: f64, hz: f64, stall: (usize, usize)) -> Vec<usize> {
         let period = 1.0 / hz;
-        let start = Instant::now();
-        let mut refreshes = Refreshes::default();
+        let nanos = |refresh: usize| 1_000_000_000 + (refresh as f64 * period * 1e9) as i64;
+        let mut slots = Slots::default();
         let mut clock = FilmClock::default();
         let mut pacer = Pacer::default();
-        let mut picked = Vec::new();
-        // The song's clock: its reading and when it was set.
-        let mut anchor = (30.0, 0.0);
+        let refreshes = (seconds * hz) as usize;
+        let mut screen: Vec<Option<usize>> = vec![None; refreshes + 8];
         let noise = [0.012, -0.008, 0.003, -0.012, 0.007, -0.002, 0.010];
-        let jitter = [0.004, -0.003, 0.0, 0.002, -0.004, 0.001, -0.002, 0.003];
-        let mut refresh = 0usize;
-        while (refresh as f64) * period < seconds {
+        let mut refresh = 0;
+        while refresh < refreshes {
             refresh += 1;
-            if missing > 0 && refresh % missing == 0 {
-                refresh += 1;
+            if stall.0 > 0 && refresh % stall.0 == 0 {
+                refresh += stall.1;
             }
-            let vsync = refresh as f64 * period;
-            // Every 40th frame is drawn 11 ms early, the next on time.
-            let early = if refresh % 40 == 0 { -0.011 } else { 0.0 };
-            let began = vsync + jitter[refresh % jitter.len()] + early;
-            let set_every = 0.5;
-            if began - anchor.1 >= set_every {
-                let sets = (began / set_every).floor() as usize;
-                anchor = (30.0 + began + noise[sets % noise.len()], began);
+            // Android's word of when a refresh began trembles a little.
+            let began = nanos(refresh) + [0, 90_000, -70_000, 40_000][refresh % 4];
+            while let Some((at, elapsed)) = slots.next(began, period) {
+                assert!(Slots::in_time(at, began, period));
+                let shows = (Slots::on_screen(at, period) - 1_000_000_000) as f64 / 1e9;
+                let song = 30.0 + shows + noise[(shows * 2.0) as usize % noise.len()];
+                let seconds = clock.tick(elapsed, period, Some(song), true).unwrap();
+                let expected = f64::from(elapsed) * period * 60.0;
+                let frame = pacer.next(ideal_frame(seconds, 60.0), expected);
+                // Which refresh the stamp falls before.
+                let shown = ((at - 1_000_000_000) as f64 / 1e9 / period).ceil() as usize;
+                if let Some(slot) = screen.get_mut(shown) {
+                    assert_eq!(*slot, None, "two frames for one refresh");
+                    *slot = Some(frame);
+                }
             }
-            let song = anchor.0 + (began - anchor.1);
-            let now = start + std::time::Duration::from_secs_f64(began);
-            let elapsed = refreshes.advance(now, period);
-            let seconds = clock.tick(elapsed, period, Some(song), true).unwrap();
-            let expected = f64::from(elapsed) * period * 60.0;
-            let lead = film_lead(period, super::super::music::SHOW_AHEAD);
-            picked.push((
-                pacer.next(ideal_frame(seconds, lead, 60.0), expected),
-                elapsed,
-            ));
         }
-        picked
+        // A refresh without a frame of its own keeps the last.
+        let mut last = 0;
+        screen
+            .into_iter()
+            .take(refreshes)
+            .map(|frame| {
+                last = frame.unwrap_or(last);
+                last
+            })
+            .collect()
+    }
+
+    /// Where the steps aren't 1, for a test's message.
+    fn uneven(steps: &[usize]) -> String {
+        let uneven = steps.iter().enumerate().filter(|(_, step)| **step != 1);
+        format!("{:?}", uneven.take(12).collect::<Vec<_>>())
+    }
+
+    fn steps(frames: &[usize]) -> Vec<usize> {
+        frames.windows(2).map(|pair| pair[1] - pair[0]).collect()
     }
 
     #[test]
     fn a_locked_screen_shows_every_frame_once_through_the_clocks_jitter() {
-        let picked = play(60.0, 60.0, 0);
-        // After the first second, every refresh the next frame.
-        let steps: Vec<usize> = picked[60..]
-            .windows(2)
-            .map(|pair| pair[1].0 - pair[0].0)
-            .collect();
-        assert!(steps.iter().all(|step| *step == 1), "{steps:?}");
-        assert!(picked.iter().all(|(_, elapsed)| *elapsed == 1));
+        let frames = play(60.0, 60.0, (0, 0));
+        let steps = steps(&frames[60..]);
+        assert!(steps.iter().all(|step| *step == 1), "{}", uneven(&steps));
+        // In time with the song: refresh 1800 is 30 s in, the song at 60.
+        assert!(frames[1800].abs_diff(3600) <= 1, "{}", frames[1800]);
     }
 
     #[test]
-    fn a_missed_refresh_skips_one_frame_and_stays_in_time() {
-        let picked = play(30.0, 60.0, 90);
-        for pair in picked[60..].windows(2) {
-            let ((from, _), (to, elapsed)) = (pair[0], pair[1]);
-            assert_eq!(to - from, elapsed as usize, "{pair:?}");
-        }
+    fn a_short_stall_of_the_films_thread_costs_no_frame() {
+        // Held up for two refreshes, twice a second: those were filled.
+        let steps = steps(&play(30.0, 60.0, (30, 2))[60..]);
+        assert!(steps.iter().all(|step| *step == 1), "{}", uneven(&steps));
+    }
+
+    #[test]
+    fn a_long_stall_skips_frames_and_stays_in_time() {
+        let frames = play(30.0, 60.0, (300, 9));
+        // The frames it couldn't hand over are left out, none shown twice
+        // over for them later.
+        assert!(frames[1500].abs_diff(30 * 60 + 1500) <= 1, "{}", frames[1500]);
+        let late = steps(&frames[60..]).iter().filter(|step| **step > 1).count();
+        assert!((3..=6).contains(&late), "{late}");
     }
 
     #[test]
     fn a_50_hz_screen_drops_every_sixth_frame_evenly() {
-        let picked = play(30.0, 50.0, 0);
-        let steps: Vec<usize> = picked[50..]
-            .windows(2)
-            .map(|pair| pair[1].0 - pair[0].0)
-            .collect();
-        assert!(steps.iter().all(|step| (1..=2).contains(step)), "{steps:?}");
+        let steps = steps(&play(30.0, 50.0, (0, 0))[50..]);
+        assert!(steps.iter().all(|step| (1..=2).contains(step)), "{}", uneven(&steps));
         let skips = steps.iter().filter(|step| **step == 2).count();
         let expected = steps.len() / 5;
         assert!(skips.abs_diff(expected) <= 2, "{skips} of {}", steps.len());
@@ -1840,42 +1427,51 @@ mod tests {
         assert_eq!(clock.tick(1, period, None, true), None);
     }
 
-    #[test]
-    fn refreshes_are_counted_through_the_cpus_jitter() {
-        let start = Instant::now();
-        let at = |ms: f64| start + std::time::Duration::from_secs_f64(ms / 1000.0);
-        let period = 1.0 / 60.0;
-        let mut refreshes = Refreshes::default();
-        assert_eq!(refreshes.advance(at(0.0), period), 1);
-        // Two frames close together, then a long wait: one refresh each.
-        assert_eq!(refreshes.advance(at(5.0), period), 1);
-        assert_eq!(refreshes.advance(at(33.3), period), 1);
-        assert_eq!(refreshes.advance(at(50.0), period), 1);
-        // A frame that took two refreshes.
-        assert_eq!(refreshes.advance(at(83.3), period), 2);
-        // A stall starts over.
-        assert_eq!(refreshes.advance(at(1083.3), period), 60);
-        assert_eq!(refreshes.advance(at(1100.0), period), 1);
+    fn scene<'a>(source: Option<&'a Arc<FilmSource>>, coming: bool) -> Scene<'a> {
+        Scene {
+            entry_id: "e1",
+            source,
+            coming,
+            seconds: Some(2.0),
+            playing: true,
+            period: 1.0 / 60.0,
+        }
     }
 
     #[test]
-    fn counts_what_the_screen_showed() {
-        let mut count = FrameCount::default();
-        for frame in [10, 11, 11, 13, 14, 14, 500, 501] {
-            count.saw(frame, true);
+    fn a_film_that_cannot_play_here_leaves_the_live_scenes() {
+        // No decoder off Android: the show says so once and goes on live.
+        let index = FilmIndex::new(&answer(FilmStatus::Ready, "r1", 0, 600, Some(600)));
+        let source = Arc::new(FilmSource::new(
+            index.expect("a first answer"),
+            Arc::new(|_, _, _| Err(StreamError::Gone)),
+        ));
+        let mut show = FilmShow::default();
+        let mut lines = Lines::new();
+        let clock = PlayClock::default();
+        for _ in 0..3 {
+            let shows = show.update(&clock, &scene(Some(&source), true), &mut lines);
+            assert_eq!(shows, Shows::Live);
         }
-        // 11 again, 12 skipped, 14 again; 500 is a seek.
-        assert_eq!(
-            count.counts,
-            FilmFrames {
-                shown: 8,
-                dropped: 1,
-                repeated: 2,
-                missed: 0,
-            }
-        );
-        // Paused, the same frame is no repeat.
-        count.saw(501, false);
-        assert_eq!(count.counts.repeated, 2);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+
+    #[test]
+    fn the_cover_shows_while_a_film_may_come_and_the_scenes_when_none_will() {
+        let mut show = FilmShow::default();
+        let mut lines = Lines::new();
+        let clock = PlayClock::default();
+        // No answer yet, then a film waiting for its render: the cover.
+        assert_eq!(show.update(&clock, &scene(None, true), &mut lines), Shows::Cover);
+        let queued = FilmIndex::new(&answer(FilmStatus::Queued, "", 0, 0, None));
+        let source = Arc::new(FilmSource::new(
+            queued.expect("a first answer"),
+            Arc::new(|_, _, _| Err(StreamError::Gone)),
+        ));
+        let waiting = scene(Some(&source), true);
+        assert_eq!(show.update(&clock, &waiting, &mut lines), Shows::Cover);
+        // The server makes none.
+        assert_eq!(show.update(&clock, &scene(None, false), &mut lines), Shows::Live);
+        assert!(lines.is_empty(), "{lines:?}");
     }
 }
