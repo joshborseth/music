@@ -17,6 +17,8 @@ import {
   PublicAccessConfig,
   publicServer,
 } from './access/public.ts'
+import { loadAgentToken } from './agent/access.ts'
+import { AgentRoutes } from './agent/routes.ts'
 import { SongAnalysisLive } from './analysis/service.ts'
 import { ArtworkRoutes } from './artwork.ts'
 import { AudioRoutes, AudioSourceLive } from './audio.ts'
@@ -98,19 +100,21 @@ const RpcRoutes = RpcServer.layerHttp({
 )
 
 /**
- * The catalog in both shapes: Effect RPC for the web app, plain JSON under
- * `/tv/` for the TV app. They share one playlist store and one prefetcher.
+ * The catalog in each shape: Effect RPC for the web app, plain JSON under
+ * `/tv/` for the TV app, and MCP tools under `/mcp` for agents. They share one playlist store and one prefetcher.
  */
 const CatalogRoutes = Layer.mergeAll(
   RpcRoutes,
   TvCatalogRoutes,
   MontageRoutes,
+  AgentRoutes,
 ).pipe(
   Layer.provide(YouTubeMusicLive),
   Layer.provide(ArtworkPaletteLive),
   Layer.provide(LyricsLive),
   Layer.provide(LibrariesShared),
   Layer.provide(HubLive),
+  Layer.provide(TvWakerLive),
   Layer.provide(AudioLive),
 )
 
@@ -154,6 +158,7 @@ const ServerLive = Layer.unwrap(
     const accounts = yield* AccountsService
     const handler = yield* HttpRouter.toHttpEffect(AppRoutes)
     const maybePublic = yield* PublicAccessConfig
+    const agentToken = yield* loadAgentToken
     const serveOn = <E, R>(
       server: Layer.Layer<
         HttpServer.HttpServer | HttpPlatform.HttpPlatform,
@@ -169,6 +174,7 @@ const ServerLive = Layer.unwrap(
             onSome: settings => settings.origin,
           }),
           requireSignIn,
+          agentToken,
         })(handler),
         HttpMiddleware.logger,
       ).pipe(Layer.provide(server))

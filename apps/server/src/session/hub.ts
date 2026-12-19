@@ -37,6 +37,7 @@ import { type Listening, hear } from './listening.ts'
 import {
   type Model,
   type Outcome,
+  type SessionMessage,
   appendAutoplay,
   fillDuration,
   initialModel,
@@ -49,6 +50,7 @@ import {
   toSessionState,
   unchanged,
   update,
+  updateAll,
   wakeTimedOut,
 } from './model.ts'
 import {
@@ -64,7 +66,7 @@ import {
   toSaved,
 } from './saved.ts'
 import { readUtcOffsetMinutes } from './utcOffset.ts'
-import { TvWaker } from './wake.ts'
+import { TvWaker, keepWaking } from './wake.ts'
 
 /*
  * One shared playback session for every device. Each WebSocket sends `Hello`
@@ -78,7 +80,10 @@ const SAVE_AFTER = '1 second'
 /** How long the player may drop off (Wi-Fi blip, app restart) before pausing. */
 const PLAYER_GRACE = '15 seconds'
 /** How long a woken TV gets to open the app and connect. */
-const WAKE_TIMEOUT = '60 seconds'
+const WAKE_TIMEOUT = '90 seconds'
+/** What every phone is told when the TV can't be woken from here. */
+const TV_OUT_OF_REACH =
+  'The TV is asleep and off the network. Turn it on with its remote, and the music starts there.'
 /** Only the latest state matters to a slow client. */
 const MAILBOX_SIZE = 32
 /** Timed lyrics are looked up for the current song and the one after it. */
@@ -99,6 +104,9 @@ const OLD_VIDEO_LOOKUPS = 4
 
 /** The one-time repair of songs saved as an album page's music videos. */
 const ALBUM_VIDEOS_REPAIR = 'album-videos'
+
+/** Who changes the session through `control` when there is no TV. */
+const AGENT_DEVICE_ID = 'agent'
 
 /** A volume from a client, kept between 0 and 1. */
 const clampVolume = (level: number): number =>
@@ -128,10 +136,37 @@ export class SessionHub extends Context.Service<
      * while it plays in any. A deploy waits for this to restart the server.
      */
     readonly quietSince: Effect.Effect<number | null>
+    /**
+     * Change the owner's session for someone without a device in it (an
+     * agent, `agent/tools.ts`): every message in one step, so no device
+     * sees half of it. They count as the TV's own, so music that nothing
+     * plays yet goes to the TV, and never to the one asking.
+     */
+    readonly control: (
+      messages: ReadonlyArray<SessionMessage>,
+    ) => Effect.Effect<void>
+    /** The owner's session now, and what its player last reported. */
+    readonly playback: Effect.Effect<Playback>
     /** Drop an account's session and its saved file, once the account is gone. */
     readonly forget: (owner: string) => Effect.Effect<void>
   }
 >()('music/SessionHub') {}
+
+/** A player's latest position report. */
+export interface PlayerProgress {
+  readonly deviceId: string
+  readonly entryId: string
+  readonly positionSeconds: number
+  /** When it came (epoch ms). */
+  readonly at: number
+}
+
+export interface Playback {
+  readonly state: Session.SessionState
+  readonly maybeProgress: Option.Option<PlayerProgress>
+  /** Devices being woken that turned out to be off the network. */
+  readonly unreachable: ReadonlyArray<string>
+}
 
 /** One person's session: their queue, their devices, their playback. */
 interface Room {
@@ -140,6 +175,10 @@ interface Room {
   ) => Effect.Effect<void, never, Scope.Scope>
   readonly states: Stream.Stream<Session.SessionState>
   readonly quietSince: Effect.Effect<number | null>
+  readonly control: (
+    messages: ReadonlyArray<SessionMessage>,
+  ) => Effect.Effect<void>
+  readonly playback: Effect.Effect<Playback>
 }
 
 interface RoomSettings {
@@ -222,6 +261,9 @@ const makeRoom = (settings: RoomSettings) =>
     >()
     /** Whether each TV is on, as Home Assistant last said. */
     const poweredOn = new Map<string, boolean>()
+    /** Devices being woken that are off the network. */
+    const unreachable = new Set<string>()
+    let maybeProgress = Option.none<PlayerProgress>()
     let utcOffsetMinutes = yield* readUtcOffsetMinutes
     let nextConnectionId = 0
     let nextEntryId = nextEntryNumber(model.queue)
@@ -637,28 +679,42 @@ const makeRoom = (settings: RoomSettings) =>
         }),
       )
 
+    /** Wake a device until it connects (its `Hello` ends this) or time is up. */
     const startWaking = (deviceId: string) =>
-      Effect.gen(function* () {
-        yield* FiberMap.run(
+      Effect.suspend(() => {
+        unreachable.delete(deviceId)
+        return FiberMap.run(
           timers,
           `wake:${deviceId}`,
-          Effect.sleep(WAKE_TIMEOUT).pipe(
-            Effect.andThen(
-              apply(current => wakeTimedOut(current, deviceId, Date.now())),
-            ),
-          ),
-        )
-        yield* waker.wake(deviceId).pipe(
-          Effect.catch(error =>
-            Effect.andThen(
+          keepWaking({
+            wake: waker.wake(deviceId),
+            isReachable: Effect.map(waker.isPoweredOn(deviceId), Option.isSome),
+            onUnreachable: Effect.suspend(() => {
+              unreachable.add(deviceId)
+              return Effect.andThen(
+                Effect.logWarning('The TV is off the network', { deviceId }),
+                sendAll(
+                  encodeServerMessage({
+                    _tag: 'Notice',
+                    message: TV_OUT_OF_REACH,
+                  }),
+                ),
+              )
+            }),
+          }).pipe(
+            Effect.timeoutOption(WAKE_TIMEOUT),
+            Effect.catch(error =>
               Effect.logWarning('Waking the TV failed', error.message),
-              Effect.andThen(
-                FiberMap.remove(timers, `wake:${deviceId}`),
-                apply(current => wakeTimedOut(current, deviceId, Date.now())),
-              ),
+            ),
+            Effect.andThen(
+              Effect.suspend(() => {
+                unreachable.delete(deviceId)
+                return apply(current =>
+                  wakeTimedOut(current, deviceId, Date.now()),
+                )
+              }),
             ),
           ),
-          Effect.forkIn(hubScope),
         )
       })
 
@@ -833,6 +889,7 @@ const makeRoom = (settings: RoomSettings) =>
               senderId = message.deviceId
               yield* FiberMap.remove(timers, `lost:${message.deviceId}`)
               yield* FiberMap.remove(timers, `wake:${message.deviceId}`)
+              unreachable.delete(message.deviceId)
               if (knownDevices.size >= KNOWN_DEVICES_CAPACITY) {
                 knownDevices.clear()
               }
@@ -870,6 +927,14 @@ const makeRoom = (settings: RoomSettings) =>
                 deviceId: senderId,
                 entryId: message.entryId,
                 error: message.message,
+              })
+            }
+            if (message._tag === 'Progress') {
+              maybeProgress = Option.some({
+                deviceId: from,
+                entryId: message.entryId,
+                positionSeconds: message.positionSeconds,
+                at: Date.now(),
               })
             }
             let maybePlayed = Option.none<Session.QueueTrack>()
@@ -966,6 +1031,19 @@ const makeRoom = (settings: RoomSettings) =>
       handle,
       states: SubscriptionRef.changes(latestState),
       quietSince: Effect.sync(() => quietSince),
+      control: messages =>
+        apply(current =>
+          updateAll(
+            current,
+            messages,
+            contextFor(waker.devices[0]?.id ?? AGENT_DEVICE_ID),
+          ),
+        ),
+      playback: Effect.sync(() => ({
+        state: toSessionState(model, devices()),
+        maybeProgress,
+        unreachable: [...unreachable],
+      })),
     }
     return room
   })
@@ -1033,6 +1111,8 @@ export const SessionHubLive = Layer.effect(SessionHub)(
       handle: (socket, owner) =>
         Effect.flatMap(roomOf(owner), room => room.handle(socket)),
       states: homeRoom.states,
+      control: homeRoom.control,
+      playback: homeRoom.playback,
       quietSince: Effect.suspend(() =>
         Effect.forEach([...rooms.values()], entry => entry.room.quietSince),
       ).pipe(

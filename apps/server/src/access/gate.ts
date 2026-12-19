@@ -9,6 +9,7 @@ import {
 
 import { JOIN_PATH, SIGN_IN_PATH, SIGN_OUT_PATH } from '@music/shared'
 
+import { MCP_PATH, isAgent } from '../agent/access.ts'
 import type { Accounts, SetCookies } from './accounts.ts'
 import { HOME_OWNER, OWNER_HEADER, USER_HEADER } from './owner.ts'
 import {
@@ -32,6 +33,9 @@ import {
  * the sign-in page or a 401. On the home network it is a guest of the
  * owner's session, as the TV and anyone scanning its QR code have always
  * been.
+ *
+ * The agents' tools (`MCP_PATH`) are apart from all that: they take the
+ * agent token on every listener, and no account or guest reaches them.
  */
 
 /** Answers 204 when the app may load, so the web app can tell (`signIn.ts`). */
@@ -64,6 +68,8 @@ export interface GateConfig {
   readonly origin: string
   /** Whether a request must come from an account (the public address). */
   readonly requireSignIn: boolean
+  /** What an agent must bring to use its tools (`agent/access.ts`). */
+  readonly agentToken: string
 }
 
 /** Counts failed sign-ins, per address and in all, over a window. */
@@ -273,6 +279,29 @@ export const gated =
       if (pathname === SIGN_OUT_PATH && request.method === 'POST') {
         const cookies = yield* accounts.signOut(webHeaders(request))
         return redirectWith(SIGN_IN_PATH, cookies)
+      }
+
+      if (pathname === MCP_PATH) {
+        const maybeAuthorization = Option.fromNullishOr(
+          request.headers['authorization'],
+        )
+        if (!isAgent(maybeAuthorization, config.agentToken)) {
+          return HttpServerResponse.text('The agent token is needed', {
+            status: 401,
+            headers: { ...NO_STORE, 'www-authenticate': 'Bearer' },
+          })
+        }
+        // The tools use the owner's library and session, whoever asks.
+        const headers = HttpHeaders.set(
+          HttpHeaders.removeMany(request.headers, [OWNER_HEADER, USER_HEADER]),
+          OWNER_HEADER,
+          HOME_OWNER,
+        )
+        return yield* Effect.provideService(
+          app,
+          HttpServerRequest.HttpServerRequest,
+          request.modify({ headers }),
+        )
       }
 
       const maybeAccount = yield* accounts.signedIn(webHeaders(request))
