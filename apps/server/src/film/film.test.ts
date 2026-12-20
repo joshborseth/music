@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { BunHttpServer, BunServices } from '@effect/platform-bun'
 import { Tv } from '@music/shared'
 
+import type { VisualPlan } from './plans.ts'
 import {
   type FilmSettings,
   encoderArgs,
@@ -272,7 +273,7 @@ describe('what a film is told', () => {
       [line(1, '♪')],
       [],
     ]) {
-      expect(filmScripts(lines).withLyrics).toBe(bareScript)
+      expect(filmScripts(lines).withLyrics).toEqual(bareScript)
     }
   })
 })
@@ -464,6 +465,7 @@ const setUp = (name: string, seconds: number) => {
   const directory = join(dir, 'films')
   mkdirSync(directory, { recursive: true })
   const workDirectory = join(dir, 'work')
+  let visualPlan: VisualPlan = {}
   const runtime = ManagedRuntime.make(
     Layer.effect(SongFilm)(
       makeSongFilm({
@@ -474,7 +476,9 @@ const setUp = (name: string, seconds: number) => {
         settings: small,
         engine: 'abcdefabcdef',
         direct: videoId =>
-          Effect.succeed(filmScripts(videoId === SUNG ? SUNG_LINES : [])),
+          Effect.sync(() =>
+            filmScripts(videoId === SUNG ? SUNG_LINES : [], visualPlan),
+          ),
         prepare,
       }),
     ).pipe(Layer.provide(BunServices.layer)),
@@ -499,6 +503,10 @@ const setUp = (name: string, seconds: number) => {
         videoIds.map(videoId => ({ videoId })),
       ),
     )
+  const replan = async (videoId: string | null, next: VisualPlan) => {
+    visualPlan = next
+    await Effect.runPromise((await songFilm).replan(videoId))
+  }
   const dispose = async () => {
     await routes.dispose()
     await runtime.dispose()
@@ -528,6 +536,7 @@ const setUp = (name: string, seconds: number) => {
     get,
     film,
     plan,
+    replan,
     dispose,
   }
 }
@@ -682,6 +691,45 @@ describe('films with a fake renderer', () => {
       )
     } finally {
       await again.dispose()
+    }
+  }, 60_000)
+
+  test('a new plan makes a new film, but not under the TV', async () => {
+    process.env['FAKE_FILM_FRAME_MS'] = '20'
+    const { film, plan, replan, dispose } = setUp('planned', 4)
+    const ready = (videoId: string) =>
+      waitFor(async () => {
+        const answer = await film(videoId)
+        return answer.status === 'Ready' ? answer : undefined
+      })
+    try {
+      await plan('Queue:home', [SONG, OTHER])
+      const playing = await waitFor(async () => {
+        const answer = await film(SONG)
+        return answer.readyFrames >= 5 ? answer : undefined
+      })
+      // Told of a new plan mid-song, the render under way goes on, and the
+      // TV reads on in the same film.
+      await replan(null, { intensity: 0.4 })
+      const still = await waitFor(async () => {
+        const answer = await film(SONG, playing.readyFrames)
+        return answer.status === 'Ready' ? answer : undefined
+      })
+      expect(still.render).toBe(playing.render)
+      // The song up next is made by the new plan, not the old.
+      const next = await ready(OTHER)
+      const planned = filmScripts([], { intensity: 0.4 }).bare.key
+      expect(next.streamPath).toContain(`script=${planned}`)
+      // Played again, the first song has the new plan too.
+      const anew = await ready(SONG)
+      expect(anew.streamPath).toContain(`script=${planned}`)
+      // A film made by a plan before is there when it comes back.
+      await plan('Queue:home', [])
+      await replan(SONG, {})
+      expect((await film(SONG)).render).toBe(playing.render)
+    } finally {
+      delete process.env['FAKE_FILM_FRAME_MS']
+      await dispose()
     }
   }, 60_000)
 

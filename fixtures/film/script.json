@@ -1,0 +1,74 @@
+{
+  "lines": [
+    {
+      "startSeconds": 12.5,
+      "text": "Walking through the night",
+      "words": []
+    },
+    {
+      "startSeconds": 16,
+      "text": "All night",
+      "words": [
+        {
+          "startSeconds": 16,
+          "text": "All"
+        },
+        {
+          "startSeconds": 16.4,
+          "text": "night"
+        }
+      ]
+    }
+  ],
+  "show": "lines",
+  "shownLines": [1],
+  "style": "slam",
+  "keyWords": ["night"],
+  "intensity": 0.5,
+  "scenes": [
+    {
+      "startSeconds": 0,
+      "scene": "Swarm"
+    },
+    {
+      "startSeconds": 10,
+      "scene": "Coral"
+    },
+    {
+      "startSeconds": 20,
+      "scene": "Diorama"
+    },
+    {
+      "startSeconds": 30,
+      "scene": "Montage"
+    },
+    {
+      "startSeconds": 40,
+      "scene": "Lasers"
+    },
+    {
+      "startSeconds": 50,
+      "scene": "Mandala"
+    },
+    {
+      "startSeconds": 60,
+      "scene": "Orrery"
+    },
+    {
+      "startSeconds": 70,
+      "scene": "Skyline"
+    },
+    {
+      "startSeconds": 80,
+      "scene": "Marble"
+    },
+    {
+      "startSeconds": 90,
+      "scene": "Fractal"
+    },
+    {
+      "startSeconds": 100,
+      "scene": "Nave"
+    }
+  ]
+}

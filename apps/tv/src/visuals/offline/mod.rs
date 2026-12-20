@@ -32,6 +32,7 @@
 
 mod egl;
 pub(super) mod shaders;
+mod script;
 mod words;
 mod yuv;
 
@@ -108,7 +109,7 @@ struct Options {
     depth: Option<PathBuf>,
     montage: Option<PathBuf>,
     montage_meta: Option<PathBuf>,
-    /// What the film is told, its lyrics above all (`words::Script`).
+    /// What the film is told, its lyrics above all (`script.rs`).
     script: Option<PathBuf>,
     width: u32,
     height: u32,
@@ -689,7 +690,7 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
 
     let script = match &options.script {
         Some(path) => Some(
-            words::Script::parse(&read(path, "--script")?)
+            script::Script::parse(&read(path, "--script")?)
                 .map_err(|error| format!("--script: {error}"))?,
         ),
         None => None,
@@ -861,6 +862,10 @@ fn main(args: Vec<String>) -> Result<(), Failure> {
     listener.new_song();
     listener.jump_show_ahead(0.0);
     let mut director = Director::new(options.seed.unwrap_or(0x5eed));
+    if let Some(script) = &script {
+        listener.set_intensity(script.intensity());
+        director.set_plan(script.plan(&analysis.sections));
+    }
     let dt = 1.0 / fps;
     let mut written = 0usize;
     let mut forced_age = 0.0f32;

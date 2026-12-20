@@ -166,8 +166,13 @@ fn split(text: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Every line of `lines` with its words timed.
-pub fn time(lines: &[LyricLine], onsets: &Onsets, analysis: &Analysis) -> Vec<Line> {
+/// The lines of `lines` that are `chosen`, with their words timed.
+pub fn time(
+    lines: &[LyricLine],
+    chosen: &[bool],
+    onsets: &Onsets,
+    analysis: &Analysis,
+) -> Vec<Line> {
     let until = |index: usize| {
         lines
             .get(index + 1)
@@ -191,7 +196,7 @@ pub fn time(lines: &[LyricLine], onsets: &Onsets, analysis: &Analysis) -> Vec<Li
     lines
         .iter()
         .enumerate()
-        .filter(|(_, line)| !line.text.trim().is_empty())
+        .filter(|(index, line)| chosen[*index] && !line.text.trim().is_empty())
         .filter_map(|(index, line)| {
             let end = until(index);
             let heard = !line.words.is_empty();
@@ -408,7 +413,7 @@ mod tests {
         let starts = [1.0, 1.25, 1.75, 2.0, 2.5];
         let onsets = Onsets::hear(&sung(&starts, 5.0), 44_100);
         let lines = [line(1.05, "one two three four five"), line(3.0, "")];
-        let timed = time(&lines, &onsets, &analysis(5.0));
+        let timed = time(&lines, &vec![true; lines.len()], &onsets, &analysis(5.0));
         assert_eq!(timed.len(), 1);
         for (word, start) in timed[0].words.iter().zip(starts) {
             assert!(
@@ -427,7 +432,7 @@ mod tests {
             line(1.0, "a line nobody can hear (no, no)"),
             line(2.0, "and the next one"),
         ];
-        let timed = time(&lines, &onsets, &analysis(6.0));
+        let timed = time(&lines, &vec![true; lines.len()], &onsets, &analysis(6.0));
         let starts: Vec<f64> = timed[0].words.iter().map(|word| word.start).collect();
         assert!(starts.is_sorted() && starts[0] >= 0.9 && *starts.last().unwrap() < 2.0);
         assert!(timed[0].words.iter().all(|word| word.end > word.start));
@@ -443,6 +448,7 @@ mod tests {
         let onsets = Onsets::hear(&vec![0.0; 44_100 * 12], 44_100);
         let timed = time(
             &[line(1.0, "four words and done"), line(11.0, "")],
+            &[true; 2],
             &onsets,
             &analysis(12.0),
         );

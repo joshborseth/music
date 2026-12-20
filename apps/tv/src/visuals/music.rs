@@ -182,6 +182,8 @@ pub struct Song<'a> {
 /// Listens to the TV's output and follows the song's timeline.
 pub struct Listener {
     analyzer: Analyzer,
+    /// How wild songs may look (`set_intensity`).
+    wildness: f32,
     /// The newest bands, waveform and history, as bytes for the textures.
     pub spectrum: [u8; BANDS],
     pub wave: [u8; WAVE],
@@ -257,6 +259,7 @@ impl Listener {
     pub fn new() -> Self {
         Self {
             analyzer: Analyzer::new(),
+            wildness: USUAL_INTENSITY,
             spectrum: [0; BANDS],
             wave: [128; WAVE],
             history: vec![0; BANDS * HISTORY_ROWS],
@@ -303,6 +306,14 @@ impl Listener {
             drive: 0.0,
             time: 0.0,
         }
+    }
+
+    /// How wild songs may look from now on, 0 (still) to 1: their ceiling
+    /// is this share of what their drive allows, so the scenes picked, how
+    /// hard they move, the strobes, and the landings all follow.
+    #[cfg_attr(not(any(test, feature = "film")), allow(dead_code))]
+    pub fn set_intensity(&mut self, intensity: f32) {
+        self.wildness = intensity;
     }
 
     /// True once since the history last changed (a new row to upload).
@@ -618,7 +629,7 @@ impl Listener {
         // loudest chorus scores as high as a club track's drop. The song's
         // drive (its hits and its grit, whatever the volume) caps how wild
         // its loudest part looks.
-        let ceiling = intensity_ceiling(analysis.drive);
+        let ceiling = intensity_ceiling(analysis.drive) * self.wildness;
         music.ceiling = ceiling;
         music.intensity = ceiling
             * match music.section {
@@ -987,6 +998,10 @@ fn energy_around(analysis: &Analysis, t: f64) -> f32 {
     curve[from..=to].iter().sum::<f32>() / (to - from + 1) as f32
 }
 
+/// How wild songs look when nobody says (`Listener::set_intensity`): a notch
+/// calmer than they could.
+pub const USUAL_INTENSITY: f32 = 0.75;
+
 /// The most intense a song with `drive` (0 to 1, see `Analysis::drive`)
 /// looks, at its loudest: a piano ballad tops out among the calm scenes,
 /// a club track reaches the wildest.
@@ -1277,6 +1292,7 @@ mod tests {
         club.drive = 0.8;
         let peak = |analysis: &Analysis| {
             let mut listener = Listener::new();
+            listener.set_intensity(1.0);
             play(&mut listener, analysis, 18.0, 24.0)
                 .last()
                 .map_or(0.0, |music| music.intensity)
@@ -1286,9 +1302,25 @@ mod tests {
     }
 
     #[test]
+    fn the_intensity_lowers_how_wild_a_song_may_look() {
+        let analysis = song();
+        let ceiling = |intensity: f32| {
+            let mut listener = Listener::new();
+            listener.set_intensity(intensity);
+            let music = play(&mut listener, &analysis, 18.0, 24.0).pop().unwrap();
+            assert!(music.intensity <= music.ceiling);
+            music.ceiling
+        };
+        assert!((ceiling(0.5) - 0.5 * ceiling(1.0)).abs() < 1e-4);
+        let usual = play(&mut Listener::new(), &analysis, 18.0, 24.0);
+        assert!(usual.last().unwrap().ceiling < ceiling(1.0));
+    }
+
+    #[test]
     fn a_drop_builds_then_lands_once() {
         let analysis = song();
         let mut listener = Listener::new();
+        listener.set_intensity(1.0);
         // Heard time: the frame drawn at 15.95 s shows at 15.985 s.
         let before = play(&mut listener, &analysis, 6.0, 15.95);
         assert!(before[0].tension == 0.0);
