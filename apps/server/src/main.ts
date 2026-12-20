@@ -46,6 +46,7 @@ import { TvWakerLive } from './session/wake.ts'
 import { TvAppRoutes, TvUpdatingRoute } from './tvApp.ts'
 import { TvCatalogRoutes } from './tvCatalog/routes.ts'
 import { WebAppRoutes } from './webApp.ts'
+import { WordTimesLive } from './words/service.ts'
 import { YouTubeMusicLive } from './youtubeMusic/service.ts'
 
 const DEFAULT_PORT = 3001
@@ -79,6 +80,7 @@ const AudioLive = PrefetcherLive.pipe(
     ),
   ),
   Layer.provideMerge(VisualPlansLive),
+  Layer.provideMerge(WordTimesLive),
   Layer.provideMerge(SongMontageLive.pipe(Layer.provide(YouTubeMusicLive))),
   Layer.provideMerge(SongAnalysisLive),
   Layer.provideMerge(CoverDepthLive),

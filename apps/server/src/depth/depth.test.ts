@@ -17,8 +17,9 @@ import sharp from 'sharp'
 
 import { BunServices } from '@effect/platform-bun'
 
+import { ensureModel, fileSha256 } from '../modelFile.ts'
 import { type DepthCache, makeDepthCache } from './cache.ts'
-import { ensureModel, fileSha256 } from './model.ts'
+import { MODEL } from './model.ts'
 import {
   DEPTH_SIDE,
   INPUT_SIDE,
@@ -365,11 +366,19 @@ describe('the depth model file', () => {
       new Bun.CryptoHasher('sha256').update('weights').digest('hex'),
     )
     const good = await Effect.runPromise(
-      Effect.exit(ensureModel(file, false, { url: 'unused', sha256 })),
+      Effect.exit(
+        ensureModel(file, false, { name: 'model', url: 'unused', sha256 }),
+      ),
     )
     expect(good).toEqual(Exit.succeed(file))
     const bad = await Effect.runPromise(
-      Effect.exit(ensureModel(file, false, { url: 'unused', sha256: '00' })),
+      Effect.exit(
+        ensureModel(file, false, {
+          name: 'model',
+          url: 'unused',
+          sha256: '00',
+        }),
+      ),
     )
     expect(Exit.isFailure(bad)).toBe(true)
   })
@@ -377,7 +386,7 @@ describe('the depth model file', () => {
   test('is not downloaded when that is off', async () => {
     const missing = join(await dir, 'missing.onnx')
     const exit = await Effect.runPromise(
-      Effect.exit(ensureModel(missing, false)),
+      Effect.exit(ensureModel(missing, false, MODEL)),
     )
     expect(Exit.isFailure(exit)).toBe(true)
   })
@@ -387,6 +396,7 @@ describe('the depth model file', () => {
     const exit = await Effect.runPromise(
       Effect.exit(
         ensureModel(missing, true, {
+          name: 'model',
           url: 'http://127.0.0.1:9/model.onnx',
           sha256: '00',
         }),
@@ -410,7 +420,11 @@ describe('the depth model file', () => {
     try {
       const file = join(await dir, 'cut-off.onnx')
       await writeFile(file, 'the real wei')
-      const model = { url: `http://127.0.0.1:${server.port}/m`, sha256 }
+      const model = {
+        name: 'model',
+        url: `http://127.0.0.1:${server.port}/m`,
+        sha256,
+      }
       const refused = await Effect.runPromise(
         Effect.exit(ensureModel(file, false, model)),
       )
@@ -446,6 +460,7 @@ describe('the depth model file', () => {
       const exit = await Effect.runPromise(
         Effect.exit(
           ensureModel(missing, true, {
+            name: 'model',
             url: `http://127.0.0.1:${server.port}/m`,
             sha256: '00',
             downloadTimeout: '200 millis',
