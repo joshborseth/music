@@ -522,8 +522,11 @@ struct Run {
     steady: u32,
     /// The frames read so far, up to this one.
     read: Arc<AtomicUsize>,
-    /// It has been in step before.
+    /// Enough of it was read to start.
     opened: bool,
+    /// It has been in step: what it misses from here on can be seen. Before
+    /// that the decoder is warming up behind the cover.
+    seen: bool,
 }
 
 impl Run {
@@ -544,6 +547,14 @@ impl Run {
             steady: 0,
             read: Arc::default(),
             opened: false,
+            seen: false,
+        }
+    }
+
+    /// Add to the frames' count, once the film can be seen.
+    fn count(&self, shared: &Shared, add: impl FnOnce(&mut FilmFrames)) {
+        if self.seen {
+            add(&mut lock(&shared.frames));
         }
     }
 
@@ -553,6 +564,7 @@ impl Run {
         let enough = self.schedule.clamp(target + READ_AHEAD);
         self.opened |= self.read.load(Ordering::Relaxed) > enough;
         if self.steady >= STEADY && self.opened {
+            self.seen = true;
             *lock(&shared.stepped) = Some(Instant::now());
             shared.in_step.store(self.order, Ordering::Relaxed);
         }
@@ -718,13 +730,14 @@ fn turn(
             late => {
                 if let Some((_, frame)) = late {
                     // Its frame wasn't there in time: the last one stays.
-                    let mut frames = lock(&shared.frames);
-                    if run.schedule.has_fed(frame) {
-                        frames.undecoded += 1;
-                    } else {
-                        frames.unread += 1;
-                    }
-                    drop(frames);
+                    let fed = run.schedule.has_fed(frame);
+                    run.count(shared, |frames| {
+                        if fed {
+                            frames.undecoded += 1;
+                        } else {
+                            frames.unread += 1;
+                        }
+                    });
                     run.steady = 0;
                     run.due = None;
                 }
@@ -732,7 +745,7 @@ fn turn(
                     break;
                 };
                 if refreshes > 1 {
-                    lock(&shared.frames).overslept += refreshes - 1;
+                    run.count(shared, |frames| frames.overslept += refreshes - 1);
                 }
                 // Where the song will be when that refresh is on the screen.
                 let ahead = (Slots::on_screen(at, period) - now_nanos()) as f64 / 1e9;
@@ -770,7 +783,7 @@ fn turn(
         // The frame already up is the one due (a pause): nothing to show.
         if run.showing == Some(target) {
             if playing {
-                lock(&shared.frames).repeated += 1;
+                run.count(shared, |frames| frames.repeated += 1);
             }
             run.due = None;
             run.steady(shared, target);
@@ -805,12 +818,12 @@ fn turn(
                 let skipped = run
                     .showing
                     .map_or(0, |last| frame.saturating_sub(last + 1));
-                let mut frames = lock(&shared.frames);
-                frames.shown += 1;
-                if (1..super::SEEK_FRAMES).contains(&skipped) {
-                    frames.dropped += skipped as u32;
-                }
-                drop(frames);
+                run.count(shared, |frames| {
+                    frames.shown += 1;
+                    if (1..super::SEEK_FRAMES).contains(&skipped) {
+                        frames.dropped += skipped as u32;
+                    }
+                });
                 run.schedule.showed(frame);
                 run.showing = Some(frame);
                 run.due = None;
