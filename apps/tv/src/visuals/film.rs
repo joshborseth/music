@@ -82,17 +82,22 @@ impl FilmSource {
 /// Frames fed to the decoder ahead of the one showing, so a frame is
 /// always decoded before its turn: a fifth of a second at 60 fps.
 pub(super) const AHEAD: usize = 12;
-/// Frames the fetcher reads in one request: two seconds at 60 fps, about
-/// 3.5 MB at the server's 14 Mbit/s cap. The first read after a seek is one
-/// keyframe's worth (`keyframe_every`), so a start waits for less.
-pub(super) const BATCH: usize = 120;
+/// Frames the fetcher reads in one request: a third of a second at 60 fps,
+/// about 600 KB at the server's 14 Mbit/s cap. Reading two seconds at once
+/// kept the TV's decoder waiting: nearly every refresh the film missed came
+/// as one of those bursts did.
+pub(super) const BATCH: usize = 20;
+/// The rest between two reads, once the film has `READ_AHEAD` to play: the
+/// wait is filled at twice the pace it is played at, not in one burst. A
+/// read that took longer than this is followed by the next at once.
+pub(super) const READ_REST: Duration = Duration::from_millis(120);
 /// A film takes over with this many frames read past the one due: shown on
 /// its first second alone, it froze until the next one came.
 pub(super) const READ_AHEAD: usize = 60;
 /// Frames that wait between the fetcher and the decoder: eight seconds at
 /// 60 fps. The server's disk has gone two seconds without an answer, and
 /// this is what plays on meanwhile.
-pub(super) const WAITING: usize = 4 * BATCH;
+pub(super) const WAITING: usize = 480;
 /// Times in a row a read of the stream may fail before the film gives up.
 pub(super) const FETCH_TRIES: u32 = 5;
 
@@ -434,17 +439,10 @@ pub(super) fn split_frames(offsets: &[u64], from: usize, to: usize, bytes: &[u8]
         .collect()
 }
 
-/// The frames the next read takes, `from` up to the end: a batch (one
-/// keyframe's worth for the first two reads after a seek, `reads` so far),
-/// never past the ready frames. `None` while the frame `from` isn't
-/// rendered yet.
-pub(super) fn next_read(from: usize, ready: usize, reads: u32, key_every: usize) -> Option<usize> {
-    let batch = if reads < 2 {
-        key_every.clamp(1, BATCH)
-    } else {
-        BATCH
-    };
-    (from < ready).then(|| (from + batch).min(ready))
+/// Where the next read, from the frame `from`, ends: a batch on, never past
+/// the ready frames. `None` while the frame `from` isn't rendered yet.
+pub(super) fn next_read(from: usize, ready: usize) -> Option<usize> {
+    (from < ready).then(|| (from + BATCH).min(ready))
 }
 
 /// Refreshes filled ahead of the one under way: the film's thread may be
@@ -1191,12 +1189,10 @@ mod tests {
 
     #[test]
     fn reads_only_frames_that_are_rendered() {
-        // After a seek, a keyframe's worth first; then two seconds.
-        assert_eq!(next_read(120, 1000, 0, 60), Some(180));
-        assert_eq!(next_read(180, 1000, 2, 60), Some(300));
+        assert_eq!(next_read(180, 1000), Some(200));
         // Never past the ready frames, and nothing while there are none.
-        assert_eq!(next_read(900, 950, 2, 60), Some(950));
-        assert_eq!(next_read(950, 950, 2, 60), None);
+        assert_eq!(next_read(940, 950), Some(950));
+        assert_eq!(next_read(950, 950), None);
     }
 
     fn answer(

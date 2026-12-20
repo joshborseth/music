@@ -60,14 +60,10 @@
     },
     {
       "startSeconds": 80,
-      "scene": "Marble"
-    },
-    {
-      "startSeconds": 90,
       "scene": "Fractal"
     },
     {
-      "startSeconds": 100,
+      "startSeconds": 90,
       "scene": "Nave"
     }
   ]

@@ -27,7 +27,8 @@ export const SCENES = [
   { name: 'Coral', about: 'a reef that slowly grows. Calm, organic.' },
   {
     name: 'Diorama',
-    about: 'the cover art itself, in deep relief, the camera moving past it.',
+    about:
+      'the cover art itself, in deep relief, the camera moving past it. The calmest.',
   },
   {
     name: 'Montage',
@@ -41,10 +42,9 @@ export const SCENES = [
   { name: 'Mandala', about: 'a turning kaleidoscope. Hypnotic, medium.' },
   {
     name: 'Orrery',
-    about: 'planets and rings in orbit. Spacious, medium.',
+    about: 'planets and rings in orbit. Spacious, fairly calm.',
   },
   { name: 'Skyline', about: 'a flight through a city at night. Driving.' },
-  { name: 'Marble', about: 'ink flowing like liquid stone. The calmest.' },
   {
     name: 'Fractal',
     about: 'falling into an endless 3D structure. Intense, very wild.',

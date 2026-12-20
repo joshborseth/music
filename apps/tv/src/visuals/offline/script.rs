@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn a_planned_scene_goes_to_the_section_its_time_is_in() {
         let script = Script {
-            scenes: [(0.0, "Marble"), (9.6, "lasers"), (25.0, "Unheard of")]
+            scenes: [(0.0, "Coral"), (9.6, "lasers"), (25.0, "Unheard of")]
                 .map(|(start_seconds, scene)| PlannedScene {
                     start_seconds,
                     scene: scene.to_owned(),
@@ -153,6 +153,6 @@ mod tests {
             .iter()
             .map(|scene| scene.map(|scene| SCENES[scene].name))
             .collect();
-        assert_eq!(names, [Some("Marble"), Some("Lasers"), None]);
+        assert_eq!(names, [Some("Coral"), Some("Lasers"), None]);
     }
 }

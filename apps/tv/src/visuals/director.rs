@@ -929,35 +929,35 @@ mod tests {
 
     #[test]
     fn a_planned_scene_shows_for_its_whole_section_and_the_rest_are_picked() {
-        let marble = scene_index("Marble");
+        let coral = scene_index("Coral");
         let mut director = Director::new(7);
-        director.set_plan(vec![None, Some(marble), None]);
+        director.set_plan(vec![None, Some(coral), None]);
         let mut verse = music(section(0, SectionKind::Verse, 0, 0.9));
         let shot = settle(&mut director, &verse);
-        assert_ne!(shot.current.scene, marble);
+        assert_ne!(shot.current.scene, coral);
         // A loud chorus would never get the calmest scene by itself, the
         // climax landing in it wants the wildest, and minutes of it move on.
         let mut chorus = music(section(1, SectionKind::Chorus, 1, 1.0));
-        assert_eq!(settle(&mut director, &chorus).current.scene, marble);
+        assert_eq!(settle(&mut director, &chorus).current.scene, coral);
         chorus.parts.cue.climax = 1.0;
         chorus.drop_landed = true;
-        assert_eq!(settle(&mut director, &chorus).current.scene, marble);
+        assert_eq!(settle(&mut director, &chorus).current.scene, coral);
         chorus.parts.cue.climax = 0.0;
         chorus.drop_landed = false;
         chorus.on_downbeat = true;
         for _ in 0..60 * 200 {
-            assert_eq!(director.direct(&chorus, Some("song")).current.scene, marble);
+            assert_eq!(director.direct(&chorus, Some("song")).current.scene, coral);
         }
         verse.section = section(2, SectionKind::Verse, 0, 0.9);
-        assert_ne!(settle(&mut director, &verse).current.scene, marble);
+        assert_ne!(settle(&mut director, &verse).current.scene, coral);
         // One that can't be drawn is picked like any other.
         let mut available = [true; SCENES.len()];
-        available[marble] = false;
+        available[coral] = false;
         let mut director = Director::new(7);
-        director.set_plan(vec![Some(marble)]);
+        director.set_plan(vec![Some(coral)]);
         director.set_available(available);
         verse.section = section(0, SectionKind::Verse, 0, 0.9);
-        assert_ne!(settle(&mut director, &verse).current.scene, marble);
+        assert_ne!(settle(&mut director, &verse).current.scene, coral);
     }
 
     #[test]

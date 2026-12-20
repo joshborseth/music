@@ -177,7 +177,6 @@ const SCENES: ReadonlyArray<SceneDef> = [
       },
     ],
   },
-  { name: 'Marble', file: 'marble.glsl' },
   { name: 'Fractal', file: 'fractal.glsl' },
   {
     name: 'Nave',
@@ -1941,11 +1940,11 @@ const live = () => {
           .map(name => SCENES.findIndex(def => def.name === name))
           .filter(index => index >= 0)
       const pool: Record<string, ReadonlyArray<number>> = {
-        Intro: named('Marble', 'Coral', 'Orrery'),
+        Intro: named('Coral', 'Orrery'),
         Verse: named('Mandala', 'Orrery', 'Skyline'),
         Build: named('Skyline', 'Nave'),
         Drop: named('Lasers', 'Fractal', 'Nave'),
-        Breakdown: named('Marble', 'Coral', 'Mandala'),
+        Breakdown: named('Coral', 'Mandala'),
       }
       const options = pool[music.section] ?? [0]
       const choice = options[Math.floor(music.beats / 32) % options.length] ?? 0

@@ -398,7 +398,7 @@ describe('the agents’ tools', () => {
     })
     expect(replanned).toEqual([null])
     for (const wrong of [
-      { scenes: [{ startSeconds: 0, scene: 'Marble' }] },
+      { scenes: [{ startSeconds: 0, scene: 'Coral' }] },
       { songId: 'abc123', lyrics: 'lines' },
       { songId: '../etc', intensity: 1 },
     ]) {
