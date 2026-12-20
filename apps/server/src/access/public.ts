@@ -12,6 +12,7 @@ import {
 
 import { BunHttpServer } from '@effect/platform-bun'
 
+import { commitWithoutWaiting } from '../sqlite.ts'
 import { type Accounts, makeAccounts } from './accounts.ts'
 import { keptSecret } from './secret.ts'
 
@@ -66,7 +67,7 @@ export const AccountsLive = Layer.effect(AccountsService)(
     const db = yield* Effect.acquireRelease(
       Effect.sync(() => {
         const database = new Database(file, { create: true })
-        database.run('PRAGMA journal_mode = WAL')
+        commitWithoutWaiting(database, 'Kept')
         return database
       }),
       database => Effect.sync(() => database.close()),

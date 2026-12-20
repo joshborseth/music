@@ -33,6 +33,7 @@ import {
   mosaicCovers,
 } from '@music/shared'
 
+import { commitWithoutWaiting } from '../sqlite.ts'
 import { cleanVideoTitle } from '../youtubeMusic/mapping.ts'
 
 const LIKED_TITLE = 'Liked Songs'
@@ -322,7 +323,7 @@ const errorMessage = (cause: unknown): string =>
   cause instanceof Error ? cause.message : globalThis.String(cause)
 
 const migrate = (db: Database): void => {
-  db.run('PRAGMA journal_mode = WAL')
+  commitWithoutWaiting(db, 'Kept')
   db.run('PRAGMA foreign_keys = ON')
   const [versionRow] = decodeRows(VersionRow)(
     db.query('PRAGMA user_version').all(),

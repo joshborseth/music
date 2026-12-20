@@ -291,10 +291,13 @@ struct SongMontage {
     pending: bool,
 }
 
-/// The film of one song (`visuals/film.rs`): its index as far as the
-/// server has said, growing while it renders.
+/// The film of one song (`visuals/film.rs`), with its lyrics drawn into it
+/// or without: its index as far as the server has said, growing while it
+/// renders.
 struct SongFilm {
     video_id: String,
+    /// How it was asked for. A song without lyrics has one film, both ways.
+    lyrics: bool,
     source: Option<Arc<FilmSource>>,
     pending: bool,
     next_ask: Instant,
@@ -336,6 +339,8 @@ pub struct Ui {
     montage: Option<SongMontage>,
     /// The films of the song playing now and of the one up next.
     films: Vec<SongFilm>,
+    /// The film showing has the song's lyrics in it: no subtitles.
+    film_sings: bool,
     capture_timer: Timer,
     ok_down: Option<Instant>,
     ok_held: bool,
@@ -420,6 +425,7 @@ impl Ui {
             shown_notice: String::new(),
             shown_scan_code: false,
             clock,
+            film_sings: false,
             shown_lyric_rows: Vec::new(),
             shown_subtitle: lyrics::Subtitle::default(),
         };
@@ -896,7 +902,7 @@ impl Ui {
     /// Redraw the timed lyrics (subtitles or full column) only when a row changed.
     fn draw_lyric_rows(&mut self) {
         let rows = self.timed_lyric_rows().unwrap_or_default();
-        let subtitle = if self.nav.lyrics_display == LyricsDisplay::Subtitles {
+        let subtitle = if self.nav.lyrics_display == LyricsDisplay::Subtitles && !self.film_sings {
             lyrics::subtitle(&rows)
         } else {
             lyrics::Subtitle::default()
@@ -951,19 +957,45 @@ impl Ui {
         } else {
             None
         };
+        let sings = stage
+            .as_ref()
+            .and_then(|stage| stage.film.as_ref())
+            .is_some_and(|film| film.index().lyrics);
         self.visuals.set_stage(&app, stage);
         app.set_has_visuals(self.visuals.drawing());
         app.set_film_shows(self.visuals.film_shows());
+        let sings = self.visuals.film_shows() && sings;
+        if sings != self.film_sings {
+            self.film_sings = sings;
+            self.draw_lyric_rows();
+        }
     }
 
     /// What the visuals need about the song playing now.
     fn stage(&mut self, subtitles: bool, full_lyrics: bool) -> Option<Stage> {
         let entry = self.nav.session.current_entry()?.clone();
-        let film = self.film_for(&entry.track.video_id, true);
-        let film_coming = self
-            .films
-            .iter()
-            .any(|song| song.video_id == entry.track.video_id && !song.gone);
+        let lyrics = self.nav.lyrics_display == LyricsDisplay::Subtitles;
+        let film = self.film_for(&entry.track.video_id, lyrics, true);
+        let film_coming = self.films.iter().any(|song| {
+            song.video_id == entry.track.video_id && song.lyrics == lyrics && !song.gone
+        });
+        // Lyrics were just turned on or off: the film that was showing goes
+        // on until the other one, rendering now, can take over.
+        let seconds = match self.clock.seconds() {
+            Some((id, seconds)) if id == entry.entry_id => seconds,
+            _ => self.nav.session.position_seconds,
+        };
+        let starts = |film: &Arc<FilmSource>| film.may_start(seconds);
+        let film = if film.as_ref().is_some_and(starts) {
+            film
+        } else {
+            self.films
+                .iter()
+                .find(|song| song.video_id == entry.track.video_id && song.lyrics != lyrics)
+                .and_then(|song| song.source.clone())
+                .filter(starts)
+                .or(film)
+        };
         // Only the live scenes are drawn from these: a film is whole.
         let (analysis, depth, montage) = if film_coming && !self.visuals.live() {
             (None, None, None)
@@ -1000,7 +1032,7 @@ impl Ui {
         if let Some(next) = &next
             && started
         {
-            self.film_for(next, false);
+            self.film_for(next, lyrics, false);
         }
         let current = entry.track.video_id.as_str();
         self.films
@@ -1206,24 +1238,29 @@ impl Ui {
         self.update_visuals();
     }
 
-    /// The song's film, as far as the server has said, asking it when due:
-    /// once for a song up next, and (`follow`) for the song playing about
-    /// every second until the film is whole.
-    fn film_for(&mut self, video_id: &str, follow: bool) -> Option<Arc<FilmSource>> {
+    /// The song's film, with its `lyrics` in it or without, as far as the
+    /// server has said, asking it when due: once for a song up next, and
+    /// (`follow`) for the song playing about every second until the film is
+    /// whole.
+    fn film_for(
+        &mut self,
+        video_id: &str,
+        lyrics: bool,
+        follow: bool,
+    ) -> Option<Arc<FilmSource>> {
         let now = Instant::now();
-        if !self.films.iter().any(|song| song.video_id == video_id) {
+        let is_it = |song: &SongFilm| song.video_id == video_id && song.lyrics == lyrics;
+        if !self.films.iter().any(is_it) {
             self.films.push(SongFilm {
                 video_id: video_id.to_owned(),
+                lyrics,
                 source: None,
                 pending: false,
                 next_ask: now,
                 gone: false,
             });
         }
-        let song = self
-            .films
-            .iter_mut()
-            .find(|song| song.video_id == video_id)?;
+        let song = self.films.iter_mut().find(|song| is_it(song))?;
         let from = match &song.source {
             None => Some(0),
             Some(source) if follow => {
@@ -1243,22 +1280,46 @@ impl Ui {
             let wanted = video_id.to_owned();
             let video_id = video_id.to_owned();
             self.spawn(
-                async move { catalog.film(&wanted, from as u64).await },
-                move |ui, result| ui.on_film(&video_id, result),
+                async move { catalog.film(&wanted, from as u64, lyrics).await },
+                move |ui, result| ui.on_film(&video_id, lyrics, result),
             );
         }
         source
     }
 
-    fn on_film(&mut self, video_id: &str, result: Result<Option<catalog::TvFilm>, String>) {
+    fn on_film(
+        &mut self,
+        video_id: &str,
+        lyrics: bool,
+        result: Result<Option<catalog::TvFilm>, String>,
+    ) {
         let catalog = self.catalog.clone();
         let runtime = self.runtime.clone();
-        let Some(song) = self.films.iter_mut().find(|song| song.video_id == video_id) else {
+        // The film the other way, which is this one too when the song has
+        // no lyrics: then it plays on as it is.
+        let other = self
+            .films
+            .iter()
+            .find(|song| song.video_id == video_id && song.lyrics != lyrics)
+            .and_then(|song| song.source.clone());
+        let Some(song) = self
+            .films
+            .iter_mut()
+            .find(|song| song.video_id == video_id && song.lyrics == lyrics)
+        else {
             return;
         };
         song.pending = false;
         song.next_ask = Instant::now() + FILM_POLL;
         match result {
+            Ok(Some(film))
+                if song.source.is_none()
+                    && film.ready_frames > 0
+                    && let Some(other) =
+                        other.filter(|other| other.index().stream_path == film.stream_path) =>
+            {
+                song.source = Some(other);
+            }
             Ok(Some(film)) => match &song.source {
                 Some(source) => match source.index().merge(&film) {
                     Merged::Grew => {}
@@ -1276,7 +1337,8 @@ impl Ui {
                 None => match FilmIndex::new(&film) {
                     Some(index) => {
                         log::info!(
-                            "film of {video_id}: {:?}, {} of {} frames ready",
+                            "film of {video_id}{}: {:?}, {} of {} frames ready",
+                            if film.lyrics { " with its lyrics" } else { "" },
                             film.status,
                             film.ready_frames,
                             film.frames
@@ -1596,17 +1658,23 @@ impl Ui {
         app.set_loading(session.loading);
         // While a seek is picked, the bar and the time show where it goes.
         let shown = self.nav.shown_position(Instant::now());
-        app.set_position_text(clock(shown).into());
+        let position = clock(shown);
+        let second_passed = app.get_position_text() != position.as_str();
+        app.set_position_text(position.into());
         app.set_duration_text(clock(session.duration_seconds).into());
         let progress = if session.duration_seconds > 0.0 {
             (shown / session.duration_seconds) as f32
         } else {
             0.0
         };
-        // At rest over the song's film, the line along the bottom moves now
-        // and then: each move redraws the window.
+        // Each move of the bar redraws the window, which costs the song's
+        // film a refresh: over one, the bar moves with the seconds beside
+        // it, and the line along the bottom now and then.
         let moved = (progress - app.get_progress()).abs();
-        if !self.visuals.film_shows() || self.nav.controls_shown() || moved >= PROGRESS_STEP {
+        if !self.visuals.film_shows()
+            || (self.nav.controls_shown() && (second_passed || self.nav.scrub.is_some()))
+            || moved >= PROGRESS_STEP
+        {
             app.set_progress(progress);
         }
         app.set_seek_focused(self.nav.on_seek_bar());

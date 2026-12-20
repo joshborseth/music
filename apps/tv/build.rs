@@ -29,6 +29,8 @@ fn film_version() {
         "src/visualizer.rs",
         "src/audio/scope.rs",
         "src/catalog.rs",
+        // The lyrics' letters.
+        "ui/fonts/InterDisplay-ExtraBold.ttf",
     ];
     let mut files = Vec::new();
     for input in inputs {

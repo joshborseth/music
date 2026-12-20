@@ -1144,7 +1144,9 @@ export component App inherits Window {
         }
 
         // Resting progress hairline along the bottom safe area; hidden while
-        // the full scrubbable seek bar is up with the controls.
+        // the full scrubbable seek bar is up with the controls. A film has
+        // its own, in the same place (`words.frag`), so nothing here moves
+        // over it.
         Rectangle {
             x: Metrics.safe-x + stage.shift-x;
             y: root.height - Metrics.u * 1.45 + stage.shift-y;
@@ -1152,16 +1154,16 @@ export component App inherits Window {
             height: Metrics.u * 0.24;
             border-radius: self.height / 2;
             background: #ffffff28;
-            opacity: stage.dock-open ? 0 : 1;
+            opacity: stage.dock-open || root.film-shows ? 0 : 1;
             visible: self.opacity > 0;
-            animate opacity { duration: 220ms; }
+            animate opacity { duration: root.film-shows ? 0ms : 220ms; }
             animate width { duration: Theme.smooth; easing: ease-out; }
             Rectangle {
                 x: 0;
                 width: parent.width * clamp(root.progress, 0, 1);
                 border-radius: parent.border-radius;
                 background: #ffffffe0;
-                animate width { duration: root.film-shows ? 0ms : 250ms; }
+                animate width { duration: 250ms; }
             }
         }
 
@@ -1404,7 +1406,7 @@ export component App inherits Window {
                             width: parent.width * seek-bar.done;
                             border-radius: parent.border-radius;
                             background: root.scrubbing ? Theme.green-deep : white;
-                            animate width { duration: root.scrubbing ? 90ms : 250ms; }
+                            animate width { duration: root.scrubbing ? 90ms : root.film-shows ? 0ms : 250ms; }
                         }
                     }
                     if root.seek-focused: Rectangle {
@@ -1414,7 +1416,7 @@ export component App inherits Window {
                         height: self.width;
                         border-radius: self.width / 2;
                         background: white;
-                        animate x { duration: root.scrubbing ? 90ms : 250ms; }
+                        animate x { duration: root.scrubbing ? 90ms : root.film-shows ? 0ms : 250ms; }
                     }
                 }
                 Text {

@@ -28,6 +28,7 @@ import { VIDEO_ID } from '../audio.ts'
 import { AudioStore } from '../audioStore.ts'
 import { makeFailureMemory } from '../background.ts'
 import { CoverDepth, depthKey } from '../depth/service.ts'
+import { TimedLyrics } from '../lyrics/service.ts'
 import { SongMontage } from '../montage/service.ts'
 import { largestArtworkUrl } from '../tvCatalog/mapping.ts'
 import { YouTubeMusic } from '../youtubeMusic/service.ts'
@@ -39,6 +40,7 @@ import {
   nvencWorks,
   renderFilm,
 } from './render.ts'
+import { type FilmScript, type FilmScripts, filmScripts } from './script.ts'
 
 /*
  * Each song's film for the TV: its visuals rendered ahead by `music-film`
@@ -50,8 +52,11 @@ import {
  * while it renders, frame by frame as they are encoded, so the TV can start
  * on it at once. Finished films are kept on disk under a size cap, the
  * least lately shown dropped first, by the engine that made them (the
- * renderer's version and the encoding settings): a film from another
- * engine is never served, and is deleted first.
+ * renderer's version and the encoding settings) and by their script (the
+ * lyrics drawn into them, `script.ts`): a film from another engine is never
+ * served, and is deleted first. A song has a film with its lyrics and one
+ * without, made only when the TV wants them: the songs up next are made the
+ * way the TV last asked.
  */
 
 /** Bump when the encoding changes in a way `FilmSettings` doesn't show. */
@@ -72,6 +77,33 @@ const COVER_SIZE = 544
 const COVER_TIMEOUT = Duration.seconds(15)
 /** How long a render waits for a cover's depth or a montage it doesn't have. */
 const EXTRAS_WAIT = Duration.seconds(1)
+/** A song's lyrics are looked up again after this long, if it had none. */
+const SCRIPTS_RETRY_MS = 30 * 60 * 1000
+const SCRIPTS_KEPT = 300
+/**
+ * A song longer than this is encoded straight to the disk: its stream might
+ * not fit in RAM.
+ */
+const LONGEST_IN_RAM_SECONDS = 8 * 60
+/** `music-film` reads the song as mono 32-bit samples at 44.1 kHz. */
+const PCM_BYTES_PER_SECOND = 44_100 * 4
+/** Finished films whose frame index is kept in memory. */
+const INDEXES_KEPT = 4
+/**
+ * A finished film goes to the disk in pieces of this size, each on the disk
+ * before the next, with a rest between of several times as long as the
+ * piece took, and at least this long. Half a gigabyte at once has kept this
+ * machine's SSD from answering anyone else for seconds; like this, a disk
+ * that struggles gets less to do, and the film waits in RAM.
+ */
+const SAVE_PIECE = 4 * 1024 * 1024
+const SAVE_REST_MS = 60
+const SAVE_RESTS = 4
+/**
+ * With this many finished films waiting in RAM, only a song the TV wants
+ * now is rendered.
+ */
+const UNSAVED_AT_MOST = 2
 
 /** A song to render, and its cover when the asker knows it. */
 export interface FilmSong {
@@ -113,19 +145,23 @@ export type FilmFile =
       readonly kind: 'Film'
       readonly videoId: string
       readonly engine: string
+      /** Its script's key; none on films from before scripts. */
+      readonly script: string
       readonly part: 'json' | 'h264'
     }
   | { readonly kind: 'Partial' }
 
 export const filmFileOf = (name: string): FilmFile | null => {
   if (name.endsWith('.part')) return { kind: 'Partial' }
-  const match = /^([\w-]+)\.([0-9a-f]{12})\.(json|h264)$/u.exec(name)
+  const match =
+    /^([\w-]+)\.([0-9a-f]{12})(?:\.([0-9a-f]{8}))?\.(json|h264)$/u.exec(name)
   if (match === null) return null
   return {
     kind: 'Film',
     videoId: match[1] ?? '',
     engine: match[2] ?? '',
-    part: match[3] === 'json' ? 'json' : 'h264',
+    script: match[3] ?? '',
+    part: match[4] === 'json' ? 'json' : 'h264',
   }
 }
 
@@ -148,9 +184,10 @@ const encodeStored = Schema.encodeSync(StoredJson)
 export const streamPathFor = (
   videoId: string,
   engine: string,
+  script: string,
   render: string,
 ): string =>
-  `/tv/film.h264?videoId=${encodeURIComponent(videoId)}&engine=${engine}&render=${render}`
+  `/tv/film.h264?videoId=${encodeURIComponent(videoId)}&engine=${engine}&script=${script}&render=${render}`
 
 /**
  * The part of an index from frame `from`: frames `from` up to
@@ -170,6 +207,7 @@ export const offsetsFrom = (
 export interface CachedFilm {
   readonly videoId: string
   readonly engine: string
+  readonly script: string
   readonly size: number
   readonly usedAt: number
 }
@@ -299,19 +337,22 @@ export class SongFilm extends Context.Service<
   SongFilm,
   {
     /**
-     * The song's film, from frame `from` on: finished, rendering, or, if
-     * it has none, queued now ahead of everything else.
+     * The song's film, from frame `from` on, with its lyrics drawn into it
+     * or without: finished, rendering, or, if it has none, queued now ahead
+     * of everything else.
      */
-    readonly film: (videoId: string, from: number) => Effect.Effect<FilmAnswer>
-    /**
-     * The song's stream, if it has a finished or rendering film, made by
-     * `engine` in `render` when given.
-     */
-    readonly stream: (
+    readonly film: (
       videoId: string,
-      engine: Option.Option<string>,
-      render: Option.Option<string>,
-    ) => Effect.Effect<Option.Option<FilmStream>>
+      from: number,
+      lyrics: boolean,
+    ) => Effect.Effect<FilmAnswer>
+    /** A film's stream, if that film is finished or rendering. */
+    readonly stream: (film: {
+      readonly videoId: string
+      readonly engine: string
+      readonly script: string
+      readonly render: string
+    }) => Effect.Effect<Option.Option<FilmStream>>
     /** One queue's songs, the one playing first: rendered in that order. */
     readonly plan: (
       source: string,
@@ -330,14 +371,18 @@ export const filmsOff = SongFilm.of({
 /** Lays out a song's input files in `workDir` for `music-film`. */
 export type PrepareFilm = (
   song: FilmSong,
+  script: FilmScript,
   workDir: string,
 ) => Effect.Effect<FilmInputFiles, FilmError>
 
 /** The render under way. */
 interface Rendering {
   readonly videoId: string
+  readonly script: FilmScript
   rank: number
   readonly render: string
+  /** Where the stream is as it is encoded. */
+  streamFile: string
   /** Set as soon as the render is forked. */
   fiber: Fiber.Fiber<void> | undefined
   frames: number | null
@@ -352,10 +397,18 @@ interface Rendering {
  */
 export const makeSongFilm = Effect.fnUntraced(function* (options: {
   readonly directory: string
+  /**
+   * Where a song's input files and its growing stream go while it renders:
+   * RAM, so that a slow disk holds up neither the render nor the TV
+   * reading it.
+   */
+  readonly workDirectory: string
   readonly maxBytes: number
   readonly tools: FilmTools
   readonly settings: FilmSettings
   readonly engine: string
+  /** What a song's films are told. */
+  readonly direct: (videoId: string) => Effect.Effect<FilmScripts>
   readonly prepare: PrepareFilm
 }) {
   const fs = yield* FileSystem.FileSystem
@@ -363,15 +416,25 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
   const scope = yield* Scope.Scope
   const { directory, engine, settings } = options
-  const workRoot = path.join(directory, 'work')
+  const workRoot = options.workDirectory
 
-  const jsonPath = (videoId: string) =>
-    path.join(directory, `${videoId}.${engine}.json`)
-  const streamPath = (videoId: string) =>
-    path.join(directory, `${videoId}.${engine}.h264`)
+  /** A film's name on disk, before its ending. */
+  const nameOf = (film: {
+    readonly videoId: string
+    readonly engine: string
+    readonly script: string
+  }) =>
+    [film.videoId, film.engine, film.script]
+      .filter(part => part !== '')
+      .join('.')
+  const jsonPath = (videoId: string, script: string) =>
+    path.join(directory, `${nameOf({ videoId, engine, script })}.json`)
+  const streamPath = (videoId: string, script: string) =>
+    path.join(directory, `${nameOf({ videoId, engine, script })}.h264`)
 
-  /** The finished films of this engine, by song: their render's id. */
+  /** The finished films of this engine, by song and script: their render's id. */
   const ready = new Map<string, string>()
+  const readyKey = (videoId: string, script: string) => `${videoId}.${script}`
   const queue = new FilmQueue()
   const failures = makeFailureMemory<FilmError>({
     retryMs: () => FAILURE_RETRY_MS,
@@ -380,6 +443,39 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
   })
   const wake = yield* Queue.sliding<void>(1)
   let current: Rendering | undefined
+
+  // SCRIPTS
+
+  const scripts = new Map<string, { at: number; scripts: FilmScripts }>()
+  /** Whether the TV, as it last asked, has lyrics drawn into its films. */
+  let wantsLyrics = true
+
+  /** What the song's films are told, worked out once. */
+  const scriptsOf = (videoId: string) =>
+    Effect.gen(function* () {
+      const known = scripts.get(videoId)
+      if (
+        known !== undefined &&
+        (known.scripts.withLyrics.hasLyrics ||
+          Date.now() - known.at < SCRIPTS_RETRY_MS)
+      ) {
+        return known.scripts
+      }
+      const made = yield* options.direct(videoId)
+      scripts.delete(videoId)
+      scripts.set(videoId, { at: Date.now(), scripts: made })
+      for (const oldest of scripts.keys()) {
+        if (scripts.size <= SCRIPTS_KEPT) break
+        scripts.delete(oldest)
+      }
+      return made
+    })
+
+  /** The script the song's film is made from now, once it is known. */
+  const wantedScript = (videoId: string): FilmScript | undefined => {
+    const known = scripts.get(videoId)?.scripts
+    return wantsLyrics ? known?.withLyrics : known?.bare
+  }
 
   // DISK
 
@@ -396,11 +492,12 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
         strays.push(name)
         continue
       }
-      const key = `${file.videoId}.${file.engine}`
+      const key = nameOf(file)
       const before = films.get(key)
       films.set(key, {
         videoId: file.videoId,
         engine: file.engine,
+        script: file.script,
         size: (before?.size ?? 0) + Number(info.value.size),
         usedAt: Math.max(
           before?.usedAt ?? 0,
@@ -417,12 +514,16 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
     return { films: [...films.values()], strays }
   })
 
-  const removeFilm = (videoId: string, filmEngine: string) =>
+  const removeFilm = (film: {
+    readonly videoId: string
+    readonly engine: string
+    readonly script: string
+  }) =>
     Effect.forEach(
       ['json', 'h264'],
       part =>
         Effect.ignore(
-          fs.remove(path.join(directory, `${videoId}.${filmEngine}.${part}`), {
+          fs.remove(path.join(directory, `${nameOf(film)}.${part}`), {
             force: true,
           }),
         ),
@@ -439,8 +540,10 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
       options.maxBytes,
     )
     for (const film of doomed) {
-      yield* removeFilm(film.videoId, film.engine)
-      if (film.engine === engine) ready.delete(film.videoId)
+      yield* removeFilm(film)
+      if (film.engine === engine) {
+        ready.delete(readyKey(film.videoId, film.script))
+      }
       yield* Effect.logInfo(
         film.engine === engine
           ? 'Film: dropped to keep under the cap'
@@ -462,46 +565,173 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
     }
     for (const film of films) {
       if (!film.complete) {
-        yield* removeFilm(film.videoId, film.engine)
+        yield* removeFilm(film)
         continue
       }
       if (film.engine !== engine) continue
       const stored = decodeStored(
-        yield* fs.readFileString(jsonPath(film.videoId)),
+        yield* fs.readFileString(jsonPath(film.videoId, film.script)),
       )
-      if (Option.isSome(stored)) ready.set(film.videoId, stored.value.render)
-      else yield* removeFilm(film.videoId, film.engine)
+      const stream = yield* fs.stat(streamPath(film.videoId, film.script))
+      // Nothing waits for a film to reach the disk, so one finished just
+      // before a power cut may be short.
+      if (
+        Option.isSome(stored) &&
+        Number(stream.size) === stored.value.offsets.at(-1)
+      ) {
+        ready.set(readyKey(film.videoId, film.script), stored.value.render)
+      } else yield* removeFilm(film)
     }
   }).pipe(Effect.ignore)
   yield* evict
 
-  const readStored = (videoId: string) =>
-    fs.readFileString(jsonPath(videoId)).pipe(
-      Effect.map(decodeStored),
-      Effect.orElseSucceed(() => Option.none<Stored>()),
+  /** The indexes last read: the TV asks for a film's stream in many parts. */
+  const indexes = new Map<string, Stored>()
+  const rememberIndex = (key: string, stored: Stored) => {
+    indexes.delete(key)
+    indexes.set(key, stored)
+    for (const oldest of indexes.keys()) {
+      if (indexes.size <= INDEXES_KEPT) break
+      // One still in RAM has no file to read it from again.
+      if (!inRam.has(oldest)) indexes.delete(oldest)
+    }
+  }
+
+  const readStored = (videoId: string, script: string) =>
+    Effect.gen(function* () {
+      const key = readyKey(videoId, script)
+      const known = indexes.get(key)
+      if (known !== undefined && known.render === ready.get(key)) {
+        return Option.some(known)
+      }
+      const stored = decodeStored(
+        yield* fs.readFileString(jsonPath(videoId, script)),
+      )
+      if (Option.isSome(stored)) rememberIndex(key, stored.value)
+      return stored
+    }).pipe(Effect.orElseSucceed(() => Option.none<Stored>()))
+
+  // SAVING
+
+  /** Finished films not on the disk yet, and where their streams are. */
+  const inRam = new Map<string, { render: string; path: string }>()
+
+  const workDirOf = (videoId: string, render: string) =>
+    path.join(workRoot, `${videoId}-${render}`)
+  const removeWork = (workDir: string) =>
+    Effect.ignore(fs.remove(workDir, { recursive: true, force: true }))
+
+  /** A film is there, after a restart too, once its index is. */
+  const writeIndex = (videoId: string, script: string, stored: Stored) =>
+    Effect.gen(function* () {
+      const json = jsonPath(videoId, script)
+      yield* fs.writeFileString(`${json}.part`, encodeStored(stored))
+      yield* fs.rename(`${json}.part`, json)
+    })
+
+  /** Copies a finished stream to the disk, leaving it time for others. */
+  const copyGently = (from: string, to: string) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const source = yield* fs.open(from)
+        const target = yield* fs.open(to, { flag: 'w' })
+        while (true) {
+          const piece = yield* source.readAlloc(SAVE_PIECE)
+          if (Option.isNone(piece)) return
+          const started = Date.now()
+          yield* target.writeAll(piece.value)
+          yield* target.sync
+          yield* Effect.sleep(
+            Math.max(SAVE_REST_MS, SAVE_RESTS * (Date.now() - started)),
+          )
+        }
+      }),
+    )
+
+  /** Moves a finished film from RAM to the disk; it plays on meanwhile. */
+  const save = (film: {
+    readonly videoId: string
+    readonly script: string
+    readonly workDir: string
+    readonly from: string
+    readonly stored: Stored
+  }) =>
+    Effect.gen(function* () {
+      const { videoId, script } = film
+      const to = streamPath(videoId, script)
+      yield* copyGently(film.from, `${to}.part`)
+      yield* fs.rename(`${to}.part`, to)
+      yield* writeIndex(videoId, script, film.stored)
+    }).pipe(
+      Effect.catch(error =>
+        Effect.sync(() =>
+          ready.delete(readyKey(film.videoId, film.script)),
+        ).pipe(
+          Effect.andThen(removeFilm({ ...film, engine })),
+          Effect.andThen(
+            Effect.logWarning(
+              'Film: could not save',
+              film.videoId,
+              error.message,
+            ),
+          ),
+        ),
+      ),
+      Effect.ensuring(
+        Effect.sync(() =>
+          inRam.delete(readyKey(film.videoId, film.script)),
+        ).pipe(Effect.andThen(removeWork(film.workDir))),
+      ),
+      Effect.andThen(evict),
+      // Renders may be waiting for the room.
+      Effect.andThen(Queue.offer(wake, undefined)),
     )
 
   // RENDERING
 
-  const needs = (videoId: string) =>
-    !ready.has(videoId) &&
-    current?.videoId !== videoId &&
-    Option.isNone(failures.recent(videoId))
+  const isRendering = (videoId: string, script: string) =>
+    current?.videoId === videoId && current.script.key === script
+
+  const needs = (videoId: string) => {
+    const script = wantedScript(videoId)
+    return (
+      script !== undefined &&
+      !ready.has(readyKey(videoId, script.key)) &&
+      !isRendering(videoId, script.key) &&
+      Option.isNone(failures.recent(videoId))
+    )
+  }
 
   const renderOne = (song: FilmSong, state: Rendering) =>
     Effect.gen(function* () {
       const { videoId } = song
-      const workDir = path.join(workRoot, `${videoId}-${state.render}`)
+      const script = state.script.key
+      const workDir = workDirOf(videoId, state.render)
       const started = Date.now()
       yield* fs.makeDirectory(workDir, { recursive: true })
-      yield* Effect.logInfo('Film: rendering', videoId, `rank ${state.rank}`)
-      const files = yield* options.prepare(song, workDir)
+      yield* Effect.logInfo(
+        'Film: rendering',
+        videoId,
+        `rank ${state.rank}`,
+        state.script.hasLyrics ? 'with its lyrics' : 'without lyrics',
+      )
+      const files = yield* options.prepare(song, state.script, workDir)
+      const finalFile = streamPath(videoId, script)
+      const seconds =
+        Number((yield* fs.stat(files.pcm)).size) / PCM_BYTES_PER_SECOND
+      state.streamFile =
+        seconds > LONGEST_IN_RAM_SECONDS
+          ? finalFile
+          : path.join(workDir, 'film.h264')
       const rendered = yield* renderFilm({
         videoId,
         tools: options.tools,
-        settings,
+        settings:
+          state.rank === 0
+            ? { ...settings, renderGpu: settings.urgentGpu }
+            : settings,
         files,
-        streamFile: streamPath(videoId),
+        streamFile: state.streamFile,
         sink: {
           onStarted: frames => {
             state.frames = frames
@@ -527,31 +757,39 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
             ),
         }),
       )
-      // The stream is in place already: the film is there once its JSON is.
-      const json = jsonPath(videoId)
-      yield* fs.writeFileString(
-        `${json}.part`,
-        encodeStored({
-          engine,
-          render: state.render,
-          fps: settings.fps,
-          width: settings.width,
-          height: settings.height,
-          keyframeEvery: settings.keyframeEvery,
-          offsets: rendered.offsets,
-        }),
-      )
-      yield* fs.rename(`${json}.part`, json)
-      ready.set(videoId, state.render)
+      const stored: Stored = {
+        engine,
+        render: state.render,
+        fps: settings.fps,
+        width: settings.width,
+        height: settings.height,
+        keyframeEvery: settings.keyframeEvery,
+        offsets: rendered.offsets,
+      }
+      const key = readyKey(videoId, script)
+      if (state.streamFile === finalFile) {
+        yield* writeIndex(videoId, script, stored)
+        ready.set(key, state.render)
+        yield* evict
+      } else {
+        // It plays from RAM until it is on the disk, in the background.
+        inRam.set(key, { render: state.render, path: state.streamFile })
+        rememberIndex(key, stored)
+        ready.set(key, state.render)
+        yield* Effect.forkIn(
+          save({ videoId, script, workDir, stored, from: state.streamFile }),
+          scope,
+        )
+      }
       const bytes = rendered.offsets.at(-1) ?? 0
-      const seconds = (Date.now() - started) / 1000
+      const took = (Date.now() - started) / 1000
       yield* Effect.logInfo(
         'Film rendered',
         videoId,
         `${rendered.frames} frames`,
         `${Math.round(bytes / 1024 / 1024)} MB`,
-        `${seconds.toFixed(1)} s`,
-        `${(rendered.frames / settings.fps / seconds).toFixed(1)}x real time`,
+        `${took.toFixed(1)} s`,
+        `${(rendered.frames / settings.fps / took).toFixed(1)}x real time`,
       )
     }).pipe(
       Effect.catchTag('PlatformError', error =>
@@ -559,12 +797,19 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
           new FilmError({ videoId: song.videoId, message: error.message }),
         ),
       ),
-      Effect.onError(() => removeFilm(song.videoId, engine)),
+      Effect.onError(() =>
+        removeFilm({
+          videoId: song.videoId,
+          engine,
+          script: state.script.key,
+        }),
+      ),
       Effect.ensuring(
-        Effect.ignore(
-          fs.remove(path.join(workRoot, `${song.videoId}-${state.render}`), {
-            recursive: true,
-          }),
+        Effect.suspend(() =>
+          inRam.get(readyKey(song.videoId, state.script.key))?.render ===
+          state.render
+            ? Effect.void
+            : removeWork(workDirOf(song.videoId, state.render)),
         ),
       ),
       Effect.tapError(error =>
@@ -592,22 +837,28 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
         ),
       ),
       Effect.ignore,
-      Effect.andThen(evict),
     )
 
   /** Renders the next song, or waits to be woken. */
   const step = Effect.gen(function* () {
     const next = queue.next(needs)
-    if (Option.isNone(next)) {
+    if (
+      Option.isNone(next) ||
+      (next.value.rank > 0 && inRam.size >= UNSAVED_AT_MOST)
+    ) {
       yield* Queue.take(wake)
       return
     }
     const { song, rank } = next.value
+    const script = wantedScript(song.videoId)
+    if (script === undefined) return
     queue.started(song.videoId)
     const state: Rendering = {
       videoId: song.videoId,
+      script,
       rank,
       render: Date.now().toString(36),
+      streamFile: '',
       fiber: undefined,
       frames: null,
       starts: [],
@@ -625,11 +876,15 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
   /**
    * Wakes the render fiber, and stops a render of a song up next when a
    * more urgent one is waiting: its partial film goes, and it is rendered
-   * again in its turn.
+   * again in its turn. A render whose script is no longer wanted gives way
+   * to anything.
    */
   const reconsider = Effect.gen(function* () {
     if (current !== undefined) {
-      current.rank = queue.rankOf(current.videoId) ?? current.rank
+      current.rank =
+        wantedScript(current.videoId)?.key === current.script.key
+          ? (queue.rankOf(current.videoId) ?? current.rank)
+          : Infinity
       const best = queue.next(needs)
       const fiber = current.fiber
       if (
@@ -652,8 +907,15 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
 
   const answer = (film: Tv.TvFilm): FilmAnswer => ({ _tag: 'Film', film })
 
-  const film = (videoId: string, from: number): Effect.Effect<FilmAnswer> =>
+  const film = (
+    videoId: string,
+    from: number,
+    lyrics: boolean,
+  ): Effect.Effect<FilmAnswer> =>
     Effect.gen(function* () {
+      const both = yield* scriptsOf(videoId)
+      wantsLyrics = lyrics
+      const script = lyrics ? both.withLyrics : both.bare
       const base = {
         videoId,
         engine,
@@ -661,12 +923,13 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
         width: settings.width,
         height: settings.height,
         keyframeEvery: settings.keyframeEvery,
+        lyrics: script.hasLyrics,
       }
-      if (ready.has(videoId)) {
-        const stored = yield* readStored(videoId)
+      if (ready.has(readyKey(videoId, script.key))) {
+        const stored = yield* readStored(videoId, script.key)
         if (Option.isSome(stored)) {
           yield* Effect.ignore(
-            fs.utimes(jsonPath(videoId), new Date(), new Date()),
+            fs.utimes(jsonPath(videoId, script.key), new Date(), new Date()),
           )
           const { offsets, render } = stored.value
           const frames = offsets.length - 1
@@ -679,13 +942,13 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
             renderFps: null,
             offsetsFrom: from,
             offsets: offsetsFrom(offsets, frames, offsets.at(-1) ?? 0, from),
-            streamPath: streamPathFor(videoId, engine, render),
+            streamPath: streamPathFor(videoId, engine, script.key, render),
           })
         }
-        ready.delete(videoId)
+        ready.delete(readyKey(videoId, script.key))
       }
       const rendering = current
-      if (rendering?.videoId === videoId) {
+      if (rendering !== undefined && isRendering(videoId, script.key)) {
         const readyFrames = rendering.starts.length
         return answer({
           ...base,
@@ -701,7 +964,12 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
             rendering.readyBytes,
             from,
           ),
-          streamPath: streamPathFor(videoId, engine, rendering.render),
+          streamPath: streamPathFor(
+            videoId,
+            engine,
+            script.key,
+            rendering.render,
+          ),
         })
       }
       const failed = failures.recent(videoId)
@@ -723,59 +991,68 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
         renderFps: null,
         offsetsFrom: from,
         offsets: [],
-        streamPath: streamPathFor(videoId, engine, ''),
+        streamPath: streamPathFor(videoId, engine, script.key, ''),
       })
     })
 
-  const stream = (
-    videoId: string,
-    maybeEngine: Option.Option<string>,
-    maybeRender: Option.Option<string>,
-  ) =>
+  const stream = (asked: {
+    readonly videoId: string
+    readonly engine: string
+    readonly script: string
+    readonly render: string
+  }) =>
     Effect.gen(function* () {
-      if (Option.isSome(maybeEngine) && maybeEngine.value !== engine) {
-        return Option.none<FilmStream>()
+      const { videoId, script, render } = asked
+      if (asked.engine !== engine) return Option.none<FilmStream>()
+      if (ready.get(readyKey(videoId, script)) !== render) {
+        const rendering = current
+        return rendering !== undefined &&
+          isRendering(videoId, script) &&
+          rendering.render === render &&
+          rendering.streamFile !== ''
+          ? Option.some<FilmStream>({
+              path: rendering.streamFile,
+              size: rendering.readyBytes,
+              isComplete: false,
+            })
+          : Option.none<FilmStream>()
       }
-      const matches = (render: string) =>
-        Option.isNone(maybeRender) || maybeRender.value === render
-      const rendering = current
-      if (rendering?.videoId === videoId && matches(rendering.render)) {
-        return Option.some({
-          path: streamPath(videoId),
-          size: rendering.readyBytes,
-          isComplete: false,
-        })
-      }
-      const render = ready.get(videoId)
-      if (render === undefined || !matches(render)) {
-        return Option.none<FilmStream>()
-      }
-      const stored = yield* readStored(videoId)
+      const stored = yield* readStored(videoId, script)
       return Option.map(stored, saved => ({
-        path: streamPath(videoId),
+        path:
+          inRam.get(readyKey(videoId, script))?.path ??
+          streamPath(videoId, script),
         size: saved.offsets.at(-1) ?? 0,
         isComplete: true,
       }))
     })
 
   const plan = (source: string, songs: ReadonlyArray<FilmSong>) =>
-    Effect.suspend(() => {
-      queue.plan(
-        source,
-        songs.filter(song => VIDEO_ID.test(song.videoId)),
+    Effect.gen(function* () {
+      const valid = songs.filter(song => VIDEO_ID.test(song.videoId))
+      queue.plan(source, valid)
+      yield* reconsider
+      // A song can be rendered once its script is known: each wakes the
+      // render fiber as it is.
+      yield* Effect.forkIn(
+        Effect.forEach(
+          valid,
+          song => Effect.andThen(scriptsOf(song.videoId), reconsider),
+          { concurrency: 'unbounded', discard: true },
+        ),
+        scope,
       )
-      return reconsider
     })
 
   return SongFilm.of({
     // Video IDs name files here, and come from any client.
-    film: (videoId, from) =>
+    film: (videoId, from, lyrics) =>
       VIDEO_ID.test(videoId)
-        ? film(videoId, Math.max(0, Math.floor(from)))
+        ? film(videoId, Math.max(0, Math.floor(from)), lyrics)
         : Effect.succeed({ _tag: 'Failed', message: 'not a video ID' }),
-    stream: (videoId, maybeEngine, maybeRender) =>
-      VIDEO_ID.test(videoId)
-        ? stream(videoId, maybeEngine, maybeRender)
+    stream: asked =>
+      VIDEO_ID.test(asked.videoId)
+        ? stream(asked)
         : Effect.succeed(Option.none()),
     plan,
   })
@@ -838,6 +1115,7 @@ export const SongFilmLive = Layer.effect(SongFilm)(
     const audioStore = yield* AudioStore
     const coverDepth = yield* CoverDepth
     const songMontage = yield* SongMontage
+    const timedLyrics = yield* TimedLyrics
     const youTubeMusic = yield* YouTubeMusic
     const home = yield* Config.String('HOME').pipe(Config.withDefault('/tmp'))
     const directory = yield* Config.String('FILM_CACHE_DIR').pipe(
@@ -868,13 +1146,16 @@ export const SongFilmLive = Layer.effect(SongFilm)(
       renderGpu: yield* Config.Int('FILM_RENDER_GPU').pipe(
         Config.withDefault(1),
       ),
+      urgentGpu: yield* Config.Int('FILM_URGENT_GPU').pipe(
+        Config.withDefault(0),
+      ),
       encodeGpu: yield* Config.Int('FILM_ENCODE_GPU').pipe(
         Config.withDefault(0),
       ),
       encoder: 'nvenc',
       cq: yield* Config.Number('FILM_CQ').pipe(Config.withDefault(20)),
       maxMbps: yield* Config.Number('FILM_MAX_MBPS').pipe(
-        Config.withDefault(25),
+        Config.withDefault(14),
       ),
     }
     const withPlatform = <A, E>(
@@ -1007,7 +1288,21 @@ export const SongFilmLive = Layer.effect(SongFilm)(
         ),
       )
 
-    const prepare: PrepareFilm = (song, workDir) =>
+    /** The song's timed lyrics, when they are found in a few seconds. */
+    const direct = (videoId: string) =>
+      youTubeMusic.getSong(videoId).pipe(
+        Effect.flatMap(timedLyrics.withTimedLines),
+        Effect.map(details =>
+          details.maybeLyrics.pipe(
+            Option.flatMap(lyrics => lyrics.maybeLines),
+            Option.getOrElse(() => []),
+          ),
+        ),
+        Effect.orElseSucceed(() => []),
+        Effect.map(filmScripts),
+      )
+
+    const prepare: PrepareFilm = (song, script, workDir) =>
       Effect.gen(function* () {
         const { videoId } = song
         const at = (name: string) => path.join(workDir, name)
@@ -1021,6 +1316,7 @@ export const SongFilmLive = Layer.effect(SongFilm)(
           at('analysis.json'),
           JSON.stringify(analysisJson),
         )
+        yield* fs.writeFileString(at('script.json'), script.json)
         yield* audioStore
           .ensure(videoId)
           .pipe(Effect.mapError(error => fail(videoId)(error.message)))
@@ -1093,6 +1389,7 @@ export const SongFilmLive = Layer.effect(SongFilm)(
         return {
           pcm: at('song.pcm'),
           analysis: at('analysis.json'),
+          script: at('script.json'),
           cover,
           depth,
           montage,
@@ -1104,12 +1401,29 @@ export const SongFilmLive = Layer.effect(SongFilm)(
       )
 
     yield* fs.makeDirectory(directory, { recursive: true }).pipe(Effect.orDie)
+    // The user's own RAM disk. Two servers on this machine (one being tried
+    // out) each clear theirs as they start, so it is named for the films'.
+    const runtime = yield* Config.option(Config.String('XDG_RUNTIME_DIR'))
+    const workDirectory = yield* Config.String('FILM_WORK_DIR').pipe(
+      Config.withDefault(
+        Option.match(runtime, {
+          onNone: () => path.join(directory, 'work'),
+          onSome: ram =>
+            path.join(
+              ram,
+              `music-film-${createHash('sha256').update(directory).digest('hex').slice(0, 8)}`,
+            ),
+        }),
+      ),
+    )
     return yield* makeSongFilm({
       directory,
+      workDirectory,
       maxBytes,
       tools: { renderer, ffmpeg },
       settings,
       engine,
+      direct,
       prepare,
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),

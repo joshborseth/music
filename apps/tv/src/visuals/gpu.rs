@@ -804,6 +804,12 @@ impl Renderer {
         }
     }
 
+    /// The cover's colors, as the music moves them this frame.
+    #[cfg(feature = "film")]
+    pub fn paint(&self, music: &Music) -> super::look::Painted {
+        self.colors.paint(&Mood::of(music))
+    }
+
     /// Raise the cover by `depth` (or none: Diorama can't show) from now on.
     /// The engine gives the depth of the cover it shows, or none.
     pub fn set_depth(&mut self, gl: &Gl, depth: Option<&Arc<Depth>>) {
@@ -1977,7 +1983,7 @@ unsafe fn set_pass_state(gl: &Gl, vao: glow::VertexArray) {
     }
 }
 
-unsafe fn program(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String> {
+pub(super) unsafe fn program(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String> {
     // A film's `--shaders`: the files an author is editing, read at run time.
     #[cfg(feature = "film")]
     let rewritten = (
@@ -2255,7 +2261,7 @@ pub(super) unsafe fn set_f32(gl: &Gl, program: &Program, name: &str, value: f32)
     }
 }
 
-unsafe fn set_vec3(gl: &Gl, program: &Program, name: &str, [x, y, z]: [f32; 3]) {
+pub(super) unsafe fn set_vec3(gl: &Gl, program: &Program, name: &str, [x, y, z]: [f32; 3]) {
     unsafe {
         if let Some(at) = program.uniforms.get(name) {
             gl.uniform_3_f32(Some(at), x, y, z);
@@ -2263,7 +2269,7 @@ unsafe fn set_vec3(gl: &Gl, program: &Program, name: &str, [x, y, z]: [f32; 3]) 
     }
 }
 
-unsafe fn set_vec2(gl: &Gl, program: &Program, name: &str, x: f32, y: f32) {
+pub(super) unsafe fn set_vec2(gl: &Gl, program: &Program, name: &str, x: f32, y: f32) {
     unsafe {
         if let Some(at) = program.uniforms.get(name) {
             gl.uniform_2_f32(Some(at), x, y);
@@ -2275,6 +2281,25 @@ pub(super) unsafe fn set_vec4(gl: &Gl, program: &Program, name: &str, [x, y, z, 
     unsafe {
         if let Some(at) = program.uniforms.get(name) {
             gl.uniform_4_f32(Some(at), x, y, z, w);
+        }
+    }
+}
+
+/// `axes` are its columns.
+#[cfg(feature = "film")]
+pub(super) unsafe fn set_mat3(gl: &Gl, program: &Program, name: &str, axes: [[f32; 3]; 3]) {
+    unsafe {
+        if let Some(at) = program.uniforms.get(name) {
+            gl.uniform_matrix_3_f32_slice(Some(at), false, axes.as_flattened());
+        }
+    }
+}
+
+#[cfg(feature = "film")]
+pub(super) unsafe fn set_vec4s(gl: &Gl, program: &Program, name: &str, values: &[[f32; 4]]) {
+    unsafe {
+        if let Some(at) = program.uniforms.get(name) {
+            gl.uniform_4_f32_slice(Some(at), values.as_flattened());
         }
     }
 }

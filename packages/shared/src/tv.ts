@@ -490,7 +490,9 @@ export type TvFilmStatus = typeof TvFilmStatus.Type
  * at `n / fps` seconds. `frames` is how many it will have (null until its
  * render starts), `readyFrames` how many are in the stream now (all of
  * them once `Ready`), and `renderFps` how fast the render is going (null
- * unless `Rendering`).
+ * unless `Rendering`). The line along the bottom that shows how far the song
+ * is, is drawn into it; and when `lyrics` is true (asked with `lyrics=true`),
+ * so are the song's lyrics, and the TV shows none of its own over it.
  *
  * `offsets` has where frames `offsetsFrom` to `readyFrames - 1` start in
  * the stream, then where the last of them ends, so frame `n` is the bytes
@@ -510,6 +512,7 @@ export const TvFilm = Schema.Struct({
   width: Schema.Number,
   height: Schema.Number,
   keyframeEvery: Schema.Number,
+  lyrics: Schema.Boolean,
   frames: Schema.NullOr(Schema.Number),
   readyFrames: Schema.Number,
   renderFps: Schema.NullOr(Schema.Number),
