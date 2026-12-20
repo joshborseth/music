@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Joshify</string>
+    <string name="shortcut_liked_short">Liked Songs</string>
+    <string name="shortcut_liked_long">Open Liked Songs</string>
+    <string name="shortcut_search_short">Search</string>
+    <string name="shortcut_search_long">Search Joshify</string>
+</resources>
