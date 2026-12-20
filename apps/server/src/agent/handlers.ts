@@ -2,6 +2,7 @@ import { Array, Clock, Effect, Option, Schedule, pipe } from 'effect'
 
 import {
   LIKED_PLAYLIST_ID,
+  type LyricLine,
   type MusicNotFoundError,
   type PlaylistStoreError,
   type Session,
@@ -21,6 +22,7 @@ import { Libraries } from '../playlists/libraries.ts'
 import { type Playback, SessionHub } from '../session/hub.ts'
 import { TvWaker } from '../session/wake.ts'
 import { artistNames, toQueueTrack } from '../tvCatalog/mapping.ts'
+import { WordTimes } from '../words/service.ts'
 import { YouTubeMusic } from '../youtubeMusic/service.ts'
 import {
   type AgentSong,
@@ -241,6 +243,7 @@ export const AgentToolsLive = AgentTools.toLayer(
     const songAnalysis = yield* SongAnalysis
     const songFilm = yield* SongFilm
     const timedLyrics = yield* TimedLyrics
+    const wordTimes = yield* WordTimes
     const visualPlans = yield* VisualPlans
     const tvId = Option.map(
       Option.fromNullishOr(waker.devices[0]),
@@ -675,9 +678,13 @@ export const AgentToolsLive = AgentTools.toLayer(
             ],
             { concurrency: 'unbounded' },
           )
-          const lines = sung.maybeLyrics.pipe(
+          const written = sung.maybeLyrics.pipe(
             Option.flatMap(lyrics => lyrics.maybeLines),
-            Option.getOrElse(() => []),
+            Option.getOrElse((): ReadonlyArray<LyricLine> => []),
+          )
+          const lines = Option.getOrElse(
+            yield* wordTimes.known(songId, written),
+            () => written,
           )
           const said = lines.map(line => wordsOf(line.text).join(' '))
           const { choreography } = analysis

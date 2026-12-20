@@ -419,6 +419,7 @@ describe('the render queue', () => {
 
 const SONG = 'songAAAAAAA'
 const OTHER = 'songBBBBBBB'
+const THIRD = 'songCCCCCCC'
 /** The one song here with lyrics. */
 const SUNG = 'songSUNGSUN'
 const line = (startSeconds: number, text: string) => ({
@@ -466,6 +467,9 @@ const setUp = (name: string, seconds: number) => {
   mkdirSync(directory, { recursive: true })
   const workDirectory = join(dir, 'work')
   let visualPlan: VisualPlan = {}
+  /** Songs whose words can be timed, and how long it takes. */
+  const untimed = new Map<string, Promise<void>>()
+  const listened: Array<string> = []
   const runtime = ManagedRuntime.make(
     Layer.effect(SongFilm)(
       makeSongFilm({
@@ -477,8 +481,20 @@ const setUp = (name: string, seconds: number) => {
         engine: 'abcdefabcdef',
         direct: videoId =>
           Effect.sync(() =>
-            filmScripts(videoId === SUNG ? SUNG_LINES : [], visualPlan),
+            filmScripts(
+              videoId === SUNG || untimed.has(videoId) ? SUNG_LINES : [],
+              // Timed, the song's script changes.
+              listened.includes(videoId)
+                ? { ...visualPlan, keyWords: ['timed'] }
+                : visualPlan,
+              untimed.has(videoId) && !listened.includes(videoId),
+            ),
           ),
+        listen: videoId =>
+          Effect.promise(async () => {
+            await untimed.get(videoId)
+            listened.push(videoId)
+          }),
         prepare,
       }),
     ).pipe(Layer.provide(BunServices.layer)),
@@ -537,6 +553,8 @@ const setUp = (name: string, seconds: number) => {
     film,
     plan,
     replan,
+    untimed,
+    listened,
     dispose,
   }
 }
@@ -733,6 +751,43 @@ describe('films with a fake renderer', () => {
     }
   }, 60_000)
 
+  test('a song further off waits for its words, and the next one does not', async () => {
+    const { film, plan, untimed, listened, directory, dispose } = setUp(
+      'words',
+      1,
+    )
+    const draft = filmScripts(SUNG_LINES).withLyrics.key
+    const timed = filmScripts(SUNG_LINES, { keyWords: ['timed'] }).withLyrics
+    const isMade = (videoId: string, script: string) =>
+      existsSync(join(directory, `${videoId}.abcdefabcdef.${script}.json`))
+    const made = (videoId: string, script: string) =>
+      waitFor(async () => (isMade(videoId, script) ? true : undefined))
+    let finish = () => {}
+    const slow = new Promise<void>(resolve => {
+      finish = resolve
+    })
+    for (const song of [SONG, OTHER, THIRD]) untimed.set(song, slow)
+    try {
+      await plan('Queue:home', [SONG, OTHER, THIRD])
+      // The song playing and the next have films at once, by the phrase.
+      await made(SONG, draft)
+      await made(OTHER, draft)
+      finish()
+      await made(OTHER, timed.key)
+      await made(THIRD, timed.key)
+      // The song up next was listened to first, the one playing last.
+      await waitFor(async () => (listened.length === 3 ? true : undefined))
+      expect(listened).toEqual([OTHER, THIRD, SONG])
+      expect(isMade(THIRD, draft)).toBe(false)
+      // The one playing goes on in the film it has.
+      const playing = await film(SONG, 1, true)
+      expect(playing.streamPath).toContain(`script=${draft}`)
+      expect(playing.status).toBe('Ready')
+    } finally {
+      await dispose()
+    }
+  }, 60_000)
+
   test('a film is served while it renders, frame by frame', async () => {
     process.env['FAKE_FILM_FRAME_MS'] = '40'
     const { film, get, dispose } = setUp('progressive', 8)
@@ -785,10 +840,27 @@ describe('films with a fake renderer', () => {
     }
   }, 60_000)
 
+  test('a song skipped mid-render makes way for the one playing', async () => {
+    process.env['FAKE_FILM_FRAME_MS'] = '200'
+    const { film, plan, dispose } = setUp('skipped', 60)
+    const isRendering = (videoId: string) =>
+      waitFor(async () =>
+        (await film(videoId, 1)).status === 'Rendering' ? true : undefined,
+      )
+    try {
+      await plan('Queue:home', [SONG, OTHER])
+      await isRendering(SONG)
+      await plan('Queue:home', [THIRD, OTHER])
+      await isRendering(THIRD)
+    } finally {
+      delete process.env['FAKE_FILM_FRAME_MS']
+      await dispose()
+    }
+  }, 30_000)
+
   test('a song the TV asks for stops a render of one up next, and kills it whole', async () => {
     const { dir, directory, pids, film, plan, dispose } = setUp('preempt', 1)
     const rendererPid = join(dir, 'renderer.pid')
-    const THIRD = 'songCCCCCCC'
     try {
       // SONG has its film, so the queue's next song (rank 1) renders.
       await film(SONG)

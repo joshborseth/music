@@ -20,7 +20,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import sharp from 'sharp'
 
-import { Tv } from '@music/shared'
+import { type LyricLine, Tv } from '@music/shared'
 
 import { ANALYZER_VERSION } from '../analysis/analyze.ts'
 import { SongAnalysis } from '../analysis/service.ts'
@@ -31,6 +31,7 @@ import { CoverDepth, depthKey } from '../depth/service.ts'
 import { TimedLyrics } from '../lyrics/service.ts'
 import { SongMontage } from '../montage/service.ts'
 import { largestArtworkUrl } from '../tvCatalog/mapping.ts'
+import { WordTimes } from '../words/service.ts'
 import { YouTubeMusic } from '../youtubeMusic/service.ts'
 import { VisualPlans } from './plans.ts'
 import {
@@ -76,6 +77,8 @@ const EVICT_TO_FRACTION = 0.9
 const VERSION_TIMEOUT = Duration.seconds(10)
 const COVER_SIZE = 544
 const COVER_TIMEOUT = Duration.seconds(15)
+/** The least between two tries at a song whose words didn't come. */
+const LISTEN_AGAIN_AFTER = Duration.minutes(1)
 /** How long a render waits for a cover's depth or a montage it doesn't have. */
 const EXTRAS_WAIT = Duration.seconds(1)
 /** A song's lyrics are looked up again after this long, if it had none. */
@@ -100,6 +103,17 @@ const INDEXES_KEPT = 4
 const SAVE_PIECE = 4 * 1024 * 1024
 const SAVE_REST_MS = 60
 const SAVE_RESTS = 4
+/**
+ * A song this far up next is rendered even before its words are timed: its
+ * film is there in time whatever happens. One further off waits for them,
+ * and is rendered once.
+ */
+const DRAFTS_TO_RANK = 1
+/**
+ * The rank of a song being rendered that was skipped: after the one playing,
+ * before the ones up next, since it is under way.
+ */
+const SKIPPED_RANK = 0.5
 /**
  * With this many finished films waiting in RAM, only a song the TV wants
  * now is rendered.
@@ -287,15 +301,30 @@ export class FilmQueue {
     return best
   }
 
+  /** The songs up next, the nearest first, and then the ones playing. */
+  upcoming(): ReadonlyArray<string> {
+    const songs = [...this.plans.values()].flatMap(planned =>
+      planned.map((song, index) => ({ videoId: song.videoId, index })),
+    )
+    const later = songs.filter(({ index }) => index > 0)
+    return [
+      ...Array.sort(
+        later,
+        Order.mapInput(Order.Number, (song: { index: number }) => song.index),
+      ),
+      ...songs.filter(({ index }) => index === 0),
+    ].map(({ videoId }) => videoId)
+  }
+
   /** The next song to render, of those that `needs` one. */
   next(
-    needs: (videoId: string) => boolean,
+    needs: (videoId: string, rank: number) => boolean,
   ): Option.Option<{ readonly song: FilmSong; readonly rank: number }> {
     const song = (videoId: string): FilmSong => ({
       videoId,
       artworkUrl: this.artwork.get(videoId),
     })
-    const asked = this.asked.find(needs)
+    const asked = this.asked.find(videoId => needs(videoId, 0))
     if (asked !== undefined) return Option.some({ song: song(asked), rank: 0 })
     const longest = Math.max(
       0,
@@ -304,7 +333,7 @@ export class FilmQueue {
     for (let rank = 0; rank < longest; rank++) {
       for (const songs of this.plans.values()) {
         const planned = songs[rank]
-        if (planned !== undefined && needs(planned.videoId)) {
+        if (planned !== undefined && needs(planned.videoId, rank)) {
           return Option.some({ song: song(planned.videoId), rank })
         }
       }
@@ -416,6 +445,8 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
   readonly engine: string
   /** What a song's films are told. */
   readonly direct: (videoId: string) => Effect.Effect<FilmScripts>
+  /** Times the song's words, after which `direct` has more to tell. */
+  readonly listen: (videoId: string) => Effect.Effect<void>
   readonly prepare: PrepareFilm
 }) {
   const fs = yield* FileSystem.FileSystem
@@ -463,6 +494,11 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
    * show until the new one caught up with the song.
    */
   const watched = new Map<string, FilmScripts>()
+  /**
+   * The scripts songs had before their words were timed. A film made from
+   * one still shows if its song plays before the better one is ready.
+   */
+  const drafts = new Map<string, FilmScripts>()
   /** Goes up as plans change, so a script worked out meanwhile is redone. */
   let planned = 0
 
@@ -714,10 +750,18 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
   const isRendering = (videoId: string, script: string) =>
     current?.videoId === videoId && current.script.key === script
 
-  const needs = (videoId: string) => {
+  /** Its words are about to be timed, and the film with them made anew. */
+  const isDraft = (videoId: string) =>
+    wantsLyrics &&
+    !watched.has(videoId) &&
+    scripts.get(videoId)?.scripts.isDraft === true
+
+  const needs = (videoId: string, rank: number) => {
     const script = wantedScript(videoId)
     return (
       script !== undefined &&
+      // The song playing and the one after it can't wait for the words.
+      (rank <= DRAFTS_TO_RANK || !isDraft(videoId)) &&
       !ready.has(readyKey(videoId, script.key)) &&
       !isRendering(videoId, script.key) &&
       Option.isNone(failures.recent(videoId))
@@ -895,6 +939,40 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
   })
   yield* Effect.forkIn(Effect.forever(step), scope)
 
+  // LISTENING
+
+  const wakeListener = yield* Queue.sliding<void>(1)
+  let listening:
+    | { readonly videoId: string; readonly fiber: Fiber.Fiber<void> }
+    | undefined
+
+  /**
+   * Times the words of the next song up that has none yet, and has its film
+   * made with them. The song playing comes last: it has its film, so they
+   * are for the next time it plays.
+   */
+  const listenToNext = Effect.gen(function* () {
+    const videoId = queue.upcoming().find(isDraft)
+    if (videoId === undefined) {
+      yield* Queue.take(wakeListener)
+      return
+    }
+    const fiber = yield* Effect.forkIn(options.listen(videoId), scope)
+    listening = { videoId, fiber }
+    yield* Fiber.await(fiber)
+    listening = undefined
+    const before = scripts.get(videoId)?.scripts
+    if (before === undefined) return
+    yield* replan(videoId)
+    if (scripts.get(videoId)?.scripts.isDraft === true) {
+      // Nothing came of it, and nothing says why: not again and again.
+      yield* Effect.sleep(LISTEN_AGAIN_AFTER)
+    } else if (queue.rankOf(videoId) !== undefined) {
+      drafts.set(videoId, before)
+    }
+  })
+  yield* Effect.forkIn(Effect.forever(listenToNext), scope)
+
   /**
    * Wakes the render fiber, and stops a render of a song up next when a
    * more urgent one is waiting: its partial film goes, and it is rendered
@@ -937,8 +1015,19 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
     Effect.gen(function* () {
       // Asked for from its start, it plays anew, by its latest plan.
       if (from === 0) watched.delete(videoId)
-      const both = watched.get(videoId) ?? (yield* scriptsOf(videoId))
+      const latest = yield* scriptsOf(videoId)
       wantsLyrics = lyrics
+      const draft = drafts.get(videoId)
+      if (
+        from === 0 &&
+        lyrics &&
+        draft !== undefined &&
+        !ready.has(readyKey(videoId, latest.withLyrics.key)) &&
+        ready.has(readyKey(videoId, draft.withLyrics.key))
+      ) {
+        watched.set(videoId, draft)
+      }
+      const both = watched.get(videoId) ?? latest
       const script = lyrics ? both.withLyrics : both.bare
       const base = {
         videoId,
@@ -1054,9 +1143,24 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
   const plan = (source: string, songs: ReadonlyArray<FilmSong>) =>
     Effect.gen(function* () {
       const valid = songs.filter(song => VIDEO_ID.test(song.videoId))
+      const before = current
+      const wasQueued =
+        before !== undefined && queue.upcoming().includes(before.videoId)
       queue.plan(source, valid)
+      if (wasQueued && queue.rankOf(before.videoId) === undefined) {
+        before.rank = Math.max(before.rank, SKIPPED_RANK)
+      }
       for (const videoId of watched.keys()) {
         if (queue.rankOf(videoId) !== 0) watched.delete(videoId)
+      }
+      for (const videoId of drafts.keys()) {
+        if (queue.rankOf(videoId) === undefined) drafts.delete(videoId)
+      }
+      if (
+        listening !== undefined &&
+        queue.rankOf(listening.videoId) === undefined
+      ) {
+        yield* Effect.forkIn(Fiber.interrupt(listening.fiber), scope)
       }
       yield* reconsider
       // A song can be rendered once its script is known: each wakes the
@@ -1064,7 +1168,11 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
       yield* Effect.forkIn(
         Effect.forEach(
           valid,
-          song => Effect.andThen(scriptsOf(song.videoId), reconsider),
+          song =>
+            scriptsOf(song.videoId).pipe(
+              Effect.andThen(reconsider),
+              Effect.andThen(Queue.offer(wakeListener, undefined)),
+            ),
           { concurrency: 'unbounded', discard: true },
         ),
         scope,
@@ -1092,10 +1200,12 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
         ) {
           watched.set(id, known.scripts)
         }
+        drafts.delete(id)
         if (queue.rankOf(id) === undefined) scripts.delete(id)
         else yield* scriptsOf(id, true)
       }
       yield* reconsider
+      yield* Queue.offer(wakeListener, undefined)
     })
 
   return SongFilm.of({
@@ -1172,6 +1282,7 @@ export const SongFilmLive = Layer.effect(SongFilm)(
     const songMontage = yield* SongMontage
     const timedLyrics = yield* TimedLyrics
     const visualPlans = yield* VisualPlans
+    const wordTimes = yield* WordTimes
     const youTubeMusic = yield* YouTubeMusic
     const home = yield* Config.String('HOME').pipe(Config.withDefault('/tmp'))
     const directory = yield* Config.String('FILM_CACHE_DIR').pipe(
@@ -1344,18 +1455,34 @@ export const SongFilmLive = Layer.effect(SongFilm)(
         ),
       )
 
-    /** The song's plan, and its timed lyrics if a few seconds find them. */
-    const direct = (videoId: string) =>
+    /** The song's timed lyrics, if a few seconds find them. */
+    const linesOf = (videoId: string) =>
       youTubeMusic.getSong(videoId).pipe(
         Effect.flatMap(timedLyrics.withTimedLines),
         Effect.map(details =>
           details.maybeLyrics.pipe(
             Option.flatMap(lyrics => lyrics.maybeLines),
-            Option.getOrElse(() => []),
+            Option.getOrElse((): ReadonlyArray<LyricLine> => []),
           ),
         ),
-        Effect.orElseSucceed(() => []),
-        Effect.zipWith(visualPlans.planFor(videoId), filmScripts),
+        Effect.orElseSucceed((): ReadonlyArray<LyricLine> => []),
+      )
+
+    /** The song's plan and its lyrics, the words timed as far as known. */
+    const direct = (videoId: string) =>
+      Effect.gen(function* () {
+        const lines = yield* linesOf(videoId)
+        const timed = yield* wordTimes.known(videoId, lines)
+        return filmScripts(
+          Option.getOrElse(timed, () => lines),
+          yield* visualPlans.planFor(videoId),
+          Option.isNone(timed),
+        )
+      })
+
+    const listen = (videoId: string) =>
+      Effect.flatMap(linesOf(videoId), lines =>
+        wordTimes.listen(videoId, lines),
       )
 
     const prepare: PrepareFilm = (song, script, workDir) =>
@@ -1480,6 +1607,7 @@ export const SongFilmLive = Layer.effect(SongFilm)(
       settings,
       engine,
       direct,
+      listen,
       prepare,
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),

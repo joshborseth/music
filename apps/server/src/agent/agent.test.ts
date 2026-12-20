@@ -27,6 +27,7 @@ import {
   updateAll,
 } from '../session/model.ts'
 import { TvWaker } from '../session/wake.ts'
+import { WordTimes, wordTimesOff } from '../words/service.ts'
 import { YouTubeMusic } from '../youtubeMusic/service.ts'
 import { AgentToolsLive, bestMatch } from './handlers.ts'
 import { AgentTools } from './tools.ts'
@@ -119,6 +120,7 @@ const setUp = (tv: 'open' | 'asleep') => {
         warm: () => Effect.void,
       }),
     ),
+    Layer.succeed(WordTimes, wordTimesOff),
     Layer.succeed(
       YouTubeMusic,
       YouTubeMusic.of({

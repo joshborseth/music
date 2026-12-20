@@ -25,8 +25,9 @@ import {
   makeFailureMemory,
   tryCache,
 } from '../background.ts'
+import { ensureModel } from '../modelFile.ts'
 import { type DepthCache, makeDepthCache } from './cache.ts'
-import { MODEL, ensureModel } from './model.ts'
+import { MODEL } from './model.ts'
 import { DEPTH_SIDE, INPUT_SIDE } from './process.ts'
 
 /*
@@ -372,7 +373,7 @@ export const CoverDepthLive = Layer.effect(CoverDepth)(
         if (Date.now() - model.missingAt < MODEL_RETRY_MS) {
           return yield* failure(key, 'NoModel')('the depth model is missing')
         }
-        return yield* ensureModel(modelPath, mayDownload).pipe(
+        return yield* ensureModel(modelPath, mayDownload, MODEL).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
               model = { ready: true }

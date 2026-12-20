@@ -27,6 +27,11 @@ export interface FilmScript {
 export interface FilmScripts {
   readonly withLyrics: FilmScript
   readonly bare: FilmScript
+  /**
+   * The words of its lyrics can still be timed (`words/service.ts`): until
+   * then they are drawn a phrase at a time.
+   */
+  readonly isDraft: boolean
 }
 
 /**
@@ -81,15 +86,13 @@ export const bareScript: FilmScript = scriptWith([], {}, false)
 export const filmScripts = (
   lines: ReadonlyArray<LyricLine>,
   plan: VisualPlan = {},
+  canTimeWords = false,
 ): FilmScripts => {
   const bare = scriptWith([], plan, false)
-  return {
-    withLyrics:
-      plan.lyrics === 'none' && lines.length > 0
-        ? { ...bare, hasLyrics: true }
-        : canDrawLyrics(lines)
-          ? scriptWith(lines, plan, true)
-          : bare,
-    bare,
+  if (plan.lyrics === 'none' && lines.length > 0) {
+    return { withLyrics: { ...bare, hasLyrics: true }, bare, isDraft: false }
   }
+  return canDrawLyrics(lines)
+    ? { withLyrics: scriptWith(lines, plan, true), bare, isDraft: canTimeWords }
+    : { withLyrics: bare, bare, isDraft: false }
 }
