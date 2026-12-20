@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto'
 
 import type { LyricLine } from '@music/shared'
 
+import type { VisualPlan } from './plans.ts'
+
 /*
  * What a song's film is told beyond the song's own analysis: the lyrics to
- * draw into it, and how (`music-film --script`, read by
- * `apps/tv/src/visuals/offline/words/mod.rs`). A film is kept by its
+ * draw into it, and the plan an agent made for it (`plans.ts`)
+ * (`music-film --script`, read by `apps/tv/src/visuals/offline/script.rs`). A film is kept by its
  * script's key, so a song whose script changes gets another film.
  */
 
@@ -14,7 +16,10 @@ export interface FilmScript {
   readonly key: string
   /** The file `music-film` reads. */
   readonly json: string
-  /** Whether it has lyrics to draw. */
+  /**
+   * Whether it says what becomes of the song's lyrics, so the TV shows no
+   * subtitles over the film: it draws them, or a plan wants none.
+   */
   readonly hasLyrics: boolean
 }
 
@@ -36,7 +41,12 @@ export const canDrawLyrics = (lines: ReadonlyArray<LyricLine>): boolean =>
   lines.some(line => /[\p{L}\p{N}]/u.test(line.text)) &&
   lines.every(line => DRAWABLE.test(line.text))
 
-const scriptWith = (lines: ReadonlyArray<LyricLine>): FilmScript => {
+/** The song's lines and its plan, as `music-film` reads them. */
+const scriptWith = (
+  lines: ReadonlyArray<LyricLine>,
+  plan: VisualPlan,
+  hasLyrics: boolean,
+): FilmScript => {
   const json = JSON.stringify({
     lines: lines.map(({ startSeconds, text, words }) => ({
       startSeconds,
@@ -46,19 +56,40 @@ const scriptWith = (lines: ReadonlyArray<LyricLine>): FilmScript => {
         text: word.text,
       })),
     })),
+    // What the words do changes nothing without any, so a song without them
+    // keeps its film. NOTE: `undefined` is left out.
+    ...(lines.length > 0 && {
+      show: plan.lyrics,
+      shownLines: plan.lyrics === 'lines' ? plan.lyricLines : undefined,
+      style: plan.lyricStyle,
+      keyWords: plan.keyWords,
+    }),
+    intensity: plan.intensity,
+    scenes: plan.scenes,
   })
   return {
     key: createHash('sha256').update(json).digest('hex').slice(0, 8),
     json,
-    hasLyrics: lines.length > 0,
+    hasLyrics,
   }
 }
 
-/** The film of a song with no lyrics to draw. */
-export const bareScript: FilmScript = scriptWith([])
+/** The film of a song with no lyrics to draw, and no plan. */
+export const bareScript: FilmScript = scriptWith([], {}, false)
 
 /** A song's two scripts; the same one when its lyrics can't be drawn. */
-export const filmScripts = (lines: ReadonlyArray<LyricLine>): FilmScripts => ({
-  withLyrics: canDrawLyrics(lines) ? scriptWith(lines) : bareScript,
-  bare: bareScript,
-})
+export const filmScripts = (
+  lines: ReadonlyArray<LyricLine>,
+  plan: VisualPlan = {},
+): FilmScripts => {
+  const bare = scriptWith([], plan, false)
+  return {
+    withLyrics:
+      plan.lyrics === 'none' && lines.length > 0
+        ? { ...bare, hasLyrics: true }
+        : canDrawLyrics(lines)
+          ? scriptWith(lines, plan, true)
+          : bare,
+    bare,
+  }
+}

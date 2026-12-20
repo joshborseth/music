@@ -3,6 +3,7 @@
 //! own quiet subtitles over its live scenes), so they may cost what they
 //! like, and the TV's window has nothing to redraw while they move.
 //!
+//! - `moments.rs` says which lines are drawn.
 //! - `timing.rs` finds when each word of a line is sung.
 //! - `font.rs` turns the app's font into distance fields.
 //! - `stage.rs` deals the words into cards and says where every letter is.
@@ -12,20 +13,21 @@
 //!   over the scene, which makes way (`words.frag`).
 
 mod font;
+mod moments;
 mod stage;
 mod timing;
 
 use std::collections::HashMap;
 
 use glow::HasContext;
-use serde::Deserialize;
 
 use self::font::{Font, Letters, TEXELS};
 use self::stage::{DISTANCE, Direction, Drawn, Ink, Stage, Style};
 use self::timing::{Line, Onsets};
+use super::script::{Script, WordStyle};
 use super::super::gpu::{self, Program};
 use super::super::look::Painted;
-use crate::catalog::{Analysis, LyricLine};
+use crate::catalog::Analysis;
 
 /// The fonts the app carries.
 const BOLD: &[u8] = include_bytes!("../../../../ui/fonts/InterDisplay-ExtraBold.ttf");
@@ -60,27 +62,6 @@ const MOMENT_PIXELS: f32 = 6.0;
 /// Letters that move further than this in a frame, in pixels, are drawn at
 /// half the size: nobody can see it, and it costs a quarter.
 const FAST_PIXELS: f32 = 36.0;
-
-/// What `--script` holds (`apps/server/src/film/script.ts` writes it): the song's timed lines, and what whoever directs
-/// the film wants of them.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Script {
-    /// None shows no words.
-    #[serde(default)]
-    lines: Vec<LyricLine>,
-    /// `slam`, `groove`, `drift`, or none for each section's own.
-    #[serde(default)]
-    style: Option<String>,
-    #[serde(default)]
-    key_words: Vec<String>,
-}
-
-impl Script {
-    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(bytes).map_err(|error| error.to_string())
-    }
-}
 
 /// The words of one song, ready to draw.
 pub struct Words {
@@ -199,12 +180,11 @@ impl Words {
         (width, height): (u32, u32),
     ) -> Result<Self, String> {
         let direction = Direction {
-            style: match script.style.as_deref() {
-                None | Some("auto") => None,
-                Some("slam") => Some(Style::Slam),
-                Some("groove") => Some(Style::Groove),
-                Some("drift") => Some(Style::Drift),
-                Some(other) => return Err(format!("no style {other}")),
+            style: match script.style {
+                WordStyle::Auto => None,
+                WordStyle::Slam => Some(Style::Slam),
+                WordStyle::Groove => Some(Style::Groove),
+                WordStyle::Drift => Some(Style::Drift),
             },
             key_words: script
                 .key_words
@@ -212,10 +192,12 @@ impl Words {
                 .map(|word| word.to_lowercase())
                 .collect(),
         };
-        let lines = if script.lines.is_empty() {
-            Vec::new()
+        let chosen = moments::chosen(script, analysis);
+        let lines = if chosen.contains(&true) {
+            let onsets = Onsets::hear(samples, rate);
+            timing::time(&script.lines, &chosen, &onsets, analysis)
         } else {
-            timing::time(&script.lines, &Onsets::hear(samples, rate), analysis)
+            Vec::new()
         };
         let font = Font::parse(BOLD).ok_or("the words' font can't be read")?;
         let text = lines

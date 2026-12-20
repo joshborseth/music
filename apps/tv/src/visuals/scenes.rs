@@ -169,7 +169,7 @@ const LASER_LENSES: i32 = 24 + 48;
 pub const SCENES: &[SceneSpec] = &[
     scene("Swarm", 0.8, shader!("swarm.glsl")),
     scene("Coral", 0.4, shader!("coral.glsl")),
-    scene("Diorama", 0.6, shader!("diorama.glsl")),
+    scene("Diorama", 0.3, shader!("diorama.glsl")),
     // The song's own pictures, cut to the beat (montage.rs): only once the
     // song's montage has loaded (`Renderer::can_draw`).
     scene("Montage", 0.75, shader!("montage.glsl")),
@@ -243,7 +243,7 @@ pub const SCENES: &[SceneSpec] = &[
                 4 * 128 * 4,
             )
         }],
-        ..scene("Orrery", 0.65, shader!("orrery.glsl"))
+        ..scene("Orrery", 0.55, shader!("orrery.glsl"))
     },
     SceneSpec {
         // The sky, the moon, and the wet streets; then the towers, three
@@ -280,7 +280,6 @@ pub const SCENES: &[SceneSpec] = &[
         ],
         ..scene("Skyline", 0.78, shader!("skyline.glsl"))
     },
-    scene("Marble", 0.15, shader!("marble.glsl")),
     scene("Fractal", 0.86, shader!("fractal.glsl")),
     SceneSpec {
         // The hall, its gates and walls; then the melody's ribbon (a

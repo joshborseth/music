@@ -5,7 +5,9 @@ description: Choose and order songs for Joshify, then play them on the TV or sav
 
 # Joshify DJ
 
-Build a set the person will love, in an order that goes somewhere, and start it. Use this app's tools: `get_library`, `search_music`, `get_songs`, `play_on_tv`, `add_to_queue`, `save_playlist`, `get_status`, `control_playback`.
+Build a set the person will love, in an order that goes somewhere, and start it. Use this app's tools: `get_library`, `search_music`, `get_songs`, `play_on_tv`, `add_to_queue`, `save_playlist`, `get_status`, `control_playback`, `get_song_map`, `plan_visuals`.
+
+When they name the songs ("play idk idk by Jim Legxacy"), skip to step 5: `play_on_tv` with `songs: ["idk idk Jim Legxacy"]` finds and plays them in one call. Check `found` in the answer.
 
 ## 1. Read the request
 
@@ -63,7 +65,16 @@ Call `play_on_tv` with the songIds in order and `shuffle` left out, because shuf
 
 When they like a set, or ask to keep it, `save_playlist` with a short title that names the mood, such as "Slow Burn to Midnight". Don't save one they didn't ask for.
 
-## 6. Tell them
+## 6. Direct the visuals
+
+The TV shows each song's own visuals, with its lyrics at the hook and the big moments. That needs nothing from you. Plan a song when they ask for a look, or when you know the song and have a real idea for it.
+
+- They want music now: play first, then plan the songs two or more places down the queue. Otherwise plan first. A song that plays already keeps its look.
+- Read `get_song_map`, then send `plan_visuals`. Pick the few lines people shout along to (`lyrics: "lines"`), or leave it on the hook. Use every line only for a song that is all about its words, or when they want to sing.
+- In-your-face rap: `slam`, intensity 0.8 to 1, `keyWords` on the words that hit. A slow song: `drift`, 0.3 to 0.5.
+- "Calmer visuals", "no lyrics", "lyrics only on the hook", said in general: `plan_visuals` without a songId, once. It holds for every song from then on.
+
+## 7. Tell them
 
 Two or three sentences: whether it is playing, how long it runs, and where it goes ("starts with Khruangbin, peaks at Justice, lands on M83"). Don't list every song unless asked. Say which songs they asked for by name could not be found.
 

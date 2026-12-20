@@ -32,6 +32,7 @@ import { TimedLyrics } from '../lyrics/service.ts'
 import { SongMontage } from '../montage/service.ts'
 import { largestArtworkUrl } from '../tvCatalog/mapping.ts'
 import { YouTubeMusic } from '../youtubeMusic/service.ts'
+import { VisualPlans } from './plans.ts'
 import {
   FilmError,
   type FilmInputFiles,
@@ -358,6 +359,11 @@ export class SongFilm extends Context.Service<
       source: string,
       songs: ReadonlyArray<FilmSong>,
     ) => Effect.Effect<void>
+    /**
+     * What a song's film is told has changed, or (null) every song's. A
+     * song playing now keeps the film it has until it plays again.
+     */
+    readonly replan: (videoId: string | null) => Effect.Effect<void>
   }
 >()('music/SongFilm') {}
 
@@ -366,6 +372,7 @@ export const filmsOff = SongFilm.of({
   film: () => Effect.succeed({ _tag: 'Off' }),
   stream: () => Effect.succeed(Option.none()),
   plan: () => Effect.void,
+  replan: () => Effect.void,
 })
 
 /** Lays out a song's input files in `workDir` for `music-film`. */
@@ -450,18 +457,33 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
   /** Whether the TV, as it last asked, has lyrics drawn into its films. */
   let wantsLyrics = true
 
-  /** What the song's films are told, worked out once. */
-  const scriptsOf = (videoId: string) =>
+  /**
+   * The scripts of films being watched while a new plan waits for the song's
+   * next play: a film changed under the TV would leave it with nothing to
+   * show until the new one caught up with the song.
+   */
+  const watched = new Map<string, FilmScripts>()
+  /** Goes up as plans change, so a script worked out meanwhile is redone. */
+  let planned = 0
+
+  /** What the song's films are told, worked out once (or again: `anew`). */
+  const scriptsOf = (videoId: string, anew = false) =>
     Effect.gen(function* () {
       const known = scripts.get(videoId)
       if (
+        !anew &&
         known !== undefined &&
         (known.scripts.withLyrics.hasLyrics ||
           Date.now() - known.at < SCRIPTS_RETRY_MS)
       ) {
         return known.scripts
       }
-      const made = yield* options.direct(videoId)
+      let made: FilmScripts
+      let before: number
+      do {
+        before = planned
+        made = yield* options.direct(videoId)
+      } while (before !== planned)
       scripts.delete(videoId)
       scripts.set(videoId, { at: Date.now(), scripts: made })
       for (const oldest of scripts.keys()) {
@@ -473,7 +495,7 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
 
   /** The script the song's film is made from now, once it is known. */
   const wantedScript = (videoId: string): FilmScript | undefined => {
-    const known = scripts.get(videoId)?.scripts
+    const known = watched.get(videoId) ?? scripts.get(videoId)?.scripts
     return wantsLyrics ? known?.withLyrics : known?.bare
   }
 
@@ -913,7 +935,9 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
     lyrics: boolean,
   ): Effect.Effect<FilmAnswer> =>
     Effect.gen(function* () {
-      const both = yield* scriptsOf(videoId)
+      // Asked for from its start, it plays anew, by its latest plan.
+      if (from === 0) watched.delete(videoId)
+      const both = watched.get(videoId) ?? (yield* scriptsOf(videoId))
       wantsLyrics = lyrics
       const script = lyrics ? both.withLyrics : both.bare
       const base = {
@@ -1031,6 +1055,9 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
     Effect.gen(function* () {
       const valid = songs.filter(song => VIDEO_ID.test(song.videoId))
       queue.plan(source, valid)
+      for (const videoId of watched.keys()) {
+        if (queue.rankOf(videoId) !== 0) watched.delete(videoId)
+      }
       yield* reconsider
       // A song can be rendered once its script is known: each wakes the
       // render fiber as it is.
@@ -1044,6 +1071,33 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
       )
     })
 
+  /** Whether the TV may be showing the film of this script now. */
+  const isWatched = (videoId: string, script: FilmScript) =>
+    queue.rankOf(videoId) === 0 &&
+    (ready.has(readyKey(videoId, script.key)) ||
+      (isRendering(videoId, script.key) && (current?.starts.length ?? 0) > 0))
+
+  const replan = (videoId: string | null) =>
+    Effect.gen(function* () {
+      planned++
+      const changed = videoId === null ? [...scripts.keys()] : [videoId]
+      for (const id of changed) {
+        const before = wantedScript(id)
+        const known = scripts.get(id)
+        if (
+          before !== undefined &&
+          known !== undefined &&
+          !watched.has(id) &&
+          isWatched(id, before)
+        ) {
+          watched.set(id, known.scripts)
+        }
+        if (queue.rankOf(id) === undefined) scripts.delete(id)
+        else yield* scriptsOf(id, true)
+      }
+      yield* reconsider
+    })
+
   return SongFilm.of({
     // Video IDs name files here, and come from any client.
     film: (videoId, from, lyrics) =>
@@ -1055,6 +1109,7 @@ export const makeSongFilm = Effect.fnUntraced(function* (options: {
         ? stream(asked)
         : Effect.succeed(Option.none()),
     plan,
+    replan,
   })
 })
 
@@ -1116,6 +1171,7 @@ export const SongFilmLive = Layer.effect(SongFilm)(
     const coverDepth = yield* CoverDepth
     const songMontage = yield* SongMontage
     const timedLyrics = yield* TimedLyrics
+    const visualPlans = yield* VisualPlans
     const youTubeMusic = yield* YouTubeMusic
     const home = yield* Config.String('HOME').pipe(Config.withDefault('/tmp'))
     const directory = yield* Config.String('FILM_CACHE_DIR').pipe(
@@ -1288,7 +1344,7 @@ export const SongFilmLive = Layer.effect(SongFilm)(
         ),
       )
 
-    /** The song's timed lyrics, when they are found in a few seconds. */
+    /** The song's plan, and its timed lyrics if a few seconds find them. */
     const direct = (videoId: string) =>
       youTubeMusic.getSong(videoId).pipe(
         Effect.flatMap(timedLyrics.withTimedLines),
@@ -1299,7 +1355,7 @@ export const SongFilmLive = Layer.effect(SongFilm)(
           ),
         ),
         Effect.orElseSucceed(() => []),
-        Effect.map(filmScripts),
+        Effect.zipWith(visualPlans.planFor(videoId), filmScripts),
       )
 
     const prepare: PrepareFilm = (song, script, workDir) =>

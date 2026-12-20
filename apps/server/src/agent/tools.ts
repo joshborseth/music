@@ -1,9 +1,11 @@
 import { Schema } from 'effect'
 import { Tool, Toolkit } from 'effect/ai'
 
+import { SCENES, VisualPlan } from '../film/plans.ts'
+
 /*
  * What an agent can do with Joshify: find songs, read the library, play on
- * the TV, and keep playlists. The descriptions are the agent's whole manual,
+ * the TV, plan how songs look there, and keep playlists. The descriptions are the agent's whole manual,
  * so they say what each tool needs and what its answer means. `handlers.ts`
  * carries them out, always in the owner's library and session (the TV's).
  *
@@ -32,6 +34,19 @@ export const AgentSong = Schema.Struct({
 export type AgentSong = typeof AgentSong.Type
 
 const SongIds = Schema.Array(Schema.String).check(Schema.isMaxLength(MAX_SONGS))
+
+/** Songs by name, for an agent that has no ids. */
+const SongNames = Schema.Array(Schema.String)
+  .check(Schema.isMaxLength(MAX_QUERIES))
+  .annotate({
+    description:
+      'Songs by name, each "title artist", in place of songIds. "found" in the answer says which song each one became: check it.',
+  })
+
+/** The song each name became. */
+const Found = Schema.Array(
+  Schema.Struct({ name: Schema.String, song: Schema.NullOr(AgentSong) }),
+)
 
 // FINDING
 
@@ -167,7 +182,7 @@ export const NowPlaying = Schema.Struct({
 export type NowPlaying = typeof NowPlaying.Type
 
 const PlayOnTv = Tool.make('play_on_tv', {
-  description: `Turn the TV on, open Joshify on it, and play these songs in order, in place of whatever was queued. Waits up to 40 seconds for the sound to start. With no songIds, the queue there is plays on, on the TV.
+  description: `Turn the TV on, open Joshify on it, and play these songs in order, in place of whatever was queued. Waits up to 40 seconds for the sound to start. For songs known by name, one call is enough: send "songs" instead of songIds. With neither, the queue there is plays on, on the TV.
 This makes sound in the person's home at once: use it only when they asked for music now.
 Outcomes:
 - "Playing": the TV reported the song moving.
@@ -176,6 +191,7 @@ Outcomes:
 - "Failed": it did not work, and "message" says what is known.`,
   parameters: Schema.Struct({
     songIds: Schema.optionalKey(SongIds),
+    songs: Schema.optionalKey(SongNames),
     shuffle: Schema.optionalKey(Schema.Boolean).annotate({
       description: 'Play in a random order. False when left out.',
     }),
@@ -185,20 +201,23 @@ Outcomes:
     message: Schema.String,
     /** Songs that could not be found, and were left out. */
     missingSongIds: Schema.Array(Schema.String),
+    found: Found,
     status: NowPlaying,
   }),
   failure: AgentToolError,
 }).annotate(Tool.Destructive, false)
 
 const AddToQueue = Tool.make('add_to_queue', {
-  description: `Add songs to what is queued: right after the song playing ("next"), or after every song queued ("last"). Nothing that plays is interrupted. Fails when nothing is queued: use play_on_tv for that.`,
+  description: `Add songs to what is queued: right after the song playing ("next"), or after every song queued ("last"). Nothing that plays is interrupted. Takes songIds, or "songs" by name. Fails when nothing is queued: use play_on_tv for that.`,
   parameters: Schema.Struct({
-    songIds: SongIds,
+    songIds: Schema.optionalKey(SongIds),
+    songs: Schema.optionalKey(SongNames),
     placement: Schema.Literals(['next', 'last']),
   }),
   success: Schema.Struct({
     added: Schema.Number,
     missingSongIds: Schema.Array(Schema.String),
+    found: Found,
     status: NowPlaying,
   }),
   failure: AgentToolError,
@@ -226,6 +245,73 @@ const GetStatus = Tool.make('get_status', {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
+
+// LOOKS
+
+const SongMapSection = Schema.Struct({
+  startSeconds: Schema.Number,
+  endSeconds: Schema.Number,
+  kind: Schema.String,
+  /** Sections with the same number sound alike. */
+  alike: Schema.Number,
+  /** How loud and busy, 0 to 1 within the song. */
+  energy: Schema.Number,
+})
+
+const GetSongMap = Tool.make('get_song_map', {
+  description: `How a song goes, for plan_visuals: its tempo, how hard it drives (0 to 1), its sections, where it lands after a build ("landings", "strength" 0 to 1), its climax, where it stops dead, its timed lyrics (each line's number, when it starts, and how often it is sung), and the plan it has now. Times are seconds into the song. The server listens to a song the first time, which can take up to a minute.
+"lyrics" is empty when nobody has timed the song's lyrics; "canDrawLyrics" is false for scripts the TV's big letters lack. A line's start is known, the words inside it only when "wordsTimed" is true; otherwise its words arrive together, as a phrase.`,
+  parameters: Schema.Struct({ songId: Schema.String }),
+  success: Schema.Struct({
+    song: AgentSong,
+    tempo: Schema.Number,
+    drive: Schema.Number,
+    sections: Schema.Array(SongMapSection),
+    landings: Schema.Array(
+      Schema.Struct({ seconds: Schema.Number, strength: Schema.Number }),
+    ),
+    climax: Schema.NullOr(
+      Schema.Struct({ startSeconds: Schema.Number, endSeconds: Schema.Number }),
+    ),
+    stops: Schema.Array(Schema.Number),
+    lyrics: Schema.Array(
+      Schema.Struct({
+        line: Schema.Number,
+        startSeconds: Schema.Number,
+        text: Schema.String,
+        timesSung: Schema.Number,
+      }),
+    ),
+    wordsTimed: Schema.Boolean,
+    canDrawLyrics: Schema.Boolean,
+    plan: Schema.NullOr(VisualPlan),
+  }),
+  failure: AgentToolError,
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+
+const PlanVisuals = Tool.make('plan_visuals', {
+  description: `Say how a song looks on the TV. The server draws the plan into the song's film ahead of time, so it costs the TV nothing. Makes no sound. Every part is optional, and what you leave out follows the music by itself, which already looks good: plan a song when you have an idea for it, or the person asked for a look.
+Plan before play_on_tv. A song already playing keeps its look until it next plays.
+Each call replaces the song's whole plan; a call with only the songId takes the plan away. Without a songId, sets intensity, lyrics, and lyricStyle for every song that doesn't have its own: use that when the person says what they like in general ("calmer", "lyrics only on the hook").
+To plan well, read get_song_map, then:
+- Save the big things for the big moments. A wild scene only lands after a calmer one, and words hit hardest when they were not there before: prefer the hook and a few lines that matter over all of them.
+- Match the song. A hard hip-hop song: "slam", intensity 0.8 to 1. A slow one: "drift", 0.3 to 0.5.
+- Give sections that sound alike the same scene, and change scene at a landing.
+Scenes:
+${SCENES.map(scene => `- ${scene.name}: ${scene.about}`).join('\n')}`,
+  parameters: Schema.Struct({
+    songId: Schema.optionalKey(Schema.String),
+    ...VisualPlan.fields,
+  }),
+  success: Schema.Struct({
+    message: Schema.String,
+    /** The plan now kept, or null when it was taken away. */
+    plan: Schema.NullOr(VisualPlan),
+  }),
+  failure: AgentToolError,
+}).annotate(Tool.Destructive, false)
 
 // KEEPING
 
@@ -256,5 +342,7 @@ export const AgentTools = Toolkit.make(
   AddToQueue,
   ControlPlayback,
   GetStatus,
+  GetSongMap,
+  PlanVisuals,
   SavePlaylist,
 )

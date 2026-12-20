@@ -25,6 +25,7 @@ import { AudioRoutes, AudioSourceLive } from './audio.ts'
 import { AudioStoreLive } from './audioStore.ts'
 import { DepthRoutes } from './depth/routes.ts'
 import { CoverDepthLive } from './depth/service.ts'
+import { VisualPlansLive } from './film/plans.ts'
 import { FilmRoutes } from './film/routes.ts'
 import { SongFilmLive } from './film/service.ts'
 import { CertificateRoute, LanTlsConfig, lanHttpsServer } from './lanHttps.ts'
@@ -77,6 +78,7 @@ const AudioLive = PrefetcherLive.pipe(
       Layer.provide(LyricsLive),
     ),
   ),
+  Layer.provideMerge(VisualPlansLive),
   Layer.provideMerge(SongMontageLive.pipe(Layer.provide(YouTubeMusicLive))),
   Layer.provideMerge(SongAnalysisLive),
   Layer.provideMerge(CoverDepthLive),

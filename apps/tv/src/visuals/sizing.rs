@@ -462,11 +462,11 @@ mod tests {
         run(&mut sizing, 3.0, 1);
         let shrunk = sizing.step;
         assert!(shrunk > START);
-        let text = remember([("Marble", &sizing), ("Swarm", &Sizing::default())]);
-        assert_eq!(remembered(&text, "Marble"), Some(shrunk));
+        let text = remember([("Coral", &sizing), ("Swarm", &Sizing::default())]);
+        assert_eq!(remembered(&text, "Coral"), Some(shrunk));
         assert_eq!(remembered(&text, "Swarm"), Some(START));
         assert_eq!(remembered(&text, "Nave"), None);
-        assert_eq!(remembered("Marble x\n", "Marble"), None);
+        assert_eq!(remembered("Coral x\n", "Coral"), None);
         let mut next = Sizing::default();
         next.resume(shrunk);
         assert_eq!(next.step, shrunk);

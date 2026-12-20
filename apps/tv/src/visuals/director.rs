@@ -56,6 +56,10 @@
 //! content that loads with each song. One that stops being drawable while
 //! it shows gives way to another at once.
 //!
+//! A film may come with a plan (`set_plan`): scenes someone picked for some
+//! of the song's sections. Those show from the section's start to its end,
+//! whatever the rest of this would have picked.
+//!
 //! Each change says why it came (`Reason`, `take_change`), for the
 //! server's log.
 
@@ -228,6 +232,8 @@ pub struct Director {
     aim: f32,
     /// True once the climax has its scene, until it ends.
     in_climax: bool,
+    /// The scene picked ahead for each section, where one was (`set_plan`).
+    plan: Vec<Option<usize>>,
     /// The scene and look each group of sections got.
     by_group: HashMap<u32, (usize, f32)>,
     recent: Vec<usize>,
@@ -269,6 +275,7 @@ impl Director {
             available: [true; SCENES.len()],
             aim: 0.0,
             in_climax: false,
+            plan: Vec::new(),
             by_group: HashMap::new(),
             recent: Vec::new(),
             shown: Vec::new(),
@@ -340,6 +347,22 @@ impl Director {
     /// them (their shader compiled, and any content they need has loaded).
     pub fn set_available(&mut self, available: [bool; SCENES.len()]) {
         self.available = available;
+    }
+
+    /// The scenes picked ahead for the song's sections, by their place in
+    /// the analysis: they win over everything else.
+    #[cfg_attr(not(any(test, feature = "film")), allow(dead_code))]
+    pub fn set_plan(&mut self, plan: Vec<Option<usize>>) {
+        self.plan = plan;
+    }
+
+    /// The scene picked ahead for a section, if it can be drawn.
+    fn planned(&self, section: usize) -> Option<usize> {
+        self.plan
+            .get(section)
+            .copied()
+            .flatten()
+            .filter(|scene| self.available[*scene])
     }
 
     /// One of the wildest scenes that may show now, for the climax: the
@@ -446,6 +469,9 @@ impl Director {
         music: &Music,
         reason: Reason,
     ) {
+        if self.section.is_some_and(|section| self.planned(section).is_some()) {
+            return;
+        }
         let before = self.recent.last().copied();
         let scene = self.pick_avoiding(target, before);
         let seed = self.unit();
@@ -487,8 +513,16 @@ impl Director {
     }
 
     /// The scene for a section: its group's scene if it had one before
-    /// (and it can still be drawn).
+    /// (and it can still be drawn), or the one picked ahead for it.
     fn for_section(&mut self, section: SectionNow, target: f32) -> (usize, f32) {
+        if let Some(scene) = self.planned(section.index) {
+            let chosen = match self.by_group.get(&section.group) {
+                Some(&held) if held.0 == scene => held,
+                _ => (scene, self.unit()),
+            };
+            self.by_group.insert(section.group, chosen);
+            return chosen;
+        }
         if let Some(&chosen) = self.by_group.get(&section.group)
             && self.available[chosen.0]
         {
@@ -504,7 +538,9 @@ impl Director {
     fn for_moment(&mut self, music: &Music, section: SectionNow, target: f32) -> (usize, f32) {
         if music.parts.cue.climax > 0.0
             && !self.in_climax
-            && let Some(scene) = self.wildest(music.ceiling)
+            && let Some(scene) = self
+                .planned(section.index)
+                .or_else(|| self.wildest(music.ceiling))
         {
             self.in_climax = true;
             let chosen = match self.by_group.get(&section.group) {
@@ -889,6 +925,39 @@ mod tests {
             shot = director.direct(frame, Some("song"));
         }
         shot
+    }
+
+    #[test]
+    fn a_planned_scene_shows_for_its_whole_section_and_the_rest_are_picked() {
+        let coral = scene_index("Coral");
+        let mut director = Director::new(7);
+        director.set_plan(vec![None, Some(coral), None]);
+        let mut verse = music(section(0, SectionKind::Verse, 0, 0.9));
+        let shot = settle(&mut director, &verse);
+        assert_ne!(shot.current.scene, coral);
+        // A loud chorus would never get the calmest scene by itself, the
+        // climax landing in it wants the wildest, and minutes of it move on.
+        let mut chorus = music(section(1, SectionKind::Chorus, 1, 1.0));
+        assert_eq!(settle(&mut director, &chorus).current.scene, coral);
+        chorus.parts.cue.climax = 1.0;
+        chorus.drop_landed = true;
+        assert_eq!(settle(&mut director, &chorus).current.scene, coral);
+        chorus.parts.cue.climax = 0.0;
+        chorus.drop_landed = false;
+        chorus.on_downbeat = true;
+        for _ in 0..60 * 200 {
+            assert_eq!(director.direct(&chorus, Some("song")).current.scene, coral);
+        }
+        verse.section = section(2, SectionKind::Verse, 0, 0.9);
+        assert_ne!(settle(&mut director, &verse).current.scene, coral);
+        // One that can't be drawn is picked like any other.
+        let mut available = [true; SCENES.len()];
+        available[coral] = false;
+        let mut director = Director::new(7);
+        director.set_plan(vec![Some(coral)]);
+        director.set_available(available);
+        verse.section = section(0, SectionKind::Verse, 0, 0.9);
+        assert_ne!(settle(&mut director, &verse).current.scene, coral);
     }
 
     #[test]

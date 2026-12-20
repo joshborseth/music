@@ -19,7 +19,7 @@ use jni::refs::Global;
 use jni::{EnvUnowned, NativeMethod, jni_sig, jni_str};
 
 use super::{
-    FETCH_TRIES, FilmClock, FilmFrames, FilmSource, Pacer, READ_AHEAD, Schedule, Slots, WAITING, frame_of,
+    FETCH_TRIES, FilmClock, FilmFrames, FilmSource, Pacer, READ_AHEAD, READ_REST, Schedule, Slots, Stall, WAITING, frame_of,
     ideal_frame, micros_of, next_read, split_frames,
 };
 use crate::android_jni::{new_app_object, with_context};
@@ -520,10 +520,15 @@ struct Run {
     showing: Option<usize>,
     /// Refreshes in a row whose frame was the one due.
     steady: u32,
+    /// Refreshes in a row whose frame didn't come in time.
+    missing: u32,
     /// The frames read so far, up to this one.
     read: Arc<AtomicUsize>,
-    /// It has been in step before.
+    /// Enough of it was read to start.
     opened: bool,
+    /// It has been in step: what it misses from here on can be seen. Before
+    /// that the decoder is warming up behind the cover.
+    seen: bool,
 }
 
 impl Run {
@@ -542,17 +547,28 @@ impl Run {
             due: None,
             showing: None,
             steady: 0,
+            missing: 0,
             read: Arc::default(),
             opened: false,
+            seen: false,
+        }
+    }
+
+    /// Add to the frames' count, once the film can be seen.
+    fn count(&self, shared: &Shared, add: impl FnOnce(&mut FilmFrames)) {
+        if self.seen {
+            add(&mut lock(&shared.frames));
         }
     }
 
     /// A refresh has the frame due, `target`.
     fn steady(&mut self, shared: &Shared, target: usize) {
         self.steady = self.steady.saturating_add(1);
+        self.missing = 0;
         let enough = self.schedule.clamp(target + READ_AHEAD);
         self.opened |= self.read.load(Ordering::Relaxed) > enough;
         if self.steady >= STEADY && self.opened {
+            self.seen = true;
             *lock(&shared.stepped) = Some(Instant::now());
             shared.in_step.store(self.order, Ordering::Relaxed);
         }
@@ -718,13 +734,21 @@ fn turn(
             late => {
                 if let Some((_, frame)) = late {
                     // Its frame wasn't there in time: the last one stays.
-                    let mut frames = lock(&shared.frames);
-                    if run.schedule.has_fed(frame) {
-                        frames.undecoded += 1;
-                    } else {
-                        frames.unread += 1;
-                    }
-                    drop(frames);
+                    let fed = run.schedule.has_fed(frame);
+                    run.missing += 1;
+                    let stall = Stall {
+                        refreshes: run.missing,
+                        at: frame as f64 / fps,
+                        decoding: run.schedule.in_decoder(),
+                    };
+                    run.count(shared, |frames| {
+                        if fed {
+                            frames.undecoded += 1;
+                        } else {
+                            frames.unread += 1;
+                        }
+                        frames.stalled(stall);
+                    });
                     run.steady = 0;
                     run.due = None;
                 }
@@ -732,7 +756,7 @@ fn turn(
                     break;
                 };
                 if refreshes > 1 {
-                    lock(&shared.frames).overslept += refreshes - 1;
+                    run.count(shared, |frames| frames.overslept += refreshes - 1);
                 }
                 // Where the song will be when that refresh is on the screen.
                 let ahead = (Slots::on_screen(at, period) - now_nanos()) as f64 / 1e9;
@@ -770,7 +794,7 @@ fn turn(
         // The frame already up is the one due (a pause): nothing to show.
         if run.showing == Some(target) {
             if playing {
-                lock(&shared.frames).repeated += 1;
+                run.count(shared, |frames| frames.repeated += 1);
             }
             run.due = None;
             run.steady(shared, target);
@@ -805,12 +829,12 @@ fn turn(
                 let skipped = run
                     .showing
                     .map_or(0, |last| frame.saturating_sub(last + 1));
-                let mut frames = lock(&shared.frames);
-                frames.shown += 1;
-                if (1..super::SEEK_FRAMES).contains(&skipped) {
-                    frames.dropped += skipped as u32;
-                }
-                drop(frames);
+                run.count(shared, |frames| {
+                    frames.shown += 1;
+                    if (1..super::SEEK_FRAMES).contains(&skipped) {
+                        frames.dropped += skipped as u32;
+                    }
+                });
                 run.schedule.showed(frame);
                 run.showing = Some(frame);
                 run.due = None;
@@ -898,7 +922,6 @@ fn spawn_fetcher(
             let current =
                 || run.load(Ordering::Relaxed) == this_run && !shared.stop.load(Ordering::Relaxed);
             let mut next = from;
-            let mut reads = 0u32;
             let mut failures = 0u32;
             while current() {
                 // What to read, from the index as it is now.
@@ -910,7 +933,7 @@ fn spawn_fetcher(
                     if index.frames.is_some_and(|frames| next >= frames) {
                         return;
                     }
-                    next_read(next, index.ready(), reads, film.key_every).map(|end| {
+                    next_read(next, index.ready()).map(|end| {
                         (
                             end,
                             index.stream_path.clone(),
@@ -923,10 +946,10 @@ fn spawn_fetcher(
                     continue;
                 };
                 let (start, stop) = (offsets[0], offsets[offsets.len() - 1]);
+                let asked = Instant::now();
                 match (source.fetch)(&path, start, stop) {
                     Ok(bytes) => {
                         failures = 0;
-                        reads += 1;
                         read_to.store(end, Ordering::Relaxed);
                         let frames = split_frames(&offsets, 0, end - next, &bytes);
                         for (frame, bytes) in (next..end).zip(frames) {
@@ -943,6 +966,9 @@ fn spawn_fetcher(
                             }
                         }
                         next = end;
+                        if next > from + READ_AHEAD && asked.elapsed() < READ_REST {
+                            std::thread::sleep(READ_REST);
+                        }
                     }
                     Err(StreamError::Gone) => {
                         log::info!(

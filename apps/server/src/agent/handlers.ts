@@ -10,7 +10,13 @@ import {
 } from '@music/shared'
 
 import { HOME_OWNER } from '../access/owner.ts'
+import { SongAnalysis } from '../analysis/service.ts'
+import { VIDEO_ID } from '../audio.ts'
+import { VisualPlans, isForEverySong } from '../film/plans.ts'
+import { canDrawLyrics } from '../film/script.ts'
+import { SongFilm } from '../film/service.ts'
 import { loadSongRadio } from '../homeSources.ts'
+import { TimedLyrics } from '../lyrics/service.ts'
 import { Libraries } from '../playlists/libraries.ts'
 import { type Playback, SessionHub } from '../session/hub.ts'
 import { TvWaker } from '../session/wake.ts'
@@ -37,6 +43,9 @@ const LOOKUPS = 4
 const REMEMBERED_SONGS = 5000
 const HISTORY_LISTED = 50
 const UP_NEXT_LISTED = 25
+
+/** How long `get_song_map` waits for a song to be downloaded and heard. */
+const MAP_WAIT = '90 seconds'
 
 /** How long `play_on_tv` waits to hear the TV play, and how often it looks. */
 const PLAY_WAIT_MS = 40_000
@@ -74,6 +83,47 @@ const trackToAgentSong = (track: Session.QueueTrack): AgentSong => ({
 
 const detail = (parts: ReadonlyArray<Option.Option<string>>): string =>
   pipe(parts, Array.getSomes, Array.join(' · '))
+
+// SONGS BY NAME
+
+const toHundredths = (value: number): number => Math.round(value * 100) / 100
+
+/** A name's words, as they are compared. */
+const wordsOf = (text: string): ReadonlyArray<string> =>
+  text
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[\p{M}'’]/gu, '')
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(word => word !== '')
+
+/** Words a title may have that nobody says. */
+const UNSAID = new Set(['feat', 'ft', 'with', 'remaster', 'remastered'])
+
+/**
+ * The song "title artist" means, of a search's matches: the first by that
+ * artist whose title says nothing the name doesn't ("sped up", "karaoke"),
+ * or else the first by that artist, or else the first.
+ */
+export const bestMatch = (
+  name: string,
+  songs: ReadonlyArray<Song>,
+): Option.Option<Song> => {
+  const said = new Set(wordsOf(name))
+  const byArtist = songs.filter(song =>
+    song.artists.some(artist => {
+      const words = wordsOf(artist.name)
+      return words.length > 0 && words.every(word => said.has(word))
+    }),
+  )
+  const exact = byArtist.find(song => {
+    const credited = new Set(song.artists.flatMap(({ name }) => wordsOf(name)))
+    return wordsOf(song.title).every(
+      word => said.has(word) || credited.has(word) || UNSAID.has(word),
+    )
+  })
+  return Option.fromNullishOr(exact ?? byArtist[0] ?? songs[0])
+}
 
 // STATUS
 
@@ -188,6 +238,10 @@ export const AgentToolsLive = AgentTools.toLayer(
     const libraries = yield* Libraries
     const hub = yield* SessionHub
     const waker = yield* TvWaker
+    const songAnalysis = yield* SongAnalysis
+    const songFilm = yield* SongFilm
+    const timedLyrics = yield* TimedLyrics
+    const visualPlans = yield* VisualPlans
     const tvId = Option.map(
       Option.fromNullishOr(waker.devices[0]),
       device => device.id,
@@ -239,6 +293,44 @@ export const AgentToolsLive = AgentTools.toLayer(
             ),
         ),
       )
+
+    /** The songs an agent named, by id or by name, in order. */
+    const songsAskedFor = (
+      songIds: ReadonlyArray<string> | undefined,
+      names: ReadonlyArray<string> | undefined,
+    ) =>
+      Effect.gen(function* () {
+        if (songIds !== undefined && names !== undefined) {
+          return yield* fail('Send songIds or songs, not both.')
+        }
+        if (names === undefined) {
+          return { ...(yield* songsOf(songIds ?? [])), found: [] }
+        }
+        const matches = yield* Effect.forEach(
+          names,
+          name =>
+            youTubeMusic.searchSongs(name).pipe(
+              Effect.map(songs => bestMatch(name, songs)),
+              Effect.mapError(toToolError),
+            ),
+          { concurrency: LOOKUPS },
+        )
+        const songs = Array.getSomes(matches)
+        if (songs.length === 0 && names.length > 0) {
+          return yield* fail('None of those songs were found.')
+        }
+        show(songs)
+        return {
+          songs,
+          missingSongIds: [],
+          found: names.map((name, index) => ({
+            name,
+            song: Option.getOrNull(
+              Option.map(matches[index] ?? Option.none(), toAgentSong),
+            ),
+          })),
+        }
+      })
 
     const status = Effect.gen(function* () {
       const maybeTvOn = yield* Option.match(tvId, {
@@ -445,16 +537,21 @@ export const AgentToolsLive = AgentTools.toLayer(
           }
         }).pipe(Effect.mapError(toToolError)),
 
-      play_on_tv: ({ songIds = [], shuffle = false }) =>
+      play_on_tv: ({ songIds, songs: names, shuffle = false }) =>
         Effect.gen(function* () {
           if (Option.isNone(tvId)) {
             return yield* fail('No TV is set up on the server.')
           }
           const tv = tvId.value
-          const { songs, missingSongIds } = yield* songsOf(songIds)
+          const { songs, missingSongIds, found } = yield* songsAskedFor(
+            songIds,
+            names,
+          )
           const before = yield* hub.playback
           if (songs.length === 0 && before.state.currentEntryId === null) {
-            return yield* fail('Nothing is queued, so send songIds to play.')
+            return yield* fail(
+              'Nothing is queued, so send songIds or songs to play.',
+            )
           }
           const since = yield* Clock.currentTimeMillis
           // NOTE: `Wake` first: it marks the TV as coming, so it stays the
@@ -480,13 +577,17 @@ export const AgentToolsLive = AgentTools.toLayer(
             outcome,
             message: PLAY_MESSAGES[outcome],
             missingSongIds,
+            found,
             status: yield* status,
           }
         }),
 
-      add_to_queue: ({ songIds, placement }) =>
+      add_to_queue: ({ songIds, songs: names, placement }) =>
         Effect.gen(function* () {
-          const { songs, missingSongIds } = yield* songsOf(songIds)
+          const { songs, missingSongIds, found } = yield* songsAskedFor(
+            songIds,
+            names,
+          )
           const { state } = yield* hub.playback
           if (state.currentEntryId === null) {
             return yield* fail('Nothing is queued. Use play_on_tv to start.')
@@ -501,6 +602,7 @@ export const AgentToolsLive = AgentTools.toLayer(
           return {
             added: songs.length,
             missingSongIds,
+            found,
             status: yield* status,
           }
         }),
@@ -546,6 +648,115 @@ export const AgentToolsLive = AgentTools.toLayer(
         }),
 
       get_status: () => status,
+
+      get_song_map: ({ songId }) =>
+        Effect.gen(function* () {
+          if (!VIDEO_ID.test(songId)) {
+            return yield* fail(`"${songId}" is not a songId.`)
+          }
+          const details = yield* youTubeMusic
+            .getSong(songId)
+            .pipe(Effect.mapError(toToolError))
+          const [analysis, sung] = yield* Effect.all(
+            [
+              songAnalysis.analysis(songId).pipe(
+                Effect.mapError(error =>
+                  fail(`The song could not be listened to: ${error.message}`),
+                ),
+                Effect.timeoutOrElse({
+                  duration: MAP_WAIT,
+                  orElse: () =>
+                    Effect.fail(
+                      fail('The server is still listening. Try again soon.'),
+                    ),
+                }),
+              ),
+              timedLyrics.withTimedLines(details),
+            ],
+            { concurrency: 'unbounded' },
+          )
+          const lines = sung.maybeLyrics.pipe(
+            Option.flatMap(lyrics => lyrics.maybeLines),
+            Option.getOrElse(() => []),
+          )
+          const said = lines.map(line => wordsOf(line.text).join(' '))
+          const { choreography } = analysis
+          const [song = toAgentSong(details.song)] = show([details.song])
+          return {
+            song,
+            tempo: Math.round(analysis.tempo),
+            drive: toHundredths(analysis.drive),
+            sections: analysis.sections.map(section => ({
+              startSeconds: toHundredths(section.startSeconds),
+              endSeconds: toHundredths(section.endSeconds),
+              kind: section.kind,
+              alike: section.group,
+              energy: toHundredths(section.energy),
+            })),
+            landings: choreography.builds.map(build => ({
+              seconds: toHundredths(build.landSeconds),
+              strength: toHundredths(build.strength),
+            })),
+            climax:
+              choreography.climax === null
+                ? null
+                : {
+                    startSeconds: toHundredths(
+                      choreography.climax.startSeconds,
+                    ),
+                    endSeconds: toHundredths(choreography.climax.endSeconds),
+                  },
+            stops: analysis.stops.map(stop => toHundredths(stop.startSeconds)),
+            lyrics: lines.flatMap((line, index) =>
+              said[index] === ''
+                ? []
+                : [
+                    {
+                      line: index,
+                      startSeconds: toHundredths(line.startSeconds),
+                      text: line.text,
+                      timesSung: said.filter(other => other === said[index])
+                        .length,
+                    },
+                  ],
+            ),
+            wordsTimed: lines.some(line => line.words.length > 0),
+            canDrawLyrics: canDrawLyrics(lines),
+            plan: Option.getOrNull(yield* visualPlans.kept(songId)),
+          }
+        }),
+
+      plan_visuals: ({ songId, ...plan }) =>
+        Effect.gen(function* () {
+          if (songId !== undefined && !VIDEO_ID.test(songId)) {
+            return yield* fail(`"${songId}" is not a songId.`)
+          }
+          if (songId === undefined && !isForEverySong(plan)) {
+            return yield* fail(
+              'scenes, keyWords, and lyricLines are about one song: send its songId.',
+            )
+          }
+          if (plan.lyrics === 'lines' && (plan.lyricLines ?? []).length === 0) {
+            return yield* fail('"lines" needs lyricLines from get_song_map.')
+          }
+          const planned = Object.keys(plan).length > 0
+          yield* visualPlans.keep(songId ?? null, plan)
+          yield* songFilm.replan(songId ?? null)
+          yield* Effect.logInfo('An agent planned visuals', {
+            song: songId ?? 'every song',
+            ...plan,
+          })
+          const which =
+            songId === undefined
+              ? 'every song without its own plan'
+              : 'this song'
+          return {
+            message: planned
+              ? `Kept for ${which}. A song playing now changes the next time it plays.`
+              : `The plan for ${which} is taken away.`,
+            plan: planned ? plan : null,
+          }
+        }),
 
       save_playlist: ({ title, playlistId, description, songIds }) =>
         Effect.gen(function* () {
