@@ -397,6 +397,12 @@ impl Schedule {
         self.fed > frame
     }
 
+    /// Frames fed and not shown yet.
+    pub(super) fn in_decoder(&self) -> usize {
+        self.fed
+            .saturating_sub(self.shown.map_or(self.start, |shown| shown + 1))
+    }
+
     pub(super) fn fed(&mut self) {
         self.fed += 1;
     }
@@ -590,8 +596,18 @@ impl Pacer {
     }
 }
 
+/// Refreshes in a row that went without their frame, the last one staying.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Stall {
+    pub refreshes: u32,
+    /// Where in the film it was, in seconds.
+    pub at: f64,
+    /// Frames the decoder had been given and not handed back.
+    pub decoding: usize,
+}
+
 /// The film's frames as the screen was given them, between two reports.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct FilmFrames {
     pub shown: u32,
     /// Frames left out to stay in time.
@@ -604,6 +620,7 @@ pub struct FilmFrames {
     pub undecoded: u32,
     /// Refreshes whose frame had not even come from the server.
     pub unread: u32,
+    pub longest: Stall,
 }
 
 impl FilmFrames {
@@ -614,6 +631,14 @@ impl FilmFrames {
         self.overslept += more.overslept;
         self.undecoded += more.undecoded;
         self.unread += more.unread;
+        self.stalled(more.longest);
+    }
+
+    /// Keep the stall if it is the longest.
+    pub(super) fn stalled(&mut self, stall: Stall) {
+        if stall.refreshes > self.longest.refreshes {
+            self.longest = stall;
+        }
     }
 }
 
@@ -890,13 +915,23 @@ impl FilmShow {
             overslept,
             undecoded,
             unread,
+            longest,
         } = std::mem::take(&mut self.frames);
         self.told += 1;
+        // One or two go by unseen; more in a row is a hitch.
+        let longest = if longest.refreshes > 2 {
+            format!(
+                ", {} in a row {:.1} s into it ({} frames in the decoder)",
+                longest.refreshes, longest.at, longest.decoding
+            )
+        } else {
+            String::new()
+        };
         lines.push((
             log::Level::Info,
             format!(
                 "visuals: film {shown} frames shown in {:.0} s; {} refreshes missed ({overslept} \
-                 overslept, {undecoded} not decoded, {unread} not read), {dropped} frames \
+                 overslept, {undecoded} not decoded, {unread} not read){longest}, {dropped} frames \
                  dropped, {repeated} repeated",
                 (now - since).as_secs_f64(),
                 overslept + undecoded + unread
