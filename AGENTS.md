@@ -42,7 +42,7 @@ Add new skills under `.agents/skills/<name>/`, and link each one from `.claude/s
 
 The session protocol is defined twice: Effect Schemas in `packages/shared/src/session.ts` and serde types in `apps/tv/src/protocol.rs`. Change both together, and add or update a file in `fixtures/session/`. The server tests (`apps/server/src/session/model.test.ts`) and the Rust tests (`cargo test -p music-tv`) both decode those fixtures, so a field that changes on one side only fails a test. Keep wire fields plain JSON (`null`, never `Option`).
 
-Volume is per device, not session state: `hub.ts` keeps each connection's `Volume` report in the device list and forwards `SetDeviceVolume` to that device as `SetVolume`; `model.ts` never sees either. The TV reads and sets Android's music volume in `apps/tv/src/volume/`.
+Volume is per device, not session state: `hub.ts` keeps each connection's `Volume` report in the device list and forwards `SetDeviceVolume` to that device as `SetVolume`; `model.ts` never sees either. The TV reads and sets Android's music volume in `apps/tv/src/volume/`. Agents set the TV's volume through `SessionHub.setVolume`, which forwards it the same way (`set_tv_volume`).
 
 Repeat and shuffle live on the server. Shuffle reorders the queue there, so players only follow it. What plays after a song is `Session.followingIndex` (and `skipIndex` for Next), mirrored as `following_index` in `protocol.rs`: the server, the phone acting on its own while locked, and the TV queueing its next song without a gap must all agree.
 

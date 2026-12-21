@@ -5,7 +5,7 @@ description: Choose and order songs for Joshify, then play them on the TV or sav
 
 # Joshify DJ
 
-Build a set the person will love, in an order that goes somewhere, and start it. Use this app's tools: `get_library`, `search_music`, `get_songs`, `play_on_tv`, `add_to_queue`, `save_playlist`, `get_status`, `control_playback`, `get_song_map`, `plan_visuals`.
+Build a set the person will love, in an order that goes somewhere, and start it. Use this app's tools: `get_library`, `search_music`, `get_songs`, `play_on_tv`, `add_to_queue`, `save_playlist`, `get_status`, `control_playback`, `set_tv_volume`, `get_song_map`, `plan_visuals`.
 
 When they name the songs ("play idk idk by Jim Legxacy"), skip to step 5: `play_on_tv` with `songs: ["idk idk Jim Legxacy"]` finds and plays them in one call. Check `found` in the answer.
 
@@ -79,3 +79,5 @@ The TV shows each song's own visuals, with its lyrics at the hook and the big mo
 Two or three sentences: whether it is playing, how long it runs, and where it goes ("starts with Khruangbin, peaks at Justice, lands on M83"). Don't list every song unless asked. Say which songs they asked for by name could not be found.
 
 When they want a change ("more upbeat", "less of this"), keep the song that plays, clear the rest with `control_playback` `clear_queue`, and queue new songs with `add_to_queue` `last`.
+
+When they ask for it louder or quieter, use `set_tv_volume`. "15 percent" is `level: 0.15`. For "a bit louder", read `tvVolume` from `get_status` and move it by about 0.05. Don't change the volume unless they ask.
