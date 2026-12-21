@@ -53,6 +53,12 @@ const MAP_WAIT = '90 seconds'
 const PLAY_WAIT_MS = 40_000
 const PLAY_LOOK_EVERY = '500 millis'
 
+/** How long `set_tv_volume` waits for the TV to report its new volume. */
+const VOLUME_WAIT_MS = 3_000
+const VOLUME_LOOK_EVERY = '100 millis'
+/** How close a reported volume must be to count as the one asked for. */
+const VOLUME_TOLERANCE = 0.005
+
 const fail = (message: string) => new AgentToolError({ message })
 
 /** What went wrong, for the agent. */
@@ -648,6 +654,40 @@ export const AgentToolsLive = AgentTools.toLayer(
               break
           }
           return yield* status
+        }),
+
+      set_tv_volume: ({ level }) =>
+        Effect.gen(function* () {
+          if (Option.isNone(tvId)) {
+            return yield* fail('No TV is set up on the server.')
+          }
+          const tv = tvId.value
+          const asked = yield* hub.setVolume(tv, level)
+          if (!asked) {
+            return yield* fail(
+              'Joshify is not open on the TV, so its volume can’t be set. Use play_on_tv first.',
+            )
+          }
+          yield* Effect.logInfo('An agent set the TV’s volume', { level })
+          const reported = hub.playback.pipe(
+            Effect.map(({ state }) =>
+              state.devices.some(
+                device =>
+                  device.id === tv &&
+                  device.volume !== null &&
+                  Math.abs(device.volume - level) < VOLUME_TOLERANCE,
+              ),
+            ),
+          )
+          const confirmed = yield* reported.pipe(
+            Effect.repeat({
+              schedule: Schedule.spaced(VOLUME_LOOK_EVERY),
+              until: done => done,
+            }),
+            Effect.timeoutOption(VOLUME_WAIT_MS),
+            Effect.map(Option.getOrElse(() => false)),
+          )
+          return { confirmed, status: yield* status }
         }),
 
       get_status: () => status,

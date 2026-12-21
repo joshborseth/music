@@ -59,6 +59,8 @@ const setUp = (tv: 'open' | 'asleep') => {
   const lookups: Array<string> = []
   const sent: Array<ReadonlyArray<SessionMessage>> = []
   const replanned: Array<string | null> = []
+  const volumesAsked: Array<number> = []
+  let volume: number | null = tv === 'open' ? 0.1 : null
   let id = 0
   const store = makePlaylistStore(new Database(':memory:'), {
     now: () => 1_000,
@@ -75,7 +77,7 @@ const setUp = (tv: 'open' | 'asleep') => {
         online: tv === 'open',
         waking: model.waking.includes('tv'),
         poweredOn: null,
-        volume: null,
+        volume,
       },
     ]),
     maybeProgress:
@@ -182,6 +184,14 @@ const setUp = (tv: 'open' | 'asleep') => {
         quietSince: Effect.succeed(null),
         forget: () => Effect.void,
         playback: Effect.sync(playback),
+        // The open TV answers at once with its new volume.
+        setVolume: (deviceId, level) =>
+          Effect.sync(() => {
+            if (deviceId !== 'tv' || tv !== 'open') return false
+            volumesAsked.push(level)
+            volume = level
+            return true
+          }),
         control: messages =>
           Effect.sync(() => {
             sent.push(messages)
@@ -209,7 +219,14 @@ const setUp = (tv: 'open' | 'asleep') => {
         protocols: [McpProtocol.v2025_11_25],
       }).pipe(Effect.flatMap(use), Effect.scoped),
     )
-  return { withClient, lookups, sent, replanned, model: () => model }
+  return {
+    withClient,
+    lookups,
+    sent,
+    replanned,
+    volumesAsked,
+    model: () => model,
+  }
 }
 
 const queueOf = (state: Pick<Session.SessionState, 'queue'>) =>
@@ -230,7 +247,7 @@ describe('the agents’ tools', () => {
       'get_status',
       'get_song_map',
     ])
-    expect(tools.length).toBe(10)
+    expect(tools.length).toBe(11)
   })
 
   test('search many songs at once, and one failure spoils nothing', async () => {
@@ -434,6 +451,32 @@ describe('the agents’ tools', () => {
       expect(result.isError).toBe(true)
     }
     expect(sent).toEqual([])
+  })
+
+  test('set the TV’s volume, and only while Joshify is open on it', async () => {
+    const open = setUp('open')
+    const result = await open.withClient(client =>
+      client.callTool({ name: 'set_tv_volume', arguments: { level: 0.15 } }),
+    )
+    expect(result.structuredContent).toMatchObject({
+      confirmed: true,
+      status: { tv: 'Open', tvVolume: 0.15 },
+    })
+    expect(open.volumesAsked).toEqual([0.15])
+    // A volume changes the device, not the session.
+    expect(open.sent).toEqual([])
+    const tooLoud = await open.withClient(client =>
+      client.callTool({ name: 'set_tv_volume', arguments: { level: 15 } }),
+    )
+    expect(tooLoud.isError).toBe(true)
+    expect(open.volumesAsked).toEqual([0.15])
+
+    const asleep = setUp('asleep')
+    const closed = await asleep.withClient(client =>
+      client.callTool({ name: 'set_tv_volume', arguments: { level: 0.15 } }),
+    )
+    expect(closed.isError).toBe(true)
+    expect(asleep.volumesAsked).toEqual([])
   })
 
   test('make a playlist, then add to it', async () => {

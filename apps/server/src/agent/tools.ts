@@ -5,7 +5,7 @@ import { SCENES, VisualPlan } from '../film/plans.ts'
 
 /*
  * What an agent can do with Joshify: find songs, read the library, play on
- * the TV, plan how songs look there, and keep playlists. The descriptions are the agent's whole manual,
+ * the TV, set its volume, plan how songs look there, and keep playlists. The descriptions are the agent's whole manual,
  * so they say what each tool needs and what its answer means. `handlers.ts`
  * carries them out, always in the owner's library and session (the TV's).
  *
@@ -238,6 +238,19 @@ const ControlPlayback = Tool.make('control_playback', {
   failure: AgentToolError,
 }).annotate(Tool.Destructive, false)
 
+const SetTvVolume = Tool.make('set_tv_volume', {
+  description: `Set the TV's volume, from 0 (silent) to 1 (loudest): 0.15 is 15%. Nothing else about the music changes. Joshify must be open on the TV ("tv" is "Open" in get_status): use play_on_tv first when it isn't. For "a bit louder" or "quieter", read tvVolume from get_status and move it by about 0.05.
+"confirmed" is true once the TV reported the new volume; "status" then shows it as tvVolume.`,
+  parameters: Schema.Struct({
+    level: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  }),
+  success: Schema.Struct({
+    confirmed: Schema.Boolean,
+    status: NowPlaying,
+  }),
+  failure: AgentToolError,
+}).annotate(Tool.Destructive, false)
+
 const GetStatus = Tool.make('get_status', {
   description: `What plays now and on what, what comes next, how long is left, and whether the TV is on.`,
   success: NowPlaying,
@@ -341,6 +354,7 @@ export const AgentTools = Toolkit.make(
   PlayOnTv,
   AddToQueue,
   ControlPlayback,
+  SetTvVolume,
   GetStatus,
   GetSongMap,
   PlanVisuals,

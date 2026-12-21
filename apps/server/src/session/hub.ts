@@ -147,6 +147,15 @@ export class SessionHub extends Context.Service<
     ) => Effect.Effect<void>
     /** The owner's session now, and what its player last reported. */
     readonly playback: Effect.Effect<Playback>
+    /**
+     * Ask a device in the owner's session to change its own volume (0 to 1),
+     * as a phone's volume slider does. False when it has no connection to
+     * ask. The device answers with `Volume`, which `playback` then shows.
+     */
+    readonly setVolume: (
+      deviceId: string,
+      level: number,
+    ) => Effect.Effect<boolean>
     /** Drop an account's session and its saved file, once the account is gone. */
     readonly forget: (owner: string) => Effect.Effect<void>
   }
@@ -179,6 +188,10 @@ interface Room {
     messages: ReadonlyArray<SessionMessage>,
   ) => Effect.Effect<void>
   readonly playback: Effect.Effect<Playback>
+  readonly setVolume: (
+    deviceId: string,
+    level: number,
+  ) => Effect.Effect<boolean>
 }
 
 interface RoomSettings {
@@ -1044,6 +1057,14 @@ const makeRoom = (settings: RoomSettings) =>
         maybeProgress,
         unreachable: [...unreachable],
       })),
+      setVolume: (deviceId, level) =>
+        Effect.suspend(() =>
+          [...connections.values()].some(
+            connection => connection.deviceId === deviceId,
+          )
+            ? Effect.as(forwardVolume(deviceId, level), true)
+            : Effect.succeed(false),
+        ),
     }
     return room
   })
@@ -1113,6 +1134,7 @@ export const SessionHubLive = Layer.effect(SessionHub)(
       states: homeRoom.states,
       control: homeRoom.control,
       playback: homeRoom.playback,
+      setVolume: homeRoom.setVolume,
       quietSince: Effect.suspend(() =>
         Effect.forEach([...rooms.values()], entry => entry.room.quietSince),
       ).pipe(
